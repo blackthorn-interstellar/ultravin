@@ -401,7 +401,14 @@ impl ArrowDecoder {
 
 /// Arrow storage is the final owner of the text. Borrowed lookup values go
 /// directly into its byte buffer rather than through one String per cell.
+/// Starts as `Empty` so all-null columns (~two thirds of a wide schema) never
+/// allocate builders, null bitmaps, or offset buffers.
 enum ArrowColumn {
+    Empty {
+        dtype: IdsDType,
+        capacity: usize,
+        rows: usize,
+    },
     Str(StringBuilder),
     Int(Int64Builder),
     Float(Float64Builder),
@@ -409,15 +416,32 @@ enum ArrowColumn {
 
 impl ArrowColumn {
     fn new(dtype: IdsDType, rows: usize) -> Self {
-        match dtype {
-            IdsDType::Str => Self::Str(StringBuilder::with_capacity(rows, 0)),
-            IdsDType::Int => Self::Int(Int64Builder::with_capacity(rows)),
-            IdsDType::Float => Self::Float(Float64Builder::with_capacity(rows)),
+        Self::Empty {
+            dtype,
+            capacity: rows,
+            rows: 0,
         }
+    }
+
+    fn is_all_null(&self) -> bool {
+        matches!(self, Self::Empty { .. })
     }
 
     fn finish(&mut self) -> ArrayRef {
         match self {
+            Self::Empty { dtype, rows, .. } => {
+                let n = std::mem::take(rows);
+                let dt = match dtype {
+                    IdsDType::Str => DataType::Utf8,
+                    IdsDType::Int => DataType::Int64,
+                    IdsDType::Float => DataType::Float64,
+                };
+                if n == 0 {
+                    new_empty_array(&dt)
+                } else {
+                    NullTemplates::new(n).array(&dt)
+                }
+            }
             Self::Str(v) => Arc::new(v.finish()),
             Self::Int(v) => Arc::new(v.finish()),
             Self::Float(v) => Arc::new(v.finish()),
@@ -428,6 +452,39 @@ impl ArrowColumn {
 impl ColumnWriter for ArrowColumn {
     fn push_value(&mut self, row: usize, value: std::borrow::Cow<'_, str>) {
         match self {
+            Self::Empty {
+                dtype,
+                capacity,
+                rows,
+            } => {
+                let cap = *capacity;
+                match *dtype {
+                    IdsDType::Str => {
+                        let mut b = StringBuilder::with_capacity(cap, 0);
+                        b.append_nulls(row);
+                        b.append_value(value.as_ref());
+                        *self = Self::Str(b);
+                    }
+                    IdsDType::Int => match value.parse::<i64>() {
+                        Ok(n) => {
+                            let mut b = Int64Builder::with_capacity(cap);
+                            b.append_nulls(row);
+                            b.append_value(n);
+                            *self = Self::Int(b);
+                        }
+                        Err(_) => *rows = row + 1,
+                    },
+                    IdsDType::Float => match value.parse::<f64>() {
+                        Ok(n) => {
+                            let mut b = Float64Builder::with_capacity(cap);
+                            b.append_nulls(row);
+                            b.append_value(n);
+                            *self = Self::Float(b);
+                        }
+                        Err(_) => *rows = row + 1,
+                    },
+                }
+            }
             Self::Str(v) => {
                 v.append_nulls(row - v.len());
                 v.append_value(value.as_ref());
@@ -445,6 +502,7 @@ impl ColumnWriter for ArrowColumn {
 
     fn finish_rows(&mut self, rows: usize) {
         match self {
+            Self::Empty { rows: cur, .. } => *cur = rows,
             Self::Str(v) => v.append_nulls(rows - v.len()),
             Self::Int(v) => v.append_nulls(rows - v.len()),
             Self::Float(v) => v.append_nulls(rows - v.len()),
@@ -462,6 +520,7 @@ mod results {
     impl ArrowColumn {
         fn len(&self) -> usize {
             match self {
+                Self::Empty { rows, .. } => *rows,
                 Self::Str(v) => v.len(),
                 Self::Int(v) => v.len(),
                 Self::Float(v) => v.len(),
@@ -552,11 +611,29 @@ mod results {
         /// The decoded model year, then one array per projected column; the
         /// builder is empty again after.
         pub(crate) fn finish(&mut self) -> Vec<ArrayRef> {
-            let mut arrays: Vec<ArrayRef> = vec![Arc::new(self.year.finish())];
-            arrays.extend(self.columns.iter_mut().map(|column| {
-                column.finish_rows(self.rows);
-                column.finish()
-            }));
+            let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.columns.len() + 1);
+            arrays.push(Arc::new(self.year.finish()));
+            let rows = self.rows;
+            let mut null_templates: Option<NullTemplates> = None;
+            for column in &mut self.columns {
+                column.finish_rows(rows);
+                if let ArrowColumn::Empty { dtype, rows: r, .. } = column {
+                    let n = std::mem::take(r);
+                    let dt = match dtype {
+                        IdsDType::Str => DataType::Utf8,
+                        IdsDType::Int => DataType::Int64,
+                        IdsDType::Float => DataType::Float64,
+                    };
+                    if n == 0 {
+                        arrays.push(new_empty_array(&dt));
+                    } else {
+                        let templates = null_templates.get_or_insert_with(|| NullTemplates::new(n));
+                        arrays.push(templates.array(&dt));
+                    }
+                } else {
+                    arrays.push(column.finish());
+                }
+            }
             self.rows = 0;
             arrays
         }
@@ -815,6 +892,9 @@ impl Runs {
             }
         }
         if !active.is_empty() {
+            // Schedule widest string columns first so heavy columns never sit
+            // at the tail of the parallel barrier.
+            active.sort_unstable_by_key(|(_, space)| std::cmp::Reverse(space.work_bytes()));
             let filled: Vec<(usize, ArrayRef)> = crate::install_batch_work(|| {
                 active
                     .into_par_iter()
@@ -942,26 +1022,65 @@ impl Runs {
                 };
             }
         }
-        for &(s, n) in &self.runs {
-            let value = &source[offsets[s as usize] as usize..offsets[s as usize + 1] as usize];
-            let start = values.len();
-            let count = n as usize;
-            if value.is_empty() {
-                ends.resize(ends.len() + count, start as i32);
-                continue;
-            }
-            if count == 1 {
-                values.extend_from_slice(value);
-                ends.push((start + value.len()) as i32);
-            } else {
-                fill_repeated_bytes(&mut values, value, count);
-                fill_linear_offsets(&mut ends, start as i32, value.len() as i32, count);
-            }
-        }
-        // SAFETY: each run copies whole values of a valid string column, and
-        // `ends` marks where each copy ends, so offsets rise monotonically
-        // over `values` and every slice between two of them is UTF-8.
+        let total_bytes = values.capacity();
+        debug_assert!(ends.capacity() > self.rows);
+        // SAFETY: `Runs::space` reserved exact capacity for `values` (`bytes`)
+        // and `ends` (`self.rows + 1`). Writing directly through raw pointers
+        // avoids per-run capacity checks, `reserve`, and length updates.
         unsafe {
+            let v_base = values.as_mut_ptr();
+            let mut v_pos = 0usize;
+            let e_base = ends.as_mut_ptr();
+            *e_base = 0;
+            let mut e_pos = 1usize;
+            for &(s, n) in &self.runs {
+                let s = s as usize;
+                let lo = offsets[s] as usize;
+                let hi = offsets[s + 1] as usize;
+                let vlen = hi - lo;
+                let count = n as usize;
+                if vlen == 0 {
+                    let end = v_pos as i32;
+                    for i in 0..count {
+                        *e_base.add(e_pos + i) = end;
+                    }
+                    e_pos += count;
+                    continue;
+                }
+                let src = source.as_ptr().add(lo);
+                if count == 1 {
+                    std::ptr::copy_nonoverlapping(src, v_base.add(v_pos), vlen);
+                    v_pos += vlen;
+                    *e_base.add(e_pos) = v_pos as i32;
+                    e_pos += 1;
+                } else {
+                    let dst = v_base.add(v_pos);
+                    let full = vlen * count;
+                    if vlen == 1 {
+                        std::ptr::write_bytes(dst, *src, count);
+                    } else {
+                        std::ptr::copy_nonoverlapping(src, dst, vlen);
+                        let mut copied = vlen;
+                        while copied < full {
+                            let chunk = copied.min(full - copied);
+                            std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+                            copied += chunk;
+                        }
+                    }
+                    let mut end = v_pos as i32;
+                    let step = vlen as i32;
+                    for i in 0..count {
+                        end += step;
+                        *e_base.add(e_pos + i) = end;
+                    }
+                    v_pos += full;
+                    e_pos += count;
+                }
+            }
+            debug_assert!(v_pos <= total_bytes);
+            debug_assert_eq!(e_pos, self.rows + 1);
+            values.set_len(v_pos);
+            ends.set_len(e_pos);
             arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
                 values.into(),
@@ -1120,6 +1239,16 @@ struct Space {
     nulls: Option<Vec<u8>>,
 }
 
+impl Space {
+    fn work_bytes(&self) -> usize {
+        match &self.values {
+            Values::Str(bytes, ends) => bytes.capacity() + ends.capacity() * 4,
+            Values::Int(v) => v.capacity() * 8,
+            Values::Float(v) => v.capacity() * 8,
+        }
+    }
+}
+
 enum Values {
     /// Value bytes and offsets.
     Str(Vec<u8>, Vec<i32>),
@@ -1134,33 +1263,82 @@ fn decode_rows(
     metas: &[IdMeta],
     now_micros: i64,
 ) -> Result<(Decoded, Vec<bool>), ArrowError> {
+    use rayon::prelude::*;
     let mut chunks = decode_chunks_at(vins, years, metas, ArrowColumn::new, now_micros);
-    let clean = chunks
-        .iter_mut()
-        .flat_map(|c| std::mem::take(&mut c.clean))
-        .collect();
-    let model_year = chunks
-        .iter_mut()
-        .flat_map(|c| std::mem::take(&mut c.model_year))
-        .collect();
-    let columns = metas
-        .iter()
-        .enumerate()
-        .map(|(ci, meta)| {
-            let parts: Vec<_> = chunks.iter_mut().map(|c| c.columns[ci].finish()).collect();
-            match parts.len() {
-                0 => Ok(new_empty_array(&match meta.dtype {
+    let total_rows = vins.len();
+    let mut clean = Vec::with_capacity(total_rows);
+    let mut model_year = Vec::with_capacity(total_rows);
+    for c in &mut chunks {
+        clean.extend(std::mem::take(&mut c.clean));
+        model_year.extend(std::mem::take(&mut c.model_year));
+    }
+    if chunks.is_empty() {
+        let columns = metas
+            .iter()
+            .map(|meta| {
+                new_empty_array(&match meta.dtype {
                     IdsDType::Str => DataType::Utf8,
                     IdsDType::Int => DataType::Int64,
                     IdsDType::Float => DataType::Float64,
-                })),
-                1 => Ok(parts.into_iter().next().unwrap()),
-                _ => concat(&parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>()).map_err(|e| {
-                    ArrowError::Io(format!("assembling decoded column {}: {e}", meta.name))
-                }),
+                })
+            })
+            .collect();
+        return Ok(((model_year, columns), clean));
+    }
+    let mut null_templates: Option<NullTemplates> = None;
+    let mut out: Vec<Option<ArrayRef>> = vec![None; metas.len()];
+    let mut active_cols: Vec<(usize, &IdMeta)> = Vec::new();
+    for (ci, meta) in metas.iter().enumerate() {
+        if chunks.iter().all(|c| c.columns[ci].is_all_null()) {
+            let dt = match meta.dtype {
+                IdsDType::Str => DataType::Utf8,
+                IdsDType::Int => DataType::Int64,
+                IdsDType::Float => DataType::Float64,
+            };
+            let templates = null_templates.get_or_insert_with(|| NullTemplates::new(total_rows));
+            out[ci] = Some(templates.array(&dt));
+        } else {
+            active_cols.push((ci, meta));
+        }
+    }
+    if !active_cols.is_empty() {
+        let mut by_col: Vec<(usize, &IdMeta, Vec<ArrowColumn>)> = active_cols
+            .into_iter()
+            .map(|(ci, meta)| (ci, meta, Vec::with_capacity(chunks.len())))
+            .collect();
+        for c in &mut chunks {
+            for (ci, _, list) in &mut by_col {
+                let placeholder = ArrowColumn::new(metas[*ci].dtype, 0);
+                list.push(std::mem::replace(&mut c.columns[*ci], placeholder));
             }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        }
+        let built: Vec<Result<(usize, ArrayRef), ArrowError>> = crate::install_batch_work(|| {
+            by_col
+                .into_par_iter()
+                .map(|(ci, meta, mut col_chunks)| {
+                    let parts: Vec<ArrayRef> =
+                        col_chunks.iter_mut().map(ArrowColumn::finish).collect();
+                    let arr = if parts.len() == 1 {
+                        parts.into_iter().next().unwrap()
+                    } else {
+                        let refs: Vec<&dyn Array> = parts.iter().map(Arc::as_ref).collect();
+                        concat(&refs).map_err(|e| {
+                            ArrowError::Io(format!("assembling decoded column {}: {e}", meta.name))
+                        })?
+                    };
+                    Ok((ci, arr))
+                })
+                .collect()
+        });
+        for item in built {
+            let (ci, arr) = item?;
+            out[ci] = Some(arr);
+        }
+    }
+    let columns = out
+        .into_iter()
+        .map(|col| col.expect("every column is assembled"))
+        .collect();
     Ok(((model_year, columns), clean))
 }
 

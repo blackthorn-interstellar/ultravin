@@ -310,6 +310,11 @@ struct CachedRow {
 pub(crate) struct BatchRows {
     texts: Vec<Arc<Vec<u8>>>,
     rows: Vec<(usize, RowEntry)>,
+    /// Total serialized bytes including one trailing delimiter byte per row.
+    total_bytes: usize,
+    /// When all rows occupy a contiguous input range `start..start+rows.len()`
+    /// in order, `Some(start)` lets `join` skip per-row offset scatter/scan.
+    contiguous_start: Option<usize>,
 }
 
 impl BatchRows {
@@ -317,9 +322,18 @@ impl BatchRows {
     pub(crate) fn from_whole(rows: Vec<(usize, Vec<u8>)>) -> Self {
         let mut texts = Vec::with_capacity(rows.len());
         let mut entries = Vec::with_capacity(rows.len());
-        for (index, bytes) in rows {
+        let mut total_bytes = 0usize;
+        let first = rows.first().map(|&(idx, _)| idx);
+        let mut contiguous = first.is_some();
+        for (pos, (index, bytes)) in rows.into_iter().enumerate() {
+            if let Some(start) = first {
+                if index != start + pos {
+                    contiguous = false;
+                }
+            }
             let text_idx = texts.len();
             let end = bytes.len();
+            total_bytes += end + 1;
             texts.push(Arc::new(bytes));
             entries.push((
                 index,
@@ -335,6 +349,8 @@ impl BatchRows {
         Self {
             texts,
             rows: entries,
+            total_bytes,
+            contiguous_start: contiguous.then(|| first.unwrap()),
         }
     }
 
@@ -344,8 +360,8 @@ impl BatchRows {
 }
 
 /// One object in a [`BatchRows`]: either `texts[text_idx][start..end]` directly,
-/// or `{"vin":` + `vin` + `texts[text_idx][rest..end]` when sharing another
-/// vehicle's encoded body.
+/// or `vin.prefixed()` (`{"vin":` + quoted `vin`) + `texts[text_idx][rest..end]`
+/// when sharing another vehicle's encoded body.
 struct RowEntry {
     vin: Option<Vin>,
     text_idx: usize,
@@ -359,58 +375,67 @@ impl RowEntry {
     fn len(&self) -> usize {
         match &self.vin {
             None => self.end - self.start,
-            Some(vin) => VIN_KEY.len() + vin.as_bytes().len() + self.end - self.rest,
+            Some(vin) => vin.prefixed().len() + self.end - self.rest,
         }
     }
 
-    /// Write the row and then `end` into `dst`, which must point to at least
-    /// `self.len() + 1` writable uninitialized bytes.
+    /// Write the row and then `end_byte` into `dst`, returning the pointer
+    /// immediately past `end_byte`. Caller must guarantee at least
+    /// `self.len() + 1` writable bytes at `dst`.
     #[inline]
-    unsafe fn write_to(&self, texts: &[Arc<Vec<u8>>], dst: *mut u8, end_byte: u8) {
+    unsafe fn write_to(&self, texts: &[Arc<Vec<u8>>], dst: *mut u8, end_byte: u8) -> *mut u8 {
         let text = texts[self.text_idx].as_slice();
         match &self.vin {
             None => {
                 let slice = &text[self.start..self.end];
                 std::ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
-                *dst.add(slice.len()) = end_byte;
+                let after = dst.add(slice.len());
+                *after = end_byte;
+                after.add(1)
             }
             Some(vin) => {
-                let mut cur = dst;
-                std::ptr::copy_nonoverlapping(VIN_KEY.as_ptr(), cur, VIN_KEY.len());
-                cur = cur.add(VIN_KEY.len());
-                let quoted = vin.as_bytes();
-                std::ptr::copy_nonoverlapping(quoted.as_ptr(), cur, quoted.len());
-                cur = cur.add(quoted.len());
+                let prefix = vin.prefixed();
+                std::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+                let cur = dst.add(prefix.len());
                 let tail = &text[self.rest..self.end];
                 std::ptr::copy_nonoverlapping(tail.as_ptr(), cur, tail.len());
-                *cur.add(tail.len()) = end_byte;
+                let after = cur.add(tail.len());
+                *after = end_byte;
+                after.add(1)
             }
         }
     }
 }
 
-/// A `vin` as a JSON string, in place when it is short.
+/// `{"vin":` followed by a JSON-quoted `vin`, stored inline for ordinary lengths.
 enum Vin {
-    Short(u8, [u8; 30]),
+    Short(u8, [u8; 36]),
     Long(Box<[u8]>),
 }
 
 impl Vin {
     fn new(vin: &str) -> Self {
         let bytes = vin.as_bytes();
-        if bytes.len() <= 28 && !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
-            let mut short = [0; 30];
-            short[0] = b'"';
-            short[1..=bytes.len()].copy_from_slice(bytes);
-            short[bytes.len() + 1] = b'"';
-            return Self::Short(bytes.len() as u8 + 2, short);
+        let (words, tail) = bytes.as_chunks::<8>();
+        let clean = bytes.len() <= 27
+            && !words.iter().any(|w| needs_escape(u64::from_ne_bytes(*w)))
+            && !tail.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\');
+        if clean {
+            let mut short = [0u8; 36];
+            short[..7].copy_from_slice(VIN_KEY);
+            short[7] = b'"';
+            short[8..8 + bytes.len()].copy_from_slice(bytes);
+            short[8 + bytes.len()] = b'"';
+            return Self::Short((bytes.len() + 9) as u8, short);
         }
-        let mut quoted = Vec::new();
-        string(&mut quoted, vin);
-        Self::Long(quoted.into_boxed_slice())
+        let mut prefixed = Vec::with_capacity(VIN_KEY.len() + bytes.len() + 2);
+        prefixed.extend_from_slice(VIN_KEY);
+        string(&mut prefixed, vin);
+        Self::Long(prefixed.into_boxed_slice())
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    #[inline]
+    fn prefixed(&self) -> &[u8] {
         match self {
             Self::Short(len, bytes) => &bytes[..usize::from(*len)],
             Self::Long(bytes) => bytes,
@@ -537,8 +562,16 @@ impl Rows {
             0
         };
         let mut out: Vec<(usize, RowEntry)> = Vec::with_capacity(batch.len());
+        let mut total_bytes = 0usize;
+        let mut first_index: Option<usize> = None;
+        let mut contiguous = true;
         let rows = batch.input_indices().zip(batch.iter()).zip(sources);
         for (row, ((index, result), source)) in rows.enumerate() {
+            match first_index {
+                None => first_index = Some(index),
+                Some(start) if index != start + row => contiguous = false,
+                Some(_) => {}
+            }
             let built = match source {
                 Source::Earlier {
                     text_idx,
@@ -563,15 +596,8 @@ impl Rows {
                 }
                 Source::Encoded(span) => {
                     let vin_bytes = Vin::new(&result.vin);
-                    let rest = span.start + VIN_KEY.len() + vin_bytes.as_bytes().len();
-                    debug_assert_eq!(
-                        &texts[own_idx][span.start..span.start + VIN_KEY.len()],
-                        VIN_KEY
-                    );
-                    debug_assert_eq!(
-                        &texts[own_idx][span.start + VIN_KEY.len()..rest],
-                        vin_bytes.as_bytes()
-                    );
+                    let rest = span.start + vin_bytes.prefixed().len();
+                    debug_assert_eq!(&texts[own_idx][span.start..rest], vin_bytes.prefixed());
                     if let Some(&id) = ids.get(row) {
                         if reusable(result) {
                             memo.table[id as usize % REMEMBERED] = Some((
@@ -593,10 +619,16 @@ impl Rows {
                     }
                 }
             };
+            total_bytes += built.len() + 1;
             out.push((index, built));
         }
         self.put(memo);
-        BatchRows { texts, rows: out }
+        BatchRows {
+            texts,
+            rows: out,
+            total_bytes,
+            contiguous_start: contiguous.then_some(first_index).flatten(),
+        }
     }
 }
 
@@ -623,15 +655,13 @@ pub(crate) fn lines_into(
         let vin = Vin::new(&result.vin);
         if slot.0 == id {
             let (rest, end) = (slot.1, slot.2);
-            out.extend_from_slice(VIN_KEY);
-            out.extend_from_slice(vin.as_bytes());
+            out.extend_from_slice(vin.prefixed());
             out.extend_from_within(rest..end);
         } else {
             let start = out.len();
             encode(result, out);
-            let rest = start + VIN_KEY.len() + vin.as_bytes().len();
-            debug_assert_eq!(&out[start..start + VIN_KEY.len()], VIN_KEY);
-            debug_assert_eq!(&out[start + VIN_KEY.len()..rest], vin.as_bytes());
+            let rest = start + vin.prefixed().len();
+            debug_assert_eq!(&out[start..rest], vin.prefixed());
             *slot = (id, rest, out.len());
         }
         out.push(b'\n');
@@ -650,15 +680,70 @@ fn remembered(table: &[Option<(u64, CachedRow)>], id: u64) -> Option<&CachedRow>
 /// input order, or with `lines` as one object per line, each ending in a
 /// newline. Every index below the row count must appear exactly once. The
 /// decoder pool copies a batch's rows into place, then frees their text.
-pub(crate) fn join(batches: Vec<BatchRows>, lines: bool) -> String {
+pub(crate) fn join(mut batches: Vec<BatchRows>, lines: bool) -> String {
     use rayon::prelude::*;
 
+    batches.retain(|b| !b.rows.is_empty());
     let rows = batches.iter().map(BatchRows::len).sum::<usize>();
     if rows == 0 {
         return if lines { String::new() } else { "[]".into() };
     }
-    // Each row's offset in the output: first its length, then the sum of
-    // the lengths before it.
+    let open = usize::from(!lines);
+
+    // Fast path: when input was already sorted, every batch covers a
+    // contiguous input-index range. Sort the ~200 batches by start index and
+    // compute batch offsets in O(num_batches) instead of allocating and
+    // prefix-summing a per-row offset table.
+    if batches.len() > 1 && batches.iter().all(|b| b.contiguous_start.is_some()) {
+        batches.sort_unstable_by_key(|b| b.contiguous_start.unwrap());
+        let mut cursor = 0usize;
+        let mut tiles = true;
+        for b in &batches {
+            if b.contiguous_start != Some(cursor) {
+                tiles = false;
+                break;
+            }
+            cursor += b.len();
+        }
+        if tiles && cursor == rows {
+            let mut batch_starts = Vec::with_capacity(batches.len());
+            let mut len = open;
+            for b in &batches {
+                batch_starts.push(len);
+                len += b.total_bytes;
+            }
+            let mut out = Vec::<u8>::with_capacity(len);
+            let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
+            crate::install_batch_work(|| {
+                batches
+                    .into_par_iter()
+                    .zip(batch_starts.into_par_iter())
+                    .for_each(|(batch, start_off)| {
+                        let mut dst = base.at(start_off);
+                        for (index, row) in &batch.rows {
+                            let end = match (lines, *index + 1 == rows) {
+                                (true, _) => b'\n',
+                                (false, false) => b',',
+                                (false, true) => b']',
+                            };
+                            // SAFETY: batches tile `0..rows` with disjoint byte spans
+                            // `start_off..start_off + batch.total_bytes` inside `open..len`.
+                            dst = unsafe { row.write_to(&batch.texts, dst, end) };
+                        }
+                    });
+            });
+            if !lines {
+                out.spare_capacity_mut()[0].write(b'[');
+            }
+            // SAFETY: every byte in `0..len` was written above.
+            unsafe { out.set_len(len) };
+            debug_assert!(std::str::from_utf8(&out).is_ok());
+            // SAFETY: every row and delimiter is valid UTF-8.
+            return unsafe { String::from_utf8_unchecked(out) };
+        }
+    }
+
+    // General path (unsorted input or single batch): compute exact offset per row.
     let mut at = vec![usize::MAX; rows];
     for batch in &batches {
         for &(index, ref row) in &batch.rows {
@@ -666,7 +751,6 @@ pub(crate) fn join(batches: Vec<BatchRows>, lines: bool) -> String {
             at[index] = row.len() + 1;
         }
     }
-    let open = usize::from(!lines);
     let mut len = open;
     for offset in &mut at {
         len += std::mem::replace(offset, len);
@@ -682,7 +766,7 @@ pub(crate) fn join(batches: Vec<BatchRows>, lines: bool) -> String {
         // SAFETY: every index below `rows` has one row (checked above), so
         // the spans `at[index]..at[index] + row.len() + 1` tile `open..len`
         // without overlap, inside the capacity, and nothing else uses them.
-        unsafe { row.write_to(texts, base.at(at[index]), end) };
+        let _ = unsafe { row.write_to(texts, base.at(at[index]), end) };
     };
     crate::install_batch_work(|| {
         if batches.len() == 1 {

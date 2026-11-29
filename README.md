@@ -368,19 +368,19 @@ slower paths stop between chunks once 60 seconds have elapsed (e.g.,
 
 | output | 1 core | 4 cores | 8 cores | peak memory |
 |---|---:|---:|---:|---:|
-| `ultravin decode-compact` — `vins.parquet` + `vehicles.parquet` on disk | 2,195,779 | 5,930,218 | 8,158,552 | 0.7 GB |
-| Rust `ArrowDecoder::decode_batch` — all columns in memory | 1,906,412 | 5,380,576 | 7,385,574 | 1.6 GB |
-| Rust `decode_batch_json_at`, flat — one JSON string | 1,768,279 | 4,495,888 | 6,317,137 | 2.4 GB |
-| Python `decode_stream` — Arrow batches into pyarrow | 1,953,222 | 4,229,906 | 4,871,476 | 0.4 GB |
-| `ultravin decode-parquet` — one wide Parquet file on disk | 628,390 | 1,546,715 | 2,005,285 | 0.4 GB |
-| Python `decode_batch_json` — one JSON string | 1,023,732 | 1,548,296 | 1,744,895 | 11.4 GB |
-| Rust `decode_batch_json_at`, full — one JSON string | 503,279 | 1,188,861 | 1,635,001 | 7.3 GB |
-| `ultravin decode-batch --jsonl` — JSON lines on disk | 688,325 | 1,238,246 | 1,177,865 | 0.4 GB |
-| Python `decode_batch` — a dict per VIN | 830,685 | 1,019,735 | 994,541 | 1.4 GB |
-| Rust `decode_batch_flat_at` — flat results, every field read | 483,584 | 830,613 | 947,395 | 2.0 GB |
-| Rust `decode_batch_stream_at` — full results, every field read on the calling thread | 666,563 | 760,317 | 759,260 | 1.2 GB |
-| Rust `decode_batch_at` — full results, every field read | 567,697 | 666,650 | 693,453 | 2.1 GB |
-| Python `decode_batch(full=True)` — a dict per VIN with every element | 104,927 | 104,540 | 104,914 | 2.1 GB |
+| Rust `ArrowDecoder::decode_batch` — all columns in memory | 1,994,125 | 5,783,630 | 8,473,797 | 1.7 GB |
+| `ultravin decode-compact` — `vins.parquet` + `vehicles.parquet` on disk | 2,237,274 | 6,040,152 | 7,655,541 | 0.7 GB |
+| Rust `decode_batch_json_at`, flat — one JSON string | 1,801,357 | 4,579,164 | 6,489,136 | 2.4 GB |
+| Python `decode_stream` — Arrow batches into pyarrow | 2,003,419 | 4,518,566 | 5,217,580 | 0.5 GB |
+| `ultravin decode-parquet` — one wide Parquet file on disk | 649,761 | 1,653,885 | 2,205,597 | 0.5 GB |
+| Rust `decode_batch_json_at`, full — one JSON string | 504,947 | 1,187,018 | 1,634,934 | 7.3 GB |
+| Python `decode_batch_json` — one JSON string | 1,026,581 | 1,562,856 | 1,523,888 | 11.4 GB |
+| Python `decode_batch` — a dict per VIN | 838,447 | 994,746 | 981,319 | 1.4 GB |
+| Rust `decode_batch_flat_at` — flat results, every field read | 478,819 | 809,881 | 910,945 | 2.0 GB |
+| Rust `decode_batch_stream_at` — full results, every field read on the calling thread | 663,521 | 756,202 | 755,778 | 1.3 GB |
+| Rust `decode_batch_at` — full results, every field read | 563,725 | 643,857 | 691,978 | 2.0 GB |
+| `ultravin decode-batch --jsonl` — JSON lines on disk | 915,428 | 1,018,028 | 573,793 | 0.4 GB |
+| Python `decode_batch(full=True)` — a dict per VIN with every element | 103,849 | 103,434 | 104,430 | 2.1 GB |
 
 What the result is made of decides the speed, not the decode. A full result
 carries every vPIC element with 15 fields each; building a Python dict or a JSON
@@ -392,7 +392,7 @@ cells includes holding all 11.9M input VIN strings in the driver process
 (~0.5 GB in Rust, ~1.1 GB as a Python `list[str]`); the streaming file/Parquet
 paths stay at 0.4–0.7 GB.
 Reproduce with `uv run --frozen python -m scripts.bench.api_compare --corpus ny-sorted=target/bench/ny/ny-corpus-sorted.txt --workers 1 --workers 4 --workers 8 --seconds 60`;
-per-cell row counts, timed durations, and the synthetic corpus are in [the benchmark notes](docs/BENCHMARKS.md#by-output-november-28-2026).
+per-cell row counts, timed durations, and the synthetic corpus are in [the benchmark notes](docs/BENCHMARKS.md#by-output-november-29-2026).
 
 ultravin runs in-process with the database embedded — no server, no round-trip.
 The corgi rows are derived from that project's published per-VIN latency, and

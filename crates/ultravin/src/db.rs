@@ -153,12 +153,21 @@ pub struct Db {
     /// Elements some conversion reads: most items have none to look up.
     conversion_sources: OnceLock<crate::hash::ElementSet>,
     /// Per WMI string (slot = its first row), the deepest VIN position any of
-    /// its pattern keys constrains, filled on first use; `0` = not yet known.
-    wmi_key_depths: OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    /// its pattern keys constrains, filled on first use via `OnceLock` so
+    /// concurrent workers share one computation instead of racing on the same
+    /// cold WMI.
+    wmi_key_depths: OnceLock<Box<[OnceLock<u8>]>>,
     /// Per vinschema row, the deepest VIN position any of its pattern keys
-    /// constrains (`0` = not yet known, `>= 11` = computed). Schemas are shared
-    /// across many WMIs, so caching per schema avoids rescanning the pattern table.
-    schema_key_depths: OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    /// constrains (`>= 11`), filled via `OnceLock` so concurrent workers never
+    /// duplicate scans of large shared schemas.
+    schema_key_depths: OnceLock<Box<[OnceLock<u8>]>>,
+    /// Fallback cache for orphan `vinschemaid`s not present in `vinschema`.
+    orphan_schema_key_depths: OnceLock<std::sync::Mutex<IntMap<i32, u8>>>,
+    /// Number of `patterns_for` lookups before building the O(1) `pattern_ranges`
+    /// index; keeps cold single-VIN decodes off the 67 MiB pattern table scan.
+    pattern_lookups: std::sync::atomic::AtomicU32,
+    /// `vinschemaid -> pattern` slice bounds, built lazily on batch workloads.
+    pattern_ranges: OnceLock<Option<RowIndex>>,
 }
 
 /// The Make table's first id and one lazily filled slot per id in its span.
@@ -253,6 +262,9 @@ impl Db {
             conversion_sources: OnceLock::new(),
             wmi_key_depths: OnceLock::new(),
             schema_key_depths: OnceLock::new(),
+            orphan_schema_key_depths: OnceLock::new(),
+            pattern_lookups: std::sync::atomic::AtomicU32::new(0),
+            pattern_ranges: OnceLock::new(),
         }
     }
 
@@ -481,9 +493,26 @@ impl Db {
 
     /// Contiguous `pattern` rows for a vin schema id.
     pub fn patterns_for(&self, vinschemaid: i32) -> &[ArchivedPattern] {
-        slice_eq(self.a().pattern.as_slice(), vinschemaid, |p| {
-            p.vinschemaid.to_native()
-        })
+        use std::sync::atomic::Ordering;
+        let rows = self.a().pattern.as_slice();
+        if let Some(index) = self.pattern_ranges.get() {
+            return match index {
+                Some(index) => index.slice(rows, vinschemaid),
+                None => slice_eq(rows, vinschemaid, |p| p.vinschemaid.to_native()),
+            };
+        }
+        // Build the O(1) index once a workload has touched enough schemas to
+        // amortize one sequential scan, avoiding thousands of random 21-step
+        // binary searches across the 67 MiB pattern table.
+        if self.pattern_lookups.fetch_add(1, Ordering::Relaxed) >= 64 {
+            if let Some(index) = self
+                .pattern_ranges
+                .get_or_init(|| RowIndex::build(rows, |p| p.vinschemaid.to_native()))
+            {
+                return index.slice(rows, vinschemaid);
+            }
+        }
+        slice_eq(rows, vinschemaid, |p| p.vinschemaid.to_native())
     }
 
     fn schema_position(&self, id: i32) -> Option<usize> {
@@ -1038,16 +1067,16 @@ impl Db {
     /// and orphan schemas too). Key index `k` (1-based, a `[...]` class counts
     /// once) is VIN position `k + 3`; only `*` leaves a position unread.
     fn schema_key_depth(&self, schema_id: i32) -> u8 {
-        use std::sync::atomic::{AtomicU8, Ordering};
         let compute = || {
             let mut depth = 11u8;
-            let mut prev_key = u32::MAX;
+            let mut seen = [u32::MAX; 64];
             for p in self.patterns_for(schema_id) {
                 let key_id = p.keys.to_native();
-                if key_id == prev_key {
+                let slot = &mut seen[key_id as usize & 63];
+                if *slot == key_id {
                     continue;
                 }
-                prev_key = key_id;
+                *slot = key_id;
                 let key = self.s(key_id);
                 let bytes = key.as_bytes();
                 // Pure-ASCII keys without `%` or `[` have depth <= bytes.len() + 3,
@@ -1066,46 +1095,52 @@ impl Db {
             }
             depth
         };
-        let Some(pos) = self.schema_position(schema_id) else {
-            return compute();
-        };
-        let slots = self.schema_key_depths.get_or_init(|| {
-            (0..self.a().vinschema.len())
-                .map(|_| AtomicU8::new(0))
-                .collect()
-        });
-        let known = slots[pos].load(Ordering::Relaxed);
-        if known != 0 {
+        if let Some(pos) = self.schema_position(schema_id) {
+            let slots = self.schema_key_depths.get_or_init(|| {
+                (0..self.a().vinschema.len())
+                    .map(|_| OnceLock::new())
+                    .collect()
+            });
+            return *slots[pos].get_or_init(compute);
+        }
+        let cache = self
+            .orphan_schema_key_depths
+            .get_or_init(|| std::sync::Mutex::new(IntMap::default()));
+        if let Some(&known) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&schema_id)
+        {
             return known;
         }
         let depth = compute();
-        slots[pos].store(depth, Ordering::Relaxed);
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(schema_id, depth);
         depth
     }
 
     pub(crate) fn wmi_key_depth(&self, wmi: &str) -> Option<u8> {
-        use std::sync::atomic::{AtomicU8, Ordering};
         let rows = self.wmi_rows(wmi);
         let first = rows.first()?;
         let position = (std::ptr::from_ref(first) as usize - self.wmis().as_ptr() as usize)
             / std::mem::size_of::<ArchivedWmi>();
         let slots = self
             .wmi_key_depths
-            .get_or_init(|| (0..self.wmis().len()).map(|_| AtomicU8::new(0)).collect());
-        let known = slots[position].load(Ordering::Relaxed);
-        if known != 0 {
-            return Some(known);
-        }
-        let mut depth = 11u8;
-        'rows: for row in rows {
-            for link in self.wmi_vinschema_for(row.id.to_native()) {
-                depth = depth.max(self.schema_key_depth(link.vinschemaid.to_native()));
-                if depth == 17 {
-                    break 'rows;
+            .get_or_init(|| (0..self.wmis().len()).map(|_| OnceLock::new()).collect());
+        let depth = *slots[position].get_or_init(|| {
+            let mut depth = 11u8;
+            'rows: for row in rows {
+                for link in self.wmi_vinschema_for(row.id.to_native()) {
+                    depth = depth.max(self.schema_key_depth(link.vinschemaid.to_native()));
+                    if depth == 17 {
+                        break 'rows;
+                    }
                 }
             }
-        }
-        slots[position].store(depth, Ordering::Relaxed);
+            depth
+        });
         Some(depth)
     }
 
@@ -1423,9 +1458,19 @@ impl RowIndex {
 /// Contiguous sub-slice of `v` (sorted by `key`) whose key equals `target`.
 fn slice_eq<T, F: Fn(&T) -> i32>(v: &[T], target: i32, key: F) -> &[T] {
     let lo = v.partition_point(|r| key(r) < target);
-    // The upper bound can only lie in the suffix; searching `v[lo..]` halves the
-    // comparison count of the second binary search on the large tables.
-    let hi = lo + v[lo..].partition_point(|r| key(r) <= target);
+    let tail = &v[lo..];
+    if tail.first().is_none_or(|r| key(r) != target) {
+        return &[];
+    }
+    // Exponential search finds the upper bound on nearby cache lines/pages
+    // instead of binary-searching the entire remaining suffix.
+    let mut step = 1usize;
+    while step < tail.len() && key(&tail[step]) <= target {
+        step <<= 1;
+    }
+    let start = step >> 1;
+    let end = step.min(tail.len());
+    let hi = lo + start + tail[start..end].partition_point(|r| key(r) <= target);
     &v[lo..hi]
 }
 

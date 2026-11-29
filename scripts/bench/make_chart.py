@@ -2,7 +2,7 @@
 
 `assets/benchmark.svg` is the headline: ultravin against the other engines, from
 scripts/bench/results.json. `assets/api-benchmark.svg` compares ultravin's own
-output paths, from scripts/bench/api_compare_2026_11_28.json.
+output paths, from scripts/bench/api_compare_2026_11_29.json.
 
 Horizontal bars on a linear x-axis: the engines span ~5 orders of magnitude, so
 every SQL procedure collapses to a sliver next to ultravin — which is the honest
@@ -26,7 +26,7 @@ from pathlib import Path
 
 BENCH = Path(__file__).parent
 RESULTS = BENCH / "results.json"
-API_RESULTS = BENCH / "api_compare_2026_11_28.json"
+API_RESULTS = BENCH / "api_compare_2026_11_29.json"
 ASSETS = Path(__file__).resolve().parents[2] / "assets"
 OUT = ASSETS / "benchmark.svg"
 API_OUT = ASSETS / "api-benchmark.svg"
@@ -47,18 +47,18 @@ ROWS: list[tuple[str, str | dict[int, str], bool]] = [
 # (label, api_compare cell) top -> bottom, fastest at eight cores first.
 API_CORPUS = "ny-sorted"
 API_ROWS = [
-    ("decode-compact (two Parquet files)", "cli-decode-compact"),
     ("Rust: Arrow columns", "rust-arrow"),
+    ("decode-compact (two Parquet files)", "cli-decode-compact"),
     ("Rust: flat JSON", "rust-json-flat"),
     ("Python: decode_stream (Arrow)", "py-stream-arrow"),
     ("decode-parquet (one wide file)", "cli-decode-parquet"),
-    ("Python: decode_batch_json", "py-json-flat"),
     ("Rust: full JSON", "rust-json-full"),
-    ("decode-batch --jsonl", "cli-decode-batch"),
+    ("Python: decode_batch_json", "py-json-flat"),
     ("Python: decode_batch dicts", "py-dicts-flat"),
     ("Rust: flat results", "rust-batch-flat-read"),
     ("Rust: stream, full results", "rust-native-read"),
     ("Rust: full results", "rust-batch-full-read"),
+    ("decode-batch --jsonl", "cli-decode-batch"),
     ("Python: decode_batch full dicts", "py-dicts-full"),
 ]
 

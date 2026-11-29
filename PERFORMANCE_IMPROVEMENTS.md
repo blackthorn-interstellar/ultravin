@@ -32,6 +32,7 @@ identified as such.
 - [November 14: wide columns decode each vehicle once and encode in parallel](#november-14-wide-columns-decode-each-vehicle-once-and-encode-in-parallel)
 - [November 15: the JSONL writer writes each vehicle once per batch](#november-15-the-jsonl-writer-writes-each-vehicle-once-per-batch)
 - [November 28: by-output sweep across Arrow, Parquet, JSON, CLI, and Python](#november-28-by-output-sweep-across-arrow-parquet-json-cli-and-python)
+- [November 29: eliminate pattern-lookup contention, lazy Arrow builders, parallel concat, and async Parquet writes](#november-29-eliminate-pattern-lookup-contention-lazy-arrow-builders-parallel-concat-and-async-parquet-writes)
 - [Experiments we rejected or replaced](#experiments-we-rejected-or-replaced)
 - [SQL oracle and development resources](#sql-oracle-and-development-resources)
 - [Correctness and measurement rules](#correctness-and-measurement-rules)
@@ -1967,6 +1968,76 @@ paired this build with the previous decoder: 1.12–1.30× fewer cycles per VIN.
   1.22M, `cli-decode-compact` 964k, `cli-decode-batch` 891k, `rust-arrow`
   836k, `py-stream-arrow` 736k, `py-json-flat` 592k, `cli-decode-parquet`
   540k, `py-dicts-flat` 243k VIN/s (zero regressions).
+
+## November 29: eliminate pattern-lookup contention, lazy Arrow builders, parallel concat, and async Parquet writes
+
+- **Bottlenecks.** Re-profiling the November 28 release binaries with macOS
+  `sample` at 8 workers exposed four remaining hotspots:
+  1. `Db::schema_key_depth` still burned 1,489 samples (~50% of worker CPU) in
+     `cli-decode-compact` and 538 samples (#1 frame) in `rust-arrow`: bare
+     `AtomicU8` caches let all 8 workers race on cold WMIs/schemas, and
+     disassembly of `schema_key_depth` showed its remaining 513 samples were
+     100% inside `patterns_for`'s two 21-step binary searches across the 67 MiB
+     `pattern` table (random cache misses + 8-thread macOS soft page-fault
+     contention).
+  2. `arrow_io::ArrowColumn` eagerly allocated builders for all ~140 columns in
+     every worker chunk (~90 all-null columns allocated, null-filled, finished,
+     and concatenated single-threaded in `decode_rows` only to be discarded),
+     and `Runs::strings` still checked capacity per run.
+  3. `ParquetSink::write_all` wrote compressed row groups to disk synchronously
+     between parallel decode/encode passes, and `ParquetChunkIter` computed
+     `batch_working_bytes` twice per batch.
+  4. `json::join` allocated and prefix-summed a 200k-element per-row offset
+     array single-threaded even when batches already tiled `0..rows`
+     contiguously, `result_cache::Worker::store` issued redundant
+     `ArcSwapOption::store` calls on concurrent cold misses, and `Db::flatten`
+     built an intermediate `Vec<(&str, Flat<String>)>` before copying to
+     `Vec<(&str, FlatValue)>`.
+- **Mechanisms.**
+  - **Pattern range index & `OnceLock` key depths** ([db.rs](crates/ultravin/src/db.rs),
+    [result_cache.rs](crates/ultravin/src/result_cache.rs)): replaced
+    `wmi_key_depths` / `schema_key_depths` `AtomicU8` slots with `OnceLock<u8>`
+    (plus an orphan-schema cache and 64-slot `seen` table); replaced
+    `slice_eq`'s second `partition_point` with exponential upper-bound search;
+    added a lazily-triggered O(1) `pattern_ranges` `RowIndex` built once after
+    64 `patterns_for` calls (zero overhead on cold single-VIN decodes); skipped
+    redundant `ArcSwapOption::store` in `Worker::store` when a concurrent
+    worker already stored the same key.
+  - **Lazy Arrow builders & parallel `decode_rows`** ([arrow_io.rs](crates/ultravin/src/arrow_io.rs)):
+    made `ArrowColumn` start as `Empty` until its first non-null value; served
+    all-null columns directly via `NullTemplates` in `decode_rows` and
+    `ResultColumns::finish`; parallelized active-column `finish` + `concat` in
+    `decode_rows`; sorted `Runs::gather` active columns widest-first; wrote
+    `Runs::strings` directly into pre-reserved buffers.
+  - **Pipelined Parquet file writes & direct text chunks** ([parquet_io.rs](crates/ultravin/src/parquet_io.rs)):
+    removed duplicate `batch_working_bytes`; flushed compressed row groups
+    (`mpsc::sync_channel(1)` of `Vec<ArrowColumnChunk>`) on a scoped
+    background thread in `ParquetSink::write_all`; built `TextLines::next`
+    directly with `StringArray::new_unchecked`.
+  - **Contiguous JSON join & direct `Db::flatten`** ([json.rs](crates/ultravin/src/json.rs),
+    [lib.rs](crates/ultravin/src/lib.rs)): fused `{"vin":` + quoted VIN in
+    `Vin::Short` with 8-byte SWAR checking; added an O(num_batches) contiguous
+    fast path in `json::join`; built `FlatResult::attributes` in a single pass.
+- **Tried and dropped.** A per-batch 64-slot `FlatResult` template cache in
+  `decode_batch_flat_at` slowed 8-core `rust-batch-flat-read` by ~7% because
+  storing the template cloned all ~45 heap `String`s an extra time on every
+  distinct vehicle; keeping only the single-pass `Db::flatten` was faster.
+- **Correctness.** All 315 Rust tests (including byte-for-byte `RowGroups` vs
+  `ArrowWriter` parity) and 1,050 Python tests pass, and all per-cell checksums
+  match across 1, 4, and 8 cores and against `api_compare_2026_11_28.json`.
+- **Results (`api_compare_2026_11_28.json` → `api_compare_2026_11_29.json` 60s
+  runs on 11.9M `ny-sorted`, plus 2M `synthetic` 8c comparison).**
+
+  | cell | ny-sorted 8c (Nov 28 → Nov 29) | ny-sorted 1c (Nov 28 → Nov 29) | synthetic 8c (Nov 28 → Nov 29) |
+  |---|---:|---:|---:|
+  | `rust-arrow` | 7,386k → **8,474k** (+15%) | 1,906k → **1,994k** (+5%) | 836k → **1,176k** (+41%) |
+  | `rust-parquet` | 2,954k → **3,196k** (+8%) | 669k → **677k** (+1%) | 596k → **782k** (+31%) |
+  | `py-stream-arrow` | 4,871k → **5,218k** (+7%, 5.74M warm) | 1,953k → **2,003k** (+3%) | 736k → **946k** (+29%) |
+  | `cli-decode-parquet` | 2,005k → **2,206k** (+10%, 2.34M warm) | 628k → **650k** (+3%) | 540k → **691k** (+28%) |
+  | `rust-json-flat` | 6,317k → **6,489k** (+3%) | 1,768k → **1,801k** (+2%) | 1,224k → 1,203k |
+  | `cli-decode-compact` | 8,159k → 7,656k (8.25M warm) | 2,196k → **2,237k** (+2%) | 964k → **1,034k** (+7%) |
+  | `py-json-flat` | 1,745k → 1,524k (1.72M warm) | 1,024k → 1,027k | 592k → **661k** (+12%) |
+  | `rust-native-discard` | 8,792k → **9,070k** (+3%) | 2,512k → **2,575k** (+3%) | 1,616k → 1,617k |
 
 ## Experiments we rejected or replaced
 

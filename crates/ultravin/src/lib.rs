@@ -784,38 +784,6 @@ impl Db {
         })
     }
 
-    /// [`Db::decode_batch_map_at`] collected in input order, writing directly
-    /// into the final output buffer from worker threads so the calling thread
-    /// neither scatters results nor copies out of a second `Vec<Option<T>>`.
-    fn batch_map_at<'db, T: Send>(
-        &'db self,
-        inputs: &[String],
-        years: Option<&[Option<i32>]>,
-        now_micros: i64,
-        stream_min_rows: usize,
-        convert: impl Fn(&DecodeResult<'db>) -> T + Sync,
-    ) -> Vec<T> {
-        if inputs.len() < stream_min_rows {
-            return batch_at(self, inputs, years, now_micros, |_, r| convert(&r.full()));
-        }
-        let mut out = DirectOut::new(inputs.len());
-        let writer = out.writer();
-        self.batch_stream_at(
-            inputs,
-            years,
-            now_micros,
-            |batch| {
-                for (index, result) in batch.input_indices().zip(batch.iter()) {
-                    // SAFETY: each input index appears in exactly one batch.
-                    unsafe { writer.write(index, convert(result)) };
-                }
-            },
-            |_, ()| {},
-        )
-        .expect("native decode workers");
-        out.into_vec()
-    }
-
     /// JSON of every input, full or flat: an array, or with `jsonl` one
     /// object per line, each line ending in a newline. Workers write each
     /// row's text, once per result id they see, and the decoder pool copies
@@ -878,19 +846,67 @@ impl Db {
     }
 
     /// [`Db::decode_batch_flat`] at an explicit instant.
-    pub fn decode_batch_flat_at(
-        &self,
+    pub fn decode_batch_flat_at<'db>(
+        &'db self,
         inputs: &[String],
         years: Option<&[Option<i32>]>,
         now_micros: i64,
-    ) -> Vec<FlatResult<'_>> {
-        self.batch_map_at(inputs, years, now_micros, FLAT_STREAM_MIN_ROWS, |result| {
-            self.flatten(result)
-        })
+    ) -> Vec<FlatResult<'db>> {
+        if inputs.len() < FLAT_STREAM_MIN_ROWS {
+            return batch_at(self, inputs, years, now_micros, |_, r| {
+                self.flatten(&r.full())
+            });
+        }
+        let mut out = DirectOut::<FlatResult<'db>>::new(inputs.len());
+        let writer = out.writer();
+        self.batch_stream_at(
+            inputs,
+            years,
+            now_micros,
+            |batch| {
+                for (index, result) in batch.input_indices().zip(batch.iter()) {
+                    // SAFETY: each input index appears in exactly one batch.
+                    unsafe { writer.write(index, self.flatten(result)) };
+                }
+            },
+            |_, ()| {},
+        )
+        .expect("native decode workers");
+        out.into_vec()
     }
 
     /// `result` as a [`FlatResult`], as `FlatResult::from` makes it.
     pub fn flatten<'a>(&self, result: &DecodeResult<'a>) -> FlatResult<'a> {
+        let attributes = if self.unique_public_variables() {
+            let mut attrs: Vec<(&'a str, FlatValue)> = Vec::with_capacity(result.elements.len());
+            let mut previous: Option<i32> = None;
+            for e in result.elements.iter() {
+                if previous == Some(e.element_id) {
+                    if let Some((_, FlatValue::Many(list))) = attrs.last_mut() {
+                        list.push(e.value.as_ref().to_owned());
+                    }
+                } else {
+                    previous = Some(e.element_id);
+                    let val = e.value.as_ref().to_owned();
+                    attrs.push((
+                        e.variable,
+                        if tables::is_exempt(e.element_id) {
+                            FlatValue::Many(vec![val])
+                        } else {
+                            FlatValue::One(val)
+                        },
+                    ));
+                }
+            }
+            attrs
+        } else {
+            flat_values(flatten_values(
+                result
+                    .elements
+                    .iter()
+                    .map(|e| (e.variable, e.element_id, e.value.as_ref().to_owned())),
+            ))
+        };
         FlatResult {
             vin: result.vin.clone(),
             wmi: result.wmi.clone(),
@@ -899,7 +915,7 @@ impl Db {
             error_codes: result.error_codes.clone(),
             check_digit_valid: result.check_digit_valid,
             corrected_vin: result.corrected_vin.clone(),
-            attributes: flat_values(self.flatten_map(result, |e| e.value.to_string())),
+            attributes,
         }
     }
 

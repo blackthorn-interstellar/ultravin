@@ -447,6 +447,13 @@ impl Worker {
             return None;
         }
         debug_assert!(result.check_digit_valid);
+        let slot = table.slot(index).get_or_init(ArcSwapOption::empty);
+        // When concurrent workers miss the same cold key at once, only the
+        // first publishes it; skipping duplicate stores avoids redundant
+        // `DecodeResult` clones and `arc_swap` reader-wait contention.
+        if slot.load().as_ref().is_some_and(|entry| entry.key == key) {
+            return None;
+        }
         self.recent_stores += 1;
         let elements = result.elements.to_mut();
         let spare = (elements.capacity() > elements.len() + elements.len() / 8).then(|| {
@@ -465,10 +472,7 @@ impl Worker {
             corrected_vin: String::new(),
             elements: result.elements.share(),
         };
-        table
-            .slot(index)
-            .get_or_init(ArcSwapOption::empty)
-            .store(Some(Arc::new(Entry { key, id, result })));
+        slot.store(Some(Arc::new(Entry { key, id, result })));
         spare
     }
 }
