@@ -579,3 +579,32 @@ def test_verify_refuses_empty_truncated_and_duplicate_keys(tmp_path: Path) -> No
     with pytest.raises(typer.Exit) as exc:
         answerkey.verify(key=str(dup), strict_artifact=True, workers=1)
     assert exc.value.exit_code == 2
+
+
+def test_verify_accepts_concatenated_multi_shard_key_and_rejects_truncation(tmp_path: Path, capsys) -> None:
+    vins = ultravin.generate(4, seed=31)
+    hashes = answerkey.ultravin_hashes(vins)
+    manifest = json.loads(answerkey.MANIFEST.read_text())
+    base = {"month": manifest["month"], "artifact_blake3": manifest["artifact_blake3"]}
+
+    merged = tmp_path / "merged.jsonl"
+    with merged.open("w") as fh:
+        fh.write(json.dumps({**base, "shard": 0, "shards": 2, "count": 2}) + "\n")
+        for v, h in zip(vins[:2], hashes[:2], strict=True):
+            fh.write(json.dumps([v, h]) + "\n")
+        fh.write(json.dumps({**base, "shard": 1, "shards": 2, "count": 2}) + "\n")
+        for v, h in zip(vins[2:], hashes[2:], strict=True):
+            fh.write(json.dumps([v, h]) + "\n")
+
+    header, entries = answerkey.read_key(merged)
+    assert header["count"] == 4
+    assert len(entries) == 4
+    answerkey.verify(key=str(merged), strict_artifact=True, workers=1)
+    assert "every answer matches" in capsys.readouterr().out
+
+    # Drop one entry from the second shard; total count must mismatch.
+    short = tmp_path / "short.jsonl"
+    short.write_text("\n".join(merged.read_text().splitlines()[:-1]) + "\n")
+    with pytest.raises(typer.Exit) as exc:
+        answerkey.verify(key=str(short), strict_artifact=True, workers=1)
+    assert exc.value.exit_code == 2

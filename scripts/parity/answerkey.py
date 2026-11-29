@@ -373,10 +373,13 @@ def read_key(path: Path) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """Headers and answers out of a key file.
 
     A published key is the shards concatenated, so headers appear throughout it,
-    not just on line one. Objects are headers, arrays are answers.
+    not just on line one. Objects are headers, arrays are answers. When shards
+    declare per-shard ``count`` values, the returned header carries their sum.
     """
     header: dict[str, Any] = {}
     entries: list[tuple[str, str]] = []
+    declared = 0
+    saw_count = False
     with path.open() as fh:
         for line in fh:
             line = line.strip()
@@ -390,9 +393,14 @@ def read_key(path: Path) -> tuple[dict[str, Any], list[tuple[str, str]]]:
                 ):
                     msg = f"{path.name} mixes shards from different builds"
                     raise ValueError(msg)
-                header = row
+                if "count" in row:
+                    declared += row["count"]
+                    saw_count = True
+                header = dict(row)
             else:
                 entries.append((row[0], row[1]))
+    if saw_count:
+        header["count"] = declared
     return header, entries
 
 
