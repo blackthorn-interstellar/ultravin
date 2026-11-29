@@ -255,11 +255,15 @@ def _check(case: dict[str, Any]) -> dict[str, Any] | None:
         return {"vin": vin, "mode": case["mode"], "note": case.get("note"), "error": repr(e)[:300]}
     if d["ok"]:
         return None
+    try:
+        fp: dict[str, Any] | None = normalize.fingerprint(d)
+    except TypeError:
+        fp = None
     return {
         "vin": vin,
         "mode": case["mode"],
         "note": case.get("note"),
-        "fingerprint": normalize.fingerprint(d),
+        "fingerprint": fp,
         "field_diffs": d["field_diffs"][:30],
         "missing": [r["element_id"] for r in d["missing"]],
         "extra": [r["element_id"] for r in d["extra"]],

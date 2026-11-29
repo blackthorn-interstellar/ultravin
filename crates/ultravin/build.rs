@@ -41,6 +41,10 @@ fn main() {
     if data_dir.is_dir() {
         println!("cargo:rerun-if-changed={}", data_dir.display());
     }
+    let manifest_path = data_dir.join("manifest.json");
+    if manifest_path.is_file() {
+        println!("cargo:rerun-if-changed={}", manifest_path.display());
+    }
 
     let artifact = match env_path("ULTRAVIN_DATA") {
         Some(p) => {
@@ -57,13 +61,14 @@ fn main() {
         None => {
             let local = data_dir.join("vpic.rkyv");
             if local.is_file() {
+                println!("cargo:rerun-if-changed={}", local.display());
                 local
             } else {
                 download::fetch(&data_dir, &out_dir).unwrap_or_else(|| placeholder(&out_dir))
             }
         }
     };
-    emit_provenance(&data_dir.join("manifest.json"), &artifact);
+    emit_provenance(&manifest_path, &artifact);
     println!("cargo:rustc-env=ULTRAVIN_ARTIFACT={}", artifact.display());
 }
 
@@ -93,6 +98,12 @@ fn emit_provenance(manifest: &Path, artifact: &Path) {
         println!("cargo:rustc-env={env_key}={value}");
     }
     let bytes = read(artifact, "selected artifact");
+    if let Err(e) = tables::check_header(&bytes) {
+        panic!(
+            "selected artifact: {} has an invalid header: {e}",
+            artifact.display()
+        );
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(&bytes[tables::HEADER_LEN..]);
     hasher.update(&bytes[10..14]);
@@ -199,7 +210,8 @@ mod download {
         // A deleted cache file must re-run this script, not break include_bytes!.
         println!("cargo:rerun-if-changed={}", path.display());
         if path.is_file() {
-            if artifact_blake3(&read(&path, "cached artifact")) == want {
+            let cached = read(&path, "cached artifact");
+            if super::tables::check_header(&cached).is_ok() && artifact_blake3(&cached) == want {
                 return Some(path);
             }
             println!(

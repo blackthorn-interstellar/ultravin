@@ -245,8 +245,8 @@ fn predict_native_slots(
     let max_inflight_rows = workers * batch_size * slots_per_worker;
     // A seed estimate, not a guarantee: the plan's measured cache-miss rate,
     // scaled by calibrated speed and, under the budget, by in-flight rows.
-    let full =
-        native_plan_miss_rate(workers) * single_core_rows_per_second / NATIVE_PLAN_REFERENCE_SINGLE;
+    let full = single_core_rows_per_second
+        * (native_plan_miss_rate(workers) / NATIVE_PLAN_REFERENCE_SINGLE);
     let estimated =
         full * (batch_size * slots_per_worker) as f64 / (plan_batch * plan_slots) as f64;
 

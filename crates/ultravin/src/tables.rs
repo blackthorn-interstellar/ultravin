@@ -703,6 +703,17 @@ fn check_element_ids(a: &ArchivedVpicData) -> Result<(), String> {
             "element id {max} exceeds cap {MAX_ELEMENT_ID} (artifact rejected)"
         ));
     }
+    let max_default = a
+        .defaultvalue
+        .iter()
+        .map(|d| d.elementid.to_native())
+        .max()
+        .unwrap_or(-1);
+    if max_default > MAX_ELEMENT_ID {
+        return Err(format!(
+            "defaultvalue element id {max_default} exceeds cap {MAX_ELEMENT_ID} (artifact rejected)"
+        ));
+    }
     Ok(())
 }
 

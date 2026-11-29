@@ -46,6 +46,31 @@ def test_decode_clock_has_no_history_and_normalizes_timezones() -> None:
     assert uv.decode(VIN, now=NOW.astimezone(timezone(timedelta(hours=-8)))) == uv.decode(VIN, now=NOW)
 
 
+def test_decode_clock_handles_custom_naive_tzinfo_and_max_datetime() -> None:
+    from datetime import tzinfo  # noqa: PLC0415
+
+    class NaiveTz(tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+        def dst(self, dt):
+            return None
+
+        def tzname(self, dt):
+            return None
+
+    assert uv.decode(VIN, now=NOW.replace(tzinfo=NaiveTz())) == uv.decode(VIN, now=NOW)
+    # Must not round 9999-12-31 23:59:59.999999 UTC up to 10000-01-01 via f64.
+    table = pa.table(
+        uv.decode_stream(
+            pa.table({"vin": [VIN]}),
+            columns=["Make"],
+            now=datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
+        )
+    )
+    assert table.schema.metadata[b"ultravin.now_micros"] == b"253402300799000000"
+
+
 @pytest.mark.parametrize("method", ["decode", "decode_json", "decode_batch", "decode_batch_json", "decode_stream"])
 def test_decode_clock_rejects_non_datetimes(method: str) -> None:
     source = pa.table({"vin": [VIN]}) if method == "decode_stream" else [VIN] if "batch" in method else VIN

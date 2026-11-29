@@ -197,30 +197,93 @@ impl Importer {
     }
 }
 
+/// Hard ceiling on decompressed SQL bytes read from a zip dump (~320 MB in
+/// practice; 4 GiB leaves generous headroom while stopping deflate bombs).
+const MAX_SQL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Artifact builder format version hashed into `artifact_blake3`. Keep decoupled
+/// from `CARGO_PKG_VERSION` so stamped releases and untagged builds of the same
+/// dump always produce byte-identical artifacts.
+const BUILDER_VERSION: u32 = 0;
+
+struct CappedRead<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for CappedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let n_u64 = n as u64;
+        if n_u64 > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decompressed SQL exceeds {MAX_SQL_BYTES}-byte safety limit"),
+            ));
+        }
+        self.remaining -= n_u64;
+        Ok(n)
+    }
+}
+
+fn select_zip_entry(archive: &mut zip::ZipArchive<File>) -> Result<usize, Box<dyn Error>> {
+    let mut first_file = None;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name()?;
+        if name.starts_with("__MACOSX/") {
+            continue;
+        }
+        if name.to_ascii_lowercase().ends_with(".sql") {
+            return Ok(i);
+        }
+        if first_file.is_none() {
+            first_file = Some(i);
+        }
+    }
+    first_file.ok_or_else(|| "zip archive contains no SQL file entry".into())
+}
+
 fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
     let dump_sha256 = sha256_file(&cli.dump)?;
 
-    // Obtain a line reader over the SQL and the logical dump file name.
-    let is_zip = cli.dump.extension().and_then(|e| e.to_str()) == Some("zip");
-    let (reader, dump_file): (Box<dyn BufRead>, String) = if is_zip {
+    // Stream the SQL directly without buffering the whole ~320 MB dump in RAM.
+    let is_zip = cli
+        .dump
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip {
         let mut archive = zip::ZipArchive::new(File::open(&cli.dump)?)?;
-        let entry = archive.by_index(0)?;
-        let name = entry.name()?.into_owned();
-        // Read the entry fully (the SQL part is ~320MB; the zip reader is not Send).
-        let mut buf = Vec::new();
-        let mut e = entry;
-        e.read_to_end(&mut buf)?;
-        (Box::new(BufReader::new(std::io::Cursor::new(buf))), name)
+        let idx = select_zip_entry(&mut archive)?;
+        let entry = archive.by_index(idx)?;
+        let dump_file = entry.name()?.into_owned();
+        let reader = BufReader::new(CappedRead {
+            inner: entry,
+            remaining: MAX_SQL_BYTES,
+        });
+        import_sql(cli, reader, dump_file, dump_sha256)
     } else {
-        let name = cli
+        let dump_file = cli
             .dump
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("dump.sql")
             .to_string();
-        (Box::new(BufReader::new(File::open(&cli.dump)?)), name)
-    };
+        let reader = BufReader::new(File::open(&cli.dump)?);
+        import_sql(cli, reader, dump_file, dump_sha256)
+    }
+}
 
+fn import_sql(
+    cli: &Cli,
+    reader: impl BufRead,
+    dump_file: String,
+    dump_sha256: String,
+) -> Result<(), Box<dyn Error>> {
     // Clear prior output so deleted objects don't linger.
     for sub in ["schema", "procs"] {
         let p = cli.out.join(sub);
@@ -333,12 +396,6 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Build the embedded artifact (deterministic content-addressed product).
-    let builder_version: u32 = env!("CARGO_PKG_VERSION")
-        .split('.')
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
     // The cover is computed for the data month's own year, so the artifact is a
     // pure function of the dump.
     let cover_year: i32 = cli
@@ -347,7 +404,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         .next()
         .and_then(|y| y.parse().ok())
         .unwrap_or(2026);
-    let (artifact, artifact_blake3) = builder.build(builder_version, cover_year);
+    let (artifact, artifact_blake3) = builder.build(BUILDER_VERSION, cover_year)?;
     let artifact_bytes = artifact.len();
     artifact::write_bytes(&cli.emit_artifact, &artifact)?;
 

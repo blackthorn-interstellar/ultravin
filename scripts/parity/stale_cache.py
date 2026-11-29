@@ -497,7 +497,11 @@ def repin_verdict(
     repinned = diff_rows(oracle_rows, ultravin_rows(mine))
     if repinned["ok"]:
         return COLLAPSED
-    if is_expected_divergence(vin, fingerprint(repinned), {"model_year": year}, cells):
+    try:
+        fp = fingerprint(repinned)
+    except TypeError:
+        return NOT_THIS_CLASS
+    if is_expected_divergence(vin, fp, {"model_year": year}, cells):
         return COLLAPSED
     return NOT_THIS_CLASS
 

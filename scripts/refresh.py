@@ -952,6 +952,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     head_registry = (head_json("scripts/known_problems.json") or {}).get("entries")
     freeze = sh(freeze_command(corpus_vins_file(head_corpus)), capture=True)
     print(freeze.stdout, end="")
+    if freeze.stderr:
+        sys.stderr.write(freeze.stderr)
     skipped = parse_freeze_skips(freeze.stdout)
     corpus = json.loads(CORPUS.read_text())
     shape_changes = deviation_shape_changes(head_corpus, head_registry, corpus, _KNOWN_PROBLEMS)
@@ -1096,9 +1098,18 @@ def main(argv: list[str] | None = None) -> int:
         # (the gate-failure path writes a full report; this path otherwise
         # leaves only the workflow log).
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
-        (REPORT_DIR / "failure.json").write_text(
-            json.dumps({"failed_command": e.cmd, "returncode": e.returncode}, indent=2) + "\n"
-        )
+        stdout = e.stdout if isinstance(e.stdout, str) else ""
+        stderr = e.stderr if isinstance(e.stderr, str) else ""
+        if stdout:
+            sys.stdout.write(stdout[-4000:])
+        if stderr:
+            sys.stderr.write(stderr[-4000:])
+        payload: dict[str, object] = {"failed_command": e.cmd, "returncode": e.returncode}
+        if stdout:
+            payload["stdout_tail"] = stdout[-4000:]
+        if stderr:
+            payload["stderr_tail"] = stderr[-4000:]
+        (REPORT_DIR / "failure.json").write_text(json.dumps(payload, indent=2) + "\n")
         log(f"mechanical failure: {e.cmd} exited {e.returncode} (context in {REPORT_DIR / 'failure.json'})")
         return 1
 

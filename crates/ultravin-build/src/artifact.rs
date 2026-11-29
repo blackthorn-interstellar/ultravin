@@ -137,12 +137,13 @@ pub fn copy_columns(line: &str) -> Vec<String> {
     let Some(start) = line.find('(') else {
         return Vec::new();
     };
-    let Some(end) = line.find(')') else {
+    let rest = &line[start + 1..];
+    let Some(end) = rest.find(')') else {
         return Vec::new();
     };
-    line[start + 1..end]
+    rest[..end]
         .split(',')
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().trim_matches('"').to_string())
         .collect()
 }
 
@@ -388,7 +389,11 @@ impl ArtifactBuilder {
     /// `cover_year` is the model year the behavioural cover is computed for —
     /// taken from the data month, never the system clock, so the artifact stays
     /// reproducible from the dump bytes alone.
-    pub fn build(mut self, builder_version: u32, cover_year: i32) -> (Vec<u8>, String) {
+    pub fn build(
+        mut self,
+        builder_version: u32,
+        cover_year: i32,
+    ) -> Result<(Vec<u8>, String), String> {
         // --- Total-order sorts.
         self.wmi
             .sort_by(|a, b| a.wmi.cmp(&b.wmi).then(a.id.cmp(&b.id)));
@@ -593,13 +598,12 @@ impl ArtifactBuilder {
         // it cannot exist until the artifact does. Serialize, load, compute,
         // serialize again with it filled in.
         let staged = serialize_artifact(&data, builder_version);
-        match ultravin::Db::from_bytes(&staged) {
-            Ok(db) => data.cover = ultravin::cover::compute(&db, cover_year),
-            Err(e) => eprintln!("warning: cover not computed ({e})"),
-        }
+        let db = ultravin::Db::from_bytes(&staged)
+            .map_err(|e| format!("built artifact failed validation: {e}"))?;
+        data.cover = ultravin::cover::compute(&db, cover_year);
         let bytes = serialize_artifact(&data, builder_version);
         let hex = ultravin::tables::artifact_blake3_hex(&bytes);
-        (bytes, hex)
+        Ok((bytes, hex))
     }
 }
 

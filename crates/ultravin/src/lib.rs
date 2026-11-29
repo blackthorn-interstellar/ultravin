@@ -1503,12 +1503,23 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
     }))
 }
 
-/// The `source` text of every default record. A static has its own address,
-/// so an element borrowing exactly these bytes is a record copy.
-static DEFAULT_RECORD_SOURCE: [u8; 7] = *b"Default";
+/// The `source` text of every default record. Wrapping it in `UnsafeCell`
+/// places the static in a mutable data section so LLVM `ConstantMerge` and
+/// linker string-merging can never fold an identical `"Default"` literal onto
+/// its address; borrowing these exact bytes therefore unambiguously identifies
+/// a default record copy.
+struct UniqueRecordSource(std::cell::UnsafeCell<[u8; 7]>);
+
+// SAFETY: the bytes inside are never mutated after initialization.
+unsafe impl Sync for UniqueRecordSource {}
+
+static DEFAULT_RECORD_SOURCE: UniqueRecordSource =
+    UniqueRecordSource(std::cell::UnsafeCell::new(*b"Default"));
 
 fn default_record_source() -> &'static str {
-    std::str::from_utf8(&DEFAULT_RECORD_SOURCE).expect("ASCII")
+    // SAFETY: `DEFAULT_RECORD_SOURCE` is immutable ASCII for the process lifetime.
+    let bytes = unsafe { &*DEFAULT_RECORD_SOURCE.0.get() };
+    std::str::from_utf8(bytes).expect("ASCII")
 }
 
 /// Empty `elements`, skipping the drop checks of default record copies: every
@@ -1526,7 +1537,7 @@ pub(crate) fn clear_elements(elements: &mut Vec<DecodedElement<'_>>) {
             let is_record = matches!(
                 &(*element).source,
                 std::borrow::Cow::Borrowed(source)
-                    if std::ptr::eq(source.as_ptr(), DEFAULT_RECORD_SOURCE.as_ptr())
+                    if std::ptr::eq(source.as_ptr(), DEFAULT_RECORD_SOURCE.0.get().cast::<u8>())
             );
             if !is_record {
                 std::ptr::drop_in_place(element);
@@ -3144,7 +3155,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(debug_assertions)]
     fn a_stream_started_on_the_decoder_pool_is_refused() {
         if !db().is_loaded() {
             return;
@@ -3154,9 +3164,12 @@ mod tests {
             batch_pool().install(|| decode_batch_at(&inputs, None, 0).len())
         });
         let payload = started.expect_err("refused");
-        assert!(payload
+        let message = payload
             .downcast_ref::<&str>()
-            .is_some_and(|message| message.contains("decoder-pool thread")));
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(message.contains("decoder-pool thread"), "{message}");
     }
 
     #[test]

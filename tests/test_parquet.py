@@ -998,3 +998,24 @@ def test_cli_decode_compact_reports_a_missing_source_without_a_traceback(tmp_pat
     result = run_cli("decode-compact", str(tmp_path / "missing.txt"), str(tmp_path / "out"))
     assert result.returncode == 2
     assert result.stderr.startswith(f"error: {tmp_path / 'missing.txt'}: ")
+
+
+def test_released_arrow_capsules_raise_value_error_instead_of_crashing() -> None:
+    pair = pa.array([HONDA], type=pa.string_view()).__arrow_c_array__()
+
+    class ReusedPair:
+        def __arrow_c_array__(self, requested_schema=None):
+            return pair
+
+    assert pa.table(uv.decode_stream(ReusedPair(), columns=[MAKE])).num_rows == 1
+    with pytest.raises(ValueError, match="already released"):
+        uv.decode_stream(ReusedPair(), columns=[MAKE])
+
+    live_schema = pa.string_view().__arrow_c_schema__()
+
+    class MixedCapsules:
+        def __arrow_c_array__(self, requested_schema=None):
+            return (live_schema, pair[1])
+
+    with pytest.raises(ValueError, match="already released"):
+        uv.decode_stream(MixedCapsules(), columns=[MAKE])

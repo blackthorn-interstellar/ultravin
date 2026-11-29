@@ -302,7 +302,7 @@ mod tests {
             }
             builder.end_copy();
         }
-        let (bytes, _) = builder.build(0, 2021);
+        let (bytes, _) = builder.build(0, 2021).unwrap();
         Db::from_bytes(&bytes).unwrap()
     }
 

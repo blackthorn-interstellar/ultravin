@@ -741,10 +741,11 @@ impl Db {
         debug_assert!(order.is_none_or(|order| order.len() == inputs.len()));
         // Workers are jobs on the decoder pool: a caller that is one of its
         // threads would wait on workers that may need that very thread.
-        debug_assert!(
-            crate::batch_pool().current_thread_index().is_none(),
-            "a native stream must not be started from a decoder-pool thread"
-        );
+        if crate::batch_pool().current_thread_index().is_some() {
+            return Err(NativeStreamError::InvalidConfig(
+                "a native stream must not be started from a decoder-pool thread",
+            ));
+        }
         let config = config.validate()?;
         if inputs.is_empty() {
             return Ok(());
@@ -782,7 +783,9 @@ impl Db {
             now_micros,
             current_year: current_year_at(now_micros),
             batch_size: config.batch_size,
-            max_batch_size: config.batch_size + config.max_inflight_rows / active_workers,
+            max_batch_size: config
+                .batch_size
+                .saturating_add(config.max_inflight_rows / active_workers),
             retain_results,
             result_table: &result_table,
             convert: &convert,
@@ -1545,5 +1548,14 @@ mod tests {
         PANIC_DECODE_BATCH.store(usize::MAX, SeqCst);
         PANIC_DECODE_INPUT.store(usize::MAX, SeqCst);
         assert!(batch_spans(&inputs, config).iter().any(|&(_, len)| len > 2));
+    }
+
+    #[test]
+    fn starting_stream_from_decoder_pool_returns_error_instead_of_deadlocking() {
+        let inputs = inputs();
+        let err = crate::batch_pool()
+            .install(|| decode_native_stream_at(&inputs, None, NOW, recycling_config(), |_| {}))
+            .unwrap_err();
+        assert!(matches!(err, NativeStreamError::InvalidConfig(_)), "{err}");
     }
 }

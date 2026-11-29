@@ -547,3 +547,35 @@ def test_fetching_a_new_month_leaves_the_directory_verifiable(tmp_path: Path, mo
     answerkey.fetch(dest=str(tmp_path), tag="")
     answerkey.verify(key=str(tmp_path), strict_artifact=True, workers=1)  # no raise == green
     assert sorted(p.name for p in tmp_path.iterdir()) == ["answerkey-1999_01.jsonl.bak", asset, "pin.json"]
+
+
+def test_verify_refuses_empty_truncated_and_duplicate_keys(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(typer.Exit) as exc:
+        answerkey.verify(key=str(empty_dir), strict_artifact=True, workers=1)
+    assert exc.value.exit_code == 2
+
+    empty_file = _real_key(tmp_path / "empty.jsonl", [])
+    with pytest.raises(typer.Exit) as exc:
+        answerkey.verify(key=str(empty_file), strict_artifact=True, workers=1)
+    assert exc.value.exit_code == 2
+
+    vin = ultravin.generate(1, seed=29)[0]
+    h = answerkey.ultravin_hashes([vin])[0]
+    manifest = json.loads(answerkey.MANIFEST.read_text())
+    truncated = _write_key(
+        tmp_path / "truncated.jsonl",
+        [(vin, h)],
+        month=manifest["month"],
+        artifact_blake3=manifest["artifact_blake3"],
+        count=2,
+    )
+    with pytest.raises(typer.Exit) as exc:
+        answerkey.verify(key=str(truncated), strict_artifact=True, workers=1)
+    assert exc.value.exit_code == 2
+
+    dup = _real_key(tmp_path / "dup.jsonl", [(vin, h), (vin, h)])
+    with pytest.raises(typer.Exit) as exc:
+        answerkey.verify(key=str(dup), strict_artifact=True, workers=1)
+    assert exc.value.exit_code == 2

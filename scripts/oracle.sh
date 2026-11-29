@@ -62,7 +62,7 @@ case "$cmd" in
     dump="${1:?$(usage)}"
     echo "loading $dump into the oracle (this takes a few minutes for ~11M rows)..."
     case "$dump" in
-      *.zip) unzip -p "$dump" ;;
+      *.zip) unzip -p "$dump" '*.sql' ;;
       *)     cat "$dump" ;;
     esac | fast_procs | docker compose exec -T "$SVC" psql -q -U postgres -d vpic
     echo "loaded:"
@@ -92,18 +92,33 @@ case "$cmd" in
     ;;
   pool-load)
     dump="${1:?$(usage)}"
-    tmp="$(mktemp -t vpic-dump-XXXXXX.sql)"
+    tmp="$(mktemp "${TMPDIR:-/tmp}/vpic-dump-XXXXXX")"
+    logdir="$(mktemp -d "${TMPDIR:-/tmp}/vpic-load-XXXXXX")"
+    trap 'rm -rf "$tmp" "$logdir"' EXIT
     echo "extracting $dump -> $tmp ..."
     case "$dump" in
-      *.zip) unzip -p "$dump" ;;
+      *.zip) unzip -p "$dump" '*.sql' ;;
       *)     cat "$dump" ;;
     esac | fast_procs > "$tmp"
     echo "loading all 5 oracles in parallel ..."
+    pids=()
+    svcs=()
     for svc in $POOL; do
-      ( docker compose exec -T "$svc" psql -q -U postgres -d vpic < "$tmp" >/dev/null 2>&1 && echo "  loaded $svc" ) &
+      ( docker compose exec -T "$svc" psql -q -U postgres -d vpic < "$tmp" >"$logdir/$svc.log" 2>&1 && echo "  loaded $svc" ) &
+      pids+=("$!")
+      svcs+=("$svc")
     done
-    wait
-    rm -f "$tmp"
+    failed=0
+    for i in "${!pids[@]}"; do
+      if ! wait "${pids[$i]}"; then
+        echo "  FAILED loading ${svcs[$i]}:" >&2
+        tail -n 20 "$logdir/${svcs[$i]}.log" >&2 || true
+        failed=1
+      fi
+    done
+    if [ "$failed" -ne 0 ]; then
+      exit 1
+    fi
     for svc in $POOL; do
       n="$(docker compose exec -T "$svc" psql -tA -U postgres -d vpic -c 'select count(*) from vpic.pattern;' 2>/dev/null | tr -d '[:space:]')"
       echo "  $svc: $n patterns"

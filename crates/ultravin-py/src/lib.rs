@@ -897,22 +897,31 @@ const GENERATE_MAX: usize = 10_000_000;
 /// publication dates it ends up compared against are calendar days anyway.
 fn clock_from(now: &Bound<'_, PyDateTime>) -> PyResult<(i64, i32)> {
     let py = now.py();
-    // `timestamp()` is already UTC epoch seconds for an aware datetime, whatever
-    // zone it is spelled in, so only a naive one needs to be told what it meant.
-    let secs: f64 = if now.getattr(intern!(py, "tzinfo"))?.is_none() {
-        let utc = py
-            .import(intern!(py, "datetime"))?
-            .getattr(intern!(py, "timezone"))?
-            .getattr(intern!(py, "utc"))?;
+    let datetime = py.import(intern!(py, "datetime"))?;
+    let utc = datetime
+        .getattr(intern!(py, "timezone"))?
+        .getattr(intern!(py, "utc"))?;
+    // Python defines a datetime as naive whenever `utcoffset()` is `None`,
+    // covering both `tzinfo is None` and custom `tzinfo` subclasses.
+    let aware = if now.call_method0(intern!(py, "utcoffset"))?.is_none() {
         let kwargs = PyDict::new(py);
         kwargs.set_item(intern!(py, "tzinfo"), &utc)?;
         now.call_method(intern!(py, "replace"), (), Some(&kwargs))?
-            .call_method0(intern!(py, "timestamp"))?
-            .extract()?
     } else {
-        now.call_method0(intern!(py, "timestamp"))?.extract()?
+        now.as_any().clone()
     };
-    let micros = (secs.floor() as i64).saturating_mul(1_000_000);
+    let epoch = datetime
+        .getattr(intern!(py, "datetime"))?
+        .call1((1970, 1, 1, 0, 0, 0, 0, &utc))?;
+    let delta = aware.sub(&epoch)?;
+    let days: i64 = delta.getattr(intern!(py, "days"))?.extract()?;
+    let seconds: i64 = delta.getattr(intern!(py, "seconds"))?.extract()?;
+    // `timedelta` normalizes `seconds` to `0..86400` and `microseconds` to
+    // `0..1_000_000`, giving exact floor(UTC seconds) without `f64` rounding.
+    let micros = days
+        .saturating_mul(86_400)
+        .saturating_add(seconds)
+        .saturating_mul(1_000_000);
     Ok((micros, ultravin::current_year_at(micros)))
 }
 
@@ -1144,8 +1153,13 @@ fn type_name(obj: &Bound<'_, PyAny>) -> String {
 /// finds nothing to release and cannot double-free the stream we now own.
 fn stream_from_capsule(capsule: &Bound<'_, PyCapsule>) -> PyResult<FFI_ArrowArrayStream> {
     let ptr = capsule.pointer_checked(Some(STREAM_CAPSULE))?.as_ptr() as *mut FFI_ArrowArrayStream;
+    if !ptr.is_aligned() {
+        return Err(PyValueError::new_err(
+            "importing an Arrow stream: misaligned capsule pointer",
+        ));
+    }
     // SAFETY: the capsule is named `arrow_array_stream`, which by protocol means
-    // it holds exactly one initialized `FFI_ArrowArrayStream` for us to take.
+    // it holds one aligned, initialized `FFI_ArrowArrayStream` for us to take.
     Ok(unsafe { std::ptr::replace(ptr, FFI_ArrowArrayStream::empty()) })
 }
 
@@ -1161,16 +1175,27 @@ fn batch_from_capsules(
     let schema_ptr =
         schema_cap.pointer_checked(Some(SCHEMA_CAPSULE))?.as_ptr() as *mut FFI_ArrowSchema;
     let array_ptr = array_cap.pointer_checked(Some(ARRAY_CAPSULE))?.as_ptr() as *mut FFI_ArrowArray;
-    // SAFETY: both capsules are protocol-named, so each holds one initialized
-    // struct; both are moved out so the capsules' destructors release nothing.
+    if !schema_ptr.is_aligned() || !array_ptr.is_aligned() {
+        return Err(PyValueError::new_err(
+            "importing an Arrow array: misaligned capsule pointer",
+        ));
+    }
+    // SAFETY: both capsules are protocol-named and aligned, so each holds one
+    // initialized struct; both are moved out so the capsules' destructors
+    // release nothing.
     let (schema, array) = unsafe {
         (
             std::ptr::replace(schema_ptr, FFI_ArrowSchema::empty()),
             std::ptr::replace(array_ptr, FFI_ArrowArray::empty()),
         )
     };
-    // SAFETY: `array` and `schema` were produced together by one exporter, which
-    // is exactly the pairing `from_ffi` requires.
+    if schema.release.is_none() || array.is_released() {
+        return Err(PyValueError::new_err(
+            "importing an Arrow array: already released",
+        ));
+    }
+    // SAFETY: `array` and `schema` are live and were produced together by one
+    // exporter, which is exactly the pairing `from_ffi` requires.
     let data = unsafe { from_ffi(array, &schema) }
         .map_err(|e| PyValueError::new_err(format!("importing an Arrow array: {e}")))?;
     column_batch(make_array(data))
@@ -1219,34 +1244,43 @@ struct BareStream {
     stream: FFI_ArrowArrayStream,
     data_type: DataType,
     schema: SchemaRef,
+    done: bool,
+}
+
+fn stream_last_error(stream: &mut FFI_ArrowArrayStream, code: i32) -> String {
+    // SAFETY: after a failed call, `get_last_error` returns null or a message
+    // that lives until the next call on this stream.
+    stream
+        .get_last_error
+        .map(|last| unsafe { last(stream) })
+        .filter(|p| !p.is_null())
+        .map(|p| {
+            unsafe { std::ffi::CStr::from_ptr(p) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| format!("error code {code}"))
 }
 
 impl Iterator for BareStream {
     type Item = Result<RecordBatch, ArrowRsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let mut array = FFI_ArrowArray::empty();
         // SAFETY: a live stream's `get_next` fills `array` or reports an error.
         let code = unsafe { self.stream.get_next?(&mut self.stream, &mut array) };
         if code != 0 {
-            // SAFETY: after a failed call, `get_last_error` returns null or a
-            // message that lives until the next call on this stream.
-            let message = self
-                .stream
-                .get_last_error
-                .map(|last| unsafe { last(&mut self.stream) })
-                .filter(|p| !p.is_null())
-                .map(|p| {
-                    unsafe { std::ffi::CStr::from_ptr(p) }
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .unwrap_or_else(|| format!("error code {code}"));
+            self.done = true;
+            let message = stream_last_error(&mut self.stream, code);
             return Some(Err(ArrowRsError::CDataInterface(format!(
                 "reading an Arrow stream: {message}"
             ))));
         }
         if array.is_released() {
+            self.done = true;
             return None;
         }
         // SAFETY: every array in the stream has the stream schema's data type.
@@ -1273,11 +1307,18 @@ fn arrow_input(source: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
             .filter(|_| stream.release.is_some())
             .ok_or_else(|| PyValueError::new_err("importing an Arrow stream: already released"))?;
         let mut schema = FFI_ArrowSchema::empty();
-        // SAFETY: a live stream's `get_schema` fills `schema`; the protocol lets
-        // it be called again, so the struct reader below can still ask.
-        if unsafe { get_schema(&mut stream, &mut schema) } != 0 {
+        // SAFETY: a live stream's `get_schema` fills `schema` or returns a
+        // non-zero error code.
+        let code = unsafe { get_schema(&mut stream, &mut schema) };
+        if code != 0 {
+            let message = stream_last_error(&mut stream, code);
+            return Err(PyValueError::new_err(format!(
+                "importing an Arrow stream: {message}"
+            )));
+        }
+        if schema.release.is_none() {
             return Err(PyValueError::new_err(
-                "importing an Arrow stream: no schema",
+                "importing an Arrow stream: empty schema",
             ));
         }
         let field = Field::try_from(&schema)
@@ -1291,6 +1332,7 @@ fn arrow_input(source: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
             stream,
             data_type,
             schema,
+            done: false,
         }));
     }
     let capsules = source.call_method0(intern!(source.py(), "__arrow_c_array__"))?;
@@ -1314,16 +1356,35 @@ fn arrow_input(source: &Bound<'_, PyAny>) -> PyResult<Box<dyn RecordBatchReader 
 ///
 /// `AssertUnwindSafe` is the honest label: a panic can leave the reader
 /// half-advanced, which is why this reports an error rather than resuming.
-fn caught<F>(step: F) -> Option<Result<RecordBatch, ArrowRsError>>
+fn caught<F>(poisoned: &mut bool, step: F) -> Option<Result<RecordBatch, ArrowRsError>>
 where
     F: FnOnce() -> Option<Result<RecordBatch, ArrowRsError>>,
 {
+    if *poisoned {
+        return Some(Err(ArrowRsError::ComputeError(
+            "decode stream poisoned after an earlier panic".into(),
+        )));
+    }
     match catch_unwind(AssertUnwindSafe(step)) {
+        Ok(Some(Err(err))) => {
+            // `arrow-array`'s C stream `get_next` turns error strings into a
+            // `CString` via `.expect(...)`; strip any NUL byte so it cannot
+            // abort across FFI.
+            let msg = err.to_string();
+            if msg.contains('\0') {
+                Some(Err(ArrowRsError::ComputeError(msg.replace('\0', " "))))
+            } else {
+                Some(Err(err))
+            }
+        }
         Ok(item) => item,
-        Err(payload) => Some(Err(ArrowRsError::ComputeError(format!(
-            "panic while decoding: {}",
-            panic_message(payload.as_ref())
-        )))),
+        Err(payload) => {
+            *poisoned = true;
+            let message = panic_message(payload.as_ref()).replace('\0', " ");
+            Some(Err(ArrowRsError::ComputeError(format!(
+                "panic while decoding: {message}"
+            ))))
+        }
     }
 }
 
@@ -1347,14 +1408,19 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 struct ParquetReader {
     inner: ParquetChunkIter,
     schema: SchemaRef,
+    poisoned: bool,
 }
 
 impl Iterator for ParquetReader {
     type Item = Result<RecordBatch, ArrowRsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let inner = &mut self.inner;
-        caught(move || inner.next().map(|r| r.map_err(Into::into)))
+        let ParquetReader {
+            inner, poisoned, ..
+        } = self;
+        caught(poisoned, move || {
+            inner.next().map(|r| r.map_err(Into::into))
+        })
     }
 }
 
@@ -1373,6 +1439,7 @@ struct DecodingReader {
     input: DecodingInput,
     decoder: ArrowDecoder,
     feedback: Option<BatchFeedback>,
+    poisoned: bool,
 }
 
 enum DecodingInput {
@@ -1412,8 +1479,9 @@ impl Iterator for DecodingReader {
             input,
             decoder,
             feedback,
+            poisoned,
         } = self;
-        caught(move || {
+        caught(poisoned, move || {
             let started = Instant::now();
             let batch = match input {
                 DecodingInput::Fixed(reader) => match reader.next()? {
@@ -1616,7 +1684,7 @@ impl PyBatchTuner {
         self.feedback.next_rows()
     }
 
-    fn observe(&mut self, rows: usize, seconds: f64, output_bytes: usize) -> PyResult<()> {
+    fn observe(&self, rows: usize, seconds: f64, output_bytes: usize) -> PyResult<()> {
         let elapsed = Duration::try_from_secs_f64(seconds).map_err(|_| {
             PyValueError::new_err("elapsed seconds must be finite and non-negative")
         })?;
@@ -1826,6 +1894,7 @@ fn decode_stream(
                 input,
                 decoder,
                 feedback: feedback.clone(),
+                poisoned: false,
             }))),
             schema,
             src: None,
@@ -1864,6 +1933,7 @@ fn decode_stream(
         reader: Mutex::new(Some(Box::new(ParquetReader {
             inner: iter,
             schema: schema.clone(),
+            poisoned: false,
         }))),
         schema,
         src: Some(src),

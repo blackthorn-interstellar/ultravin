@@ -897,7 +897,8 @@ impl Db {
                 let mut seen = crate::hash::IntSet::default();
                 rows.len() <= 64
                     && rows.iter().all(|row| {
-                        !DEFAULT_SENSITIVE_ELEMENTS.contains(&row.element_id)
+                        row.element_id <= crate::tables::MAX_ELEMENT_ID
+                            && !DEFAULT_SENSITIVE_ELEMENTS.contains(&row.element_id)
                             && seen.insert(row.element_id)
                     })
             });
@@ -908,11 +909,13 @@ impl Db {
                     let mut by_element = Vec::new();
                     for (i, row) in rows.iter().enumerate().take(64) {
                         all |= 1 << i;
-                        if let Ok(element) = usize::try_from(row.element_id) {
-                            if by_element.len() <= element {
-                                by_element.resize(element + 1, 0);
+                        if row.element_id <= crate::tables::MAX_ELEMENT_ID {
+                            if let Ok(element) = usize::try_from(row.element_id) {
+                                if by_element.len() <= element {
+                                    by_element.resize(element + 1, 0);
+                                }
+                                by_element[element] |= 1 << i;
                             }
-                            by_element[element] |= 1 << i;
                         }
                     }
                     (id, (all, by_element.into_boxed_slice()))
@@ -1286,7 +1289,10 @@ fn wmi_prefix_bucket(wmi: &str) -> Option<usize> {
 /// [`Db::wmi_key_depth`]): all 17 for any shape whose positions are not one
 /// byte or one closed `[...]` class each, or that contains a LIKE `%`.
 fn key_vin_depth(key: &str) -> u8 {
-    if !key.is_ascii() || key.contains('%') {
+    // Formula patterns slice `var_keys` by raw byte offsets of `#` (see
+    // `decode::formula_value`), so a `[...]` class before `#` shifts the slice
+    // deeper into the VIN than position counting reports.
+    if !key.is_ascii() || key.contains('%') || (key.contains('#') && key.contains('[')) {
         return 17;
     }
     let mut rest = key.as_bytes();
@@ -1809,5 +1815,55 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected, "make {make}, model {model}");
         }
+    }
+
+    #[test]
+    fn key_vin_depth_is_full_for_formula_with_bracket_class() {
+        assert_eq!(key_vin_depth("[ABCDE]***|##"), 17);
+        assert_eq!(key_vin_depth("*****|##"), 11);
+    }
+
+    #[test]
+    fn untrusted_artifact_rejects_oversized_defaultvalue_element_id() {
+        let mut data = crate::tables::VpicData {
+            cover: Vec::new(),
+            arena_bytes: vec![0],
+            arena_offsets: vec![0, 0],
+            wmi: Vec::new(),
+            wmi_vinschema: Vec::new(),
+            vinschema: Vec::new(),
+            pattern: Vec::new(),
+            element: Vec::new(),
+            make_model: Vec::new(),
+            wmi_make: Vec::new(),
+            enginemodel: Vec::new(),
+            enginemodelpattern: Vec::new(),
+            defaultvalue: vec![crate::tables::DefaultValue {
+                id: 1,
+                vehicletypeid: 2,
+                elementid: i32::MAX,
+                defaultvalue: 0,
+                defaultvalue_present: true,
+                createdon_key: 0,
+            }],
+            vinexception: Vec::new(),
+            conversion: Vec::new(),
+            lookups: Vec::new(),
+            vspecschema: Vec::new(),
+            vspecschemapattern: Vec::new(),
+            vspecpattern: Vec::new(),
+            vspecschemamodel: Vec::new(),
+            vspecschemayear: Vec::new(),
+        };
+        let bytes = crate::tables::serialize_artifact(&data, 0);
+        let err = match Db::from_bytes(&bytes) {
+            Ok(_) => panic!("expected oversized defaultvalue element id to be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("defaultvalue element id"), "{err}");
+        // Within cap still loads cleanly.
+        data.defaultvalue[0].elementid = crate::tables::MAX_ELEMENT_ID;
+        let ok_bytes = crate::tables::serialize_artifact(&data, 0);
+        assert!(Db::from_bytes(&ok_bytes).is_ok());
     }
 }

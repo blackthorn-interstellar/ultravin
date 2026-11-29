@@ -71,3 +71,16 @@ def test_a_stream_built_before_fork_decodes_in_the_child() -> None:
 def test_seeded_survives_fork() -> None:
     assert len(uv.seeded(limit=1)) == 1
     run_in_forked_child(lambda: len(uv.seeded(limit=1)) == 1, "seeded()")
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork() is POSIX-only")
+def test_parquet_auto_stream_survives_fork(tmp_path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    src = tmp_path / "vins.parquet"
+    pq.write_table(pa.table({"vin": FORK_BATCH}), src)
+    assert pa.table(uv.decode_stream(src, columns=["Make"])).num_rows == len(FORK_BATCH)
+    run_in_forked_child(
+        lambda: pa.table(uv.decode_stream(src, columns=["Make"])).num_rows == len(FORK_BATCH),
+        "parquet auto stream",
+    )

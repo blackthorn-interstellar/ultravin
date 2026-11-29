@@ -136,7 +136,7 @@ impl Db {
                 self.decode_at(vin, model_year, now_micros),
             ));
         }
-        let speed = sample.len() as f64 / started.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
+        let speed = sample.len() as f64 / started.elapsed().as_secs_f64().max(1e-9);
         // Measure width outside the timer, retaining the conservative corpus
         // reference for narrow samples. This is an estimate, not a byte allocator.
         let mut width = BatchFormat::Native.default_bytes_per_row();

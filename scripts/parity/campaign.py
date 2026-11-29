@@ -17,8 +17,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 import re
+import tempfile
 import time
 from multiprocessing import Pool, Queue
 from pathlib import Path
@@ -68,12 +70,16 @@ def _check(case: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         return (vin, {"vin": vin, "engine": eng, "error": repr(e)[:200]})
     if d["ok"]:
         return (vin, None)
+    try:
+        fp: dict[str, Any] | None = normalize.fingerprint(d)
+    except TypeError:
+        fp = None
     return (
         vin,
         {
             "vin": vin,
             "engine": eng,
-            "fingerprint": normalize.fingerprint(d),
+            "fingerprint": fp,
             "field_diffs": d["field_diffs"][:30],
             "missing": [r["element_id"] for r in d["missing"]],
             "extra": [r["element_id"] for r in d["extra"]],
@@ -153,8 +159,22 @@ def _load_cov(covf: Path) -> dict[str, Any]:
     return {"seen": set(saved["seen"]), "corpus": saved["corpus"]}
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Write via sibling temp file + os.replace so a mid-write kill cannot corrupt checkpoints."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _save_cov(covf: Path, cov: dict[str, Any]) -> None:
-    covf.write_text(json.dumps({"seen": sorted(cov["seen"]), "corpus": cov["corpus"]}))
+    _atomic_write(covf, json.dumps({"seen": sorted(cov["seen"]), "corpus": cov["corpus"]}))
 
 
 def covfuzz_producer(state: dict[str, Any], cov: dict[str, Any], pending: dict[str, set[int]], deadline: float):
@@ -237,17 +257,25 @@ def cmd_run(args: argparse.Namespace) -> int:
     deadline = time.time() + args.max_seconds
 
     cov: dict[str, Any] | None = None
+    enum_conn: Any = None
     # Edges of VINs yielded but not yet answered: Pool.imap drains the producer far
     # ahead of the oracle, so these are not checkpointed as seen until a result lands.
     pending: dict[str, set[int]] = {}
     state: dict[str, Any]
     if eng == "systematic":
+        enum_dsn = f"host=localhost port={ports[0]} dbname=vpic user=postgres password=postgres"
+        enum_conn = oracle.connect(dsn=enum_dsn)
         state = (
             json.loads(statef.read_text())
             if statef.exists()
-            else {"next_year": YEAR_HI, "active": [], "done_years": [], "tested": 0, "failures": 0}
+            else {
+                "next_year": oracle.current_year(enum_conn) + 2,
+                "active": [],
+                "done_years": [],
+                "tested": 0,
+                "failures": 0,
+            }
         )
-        enum_conn = oracle.connect()
         prod = systematic_producer(state, enum_conn, deadline)
         done_fn = lambda: state["next_year"] < YEAR_LO and not state["active"]  # noqa: E731
     else:
@@ -266,10 +294,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         done_fn = lambda: state["saturated"]  # noqa: E731
 
     def persist() -> None:
-        statef.write_text(json.dumps(state))
+        _atomic_write(statef, json.dumps(state))
         if cov is not None:
             _save_cov(d / "coverage.json", {**cov, "seen": cov["seen"].difference(*pending.values())})
-        (d / f"status-{eng}.json").write_text(json.dumps(_status(eng, state, cov, tested, time.time() - t0)))
+        _atomic_write(d / f"status-{eng}.json", json.dumps(_status(eng, state, cov, tested, time.time() - t0)))
 
     fh = open(faill, "a")  # noqa: SIM115
     t0 = last = time.time()
@@ -305,6 +333,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     finally:
         fh.flush()
         fh.close()
+        if enum_conn is not None:
+            enum_conn.close()
         persist()
     done = done_fn()
     print(

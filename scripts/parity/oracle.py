@@ -26,7 +26,7 @@ BATCH = int(os.environ.get("ULTRAVIN_ORACLE_BATCH", "1"))
 
 # NB: psycopg's dict_row overload confuses the type checker, so the connection
 # is typed as Any here; rows are real dicts at runtime (row_factory=dict_row).
-def connect(batch: int | None = None) -> Any:
+def connect(batch: int | None = None, dsn: str | None = None) -> Any:
     # Lazy so that importing this module — which answerkey and coverage do for
     # their oracle-free halves, and tests import those — costs nothing but the
     # stdlib. psycopg is absent wherever no binary wheel exists yet (see the
@@ -37,7 +37,7 @@ def connect(batch: int | None = None) -> Any:
     n = BATCH if batch is None else batch
     # autocommit: stock spvindecode creates/drops temp tables per call; without
     # per-call commits, lock objects accumulate and exhaust max_locks_per_transaction.
-    conn: Any = psycopg.connect(DSN, row_factory=dict_row, autocommit=n <= 1)  # ty: ignore[invalid-argument-type]
+    conn: Any = psycopg.connect(DSN if dsn is None else dsn, row_factory=dict_row, autocommit=n <= 1)  # ty: ignore[invalid-argument-type]
     conn.uv_batch = n
     conn.uv_pending = 0
     return conn

@@ -23,8 +23,10 @@
 //! column per thread. Reading, decoding and the two writers each run on their
 //! own threads.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::hash::BuildHasher;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -413,7 +415,7 @@ pub fn open_chunks_auto_at(
     let feedback = BatchFeedback::new_predictive(
         BatchFormat::Columnar,
         memory_bytes,
-        rayon::current_num_threads(),
+        crate::predictor::worker_count(),
     )
     .map_err(|e| ParquetError::Config(e.to_string()))?;
     open_chunks_impl(src, opts, now_micros, Some(feedback))
@@ -710,12 +712,27 @@ impl ParquetSink {
     ) -> Result<Self, ParquetError> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+        let destination_permissions = std::fs::metadata(dst)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.permissions());
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         let (tmp, out) = (0..100)
             .find_map(|_| {
                 let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-                let tmp = parent.join(format!(".ultravin-{}-{nonce}.tmp", std::process::id()));
-                match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                let token = RandomState::new().hash_one(nonce);
+                let tmp = parent.join(format!(".ultravin-{}-{token:016x}.tmp", std::process::id()));
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                if let Some(perms) = &destination_permissions {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    // Restrict the temp file at open time to match the file it
+                    // replaces so restricted (e.g. 0o600) outputs are never
+                    // world-readable during writes; keep owner rw until close.
+                    opts.mode((perms.mode() & 0o777) | 0o600);
+                }
+                match opts.open(&tmp) {
                     Ok(file) => Some(Ok((tmp, file))),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
                     Err(e) => Some(Err(ParquetError::Io(format!("{}: {e}", tmp.display())))),
@@ -728,10 +745,6 @@ impl ParquetSink {
                 )))
             })?;
         let tmp = TempOutput(tmp);
-        let destination_permissions = std::fs::metadata(dst)
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.permissions());
         let writer = ArrowWriter::try_new(out, schema, Some(props))
             .map_err(|e| ParquetError::Io(format!("{}: {e}", tmp.0.display())))?;
         Ok(Self {
@@ -909,16 +922,26 @@ impl RowGroups {
     /// [`ArrowWriter::write`]: split a batch at the row-group limit, and close
     /// the group that reaches it.
     fn write(&mut self, batch: &RecordBatch) -> WriteResult<()> {
-        let rows = batch.num_rows();
-        if rows == 0 {
-            return Ok(());
-        }
-        let buffered = self.open.as_ref().map_or(0, |(_, rows)| *rows);
-        if buffered + rows > self.max_rows {
+        let total = batch.num_rows();
+        let mut offset = 0;
+        while offset < total {
+            let buffered = self.open.as_ref().map_or(0, |(_, rows)| *rows);
+            let remaining = total - offset;
             let fits = self.max_rows - buffered;
-            self.write(&batch.slice(0, fits))?;
-            return self.write(&batch.slice(fits, rows - fits));
+            let take = remaining.min(fits);
+            debug_assert!(take > 0);
+            if offset == 0 && take == total {
+                self.write_chunk(batch)?;
+            } else {
+                self.write_chunk(&batch.slice(offset, take))?;
+            }
+            offset += take;
         }
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, batch: &RecordBatch) -> WriteResult<()> {
+        let rows = batch.num_rows();
         if self.open.is_none() {
             let group = self.file.flushed_row_groups().len();
             self.open = Some((self.factory.create_column_writers(group)?, 0));
@@ -1169,20 +1192,39 @@ impl CompactInput {
     }
 }
 
-/// A directory, or a file that starts with parquet's magic.
+/// A directory, or a file bounded by parquet's leading and trailing `PAR1`
+/// magic (at least 12 bytes: header magic, 4-byte footer length, footer magic).
+/// Checking both ends avoids misidentifying a text VIN file whose first VIN
+/// happens to begin with `PAR1`.
 fn is_parquet(src: &Path) -> Result<bool, ParquetError> {
     if src.is_dir() {
         return Ok(true);
     }
-    let mut magic = [0u8; 4];
-    match File::open(src).and_then(|mut file| file.read_exact(&mut magic)) {
-        Ok(()) => Ok(&magic == b"PAR1"),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+    let mut file = match File::open(src) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(ParquetError::Io(format!("{}: not found", src.display())))
+            return Err(ParquetError::Io(format!("{}: not found", src.display())));
         }
-        Err(e) => Err(ParquetError::Io(format!("{}: {e}", src.display()))),
+        Err(e) => return Err(ParquetError::Io(format!("{}: {e}", src.display()))),
+    };
+    let mut magic = [0u8; 4];
+    match file.read_exact(&mut magic) {
+        Ok(()) if &magic == b"PAR1" => {}
+        Ok(()) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(ParquetError::Io(format!("{}: {e}", src.display()))),
     }
+    let len = file
+        .metadata()
+        .map_err(|e| ParquetError::Io(format!("{}: {e}", src.display())))?
+        .len();
+    if len < 12 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-4))
+        .and_then(|_| file.read_exact(&mut magic))
+        .map_err(|e| ParquetError::Io(format!("{}: {e}", src.display())))?;
+    Ok(&magic == b"PAR1")
 }
 
 /// A text file read as one VIN per line; a `\r` before the `\n` is dropped.
@@ -2931,5 +2973,29 @@ mod tests {
             Err(ParquetError::Io(m)) => assert!(m.contains("not found"), "{m}"),
             other => panic!("expected a missing source to fail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn text_file_starting_with_par1_is_not_misdetected_as_parquet() {
+        let dir = Scratch::new();
+        let src = dir.join("vins.txt");
+        std::fs::write(&src, "PAR12345678901234\n").unwrap();
+        assert!(!is_parquet(&src).unwrap());
+    }
+
+    #[test]
+    fn small_row_groups_on_large_batch_do_not_overflow_stack() {
+        let dir = Scratch::new();
+        let dst = dir.join("out.parquet");
+        let rows = vec![Some(HONDA); 2_000];
+        let input = batch(vec![utf8("vin", &rows)]);
+        let sink = ParquetSink::create(input.schema(), &dst, 1).unwrap();
+        assert_eq!(sink.write_all(std::iter::once(Ok(input))).unwrap(), 2_000);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&dst).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let read_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(read_rows, 2_000);
     }
 }

@@ -32,7 +32,7 @@ fn eval_inner(formula: &str, value: &str) -> Option<String> {
             if c.is_zero() {
                 return None; // division by zero -> exception -> '0'
             }
-            Some(div(&x, &c))
+            div(&x, &c)
         }
         _ => None,
     }
@@ -137,9 +137,12 @@ fn mul(x: &Dec, c: &Dec) -> String {
     apply_sign(format_fixed(&mag, scale), x.neg ^ c.neg)
 }
 
-fn div(x: &Dec, c: &Dec) -> String {
+fn div(x: &Dec, c: &Dec) -> Option<String> {
     let scale = select_div_scale(x, c);
-    let den_int: u128 = c.mag.trim_start_matches('0').parse().unwrap_or(0);
+    let den_int: u128 = c.mag.trim_start_matches('0').parse().ok()?;
+    if den_int == 0 || den_int > u128::MAX / 10 {
+        return None;
+    }
     let exp = scale as i32 - x.dscale as i32 + c.dscale as i32;
     let mag = if exp >= 0 {
         let mut dividend = x.mag.clone();
@@ -149,11 +152,15 @@ fn div(x: &Dec, c: &Dec) -> String {
         let (q, r) = long_div(&dividend, den_int);
         round_up_if(q, r.saturating_mul(2) >= den_int)
     } else {
-        let denom = den_int * 10u128.pow((-exp) as u32);
+        let shift = u32::try_from(-exp).ok()?;
+        let denom = den_int.checked_mul(10u128.checked_pow(shift)?)?;
+        if denom > u128::MAX / 10 {
+            return None;
+        }
         let (q, r) = long_div(&x.mag, denom);
         round_up_if(q, r.saturating_mul(2) >= denom)
     };
-    apply_sign(format_fixed(&mag, scale), x.neg)
+    Some(apply_sign(format_fixed(&mag, scale), x.neg ^ c.neg))
 }
 
 /// Long division of a decimal digit string by `divisor`, returning the quotient
@@ -319,5 +326,19 @@ mod tests {
         for invalid in ["", "+", "-", ".", "1.2.3", "1e3", "1 2", "é"] {
             assert!(Dec::parse(invalid).is_none(), "accepted {invalid:?}");
         }
+    }
+
+    #[test]
+    fn division_handles_negative_divisors_and_extreme_inputs_without_panicking() {
+        assert_eq!(eval("#x# / -2", "10"), "-5.0000000000000000");
+        assert_eq!(eval("#x# / -2", "-10"), "5.0000000000000000");
+        // >38-digit divisor overflows u128 and must return "0", not divide by zero.
+        assert_eq!(
+            eval("#x# / 999999999999999999999999999999999999999", "10"),
+            "0"
+        );
+        // Very large fractional scale triggers exp < -38 and must return "0", not overflow.
+        let huge_scale = format!("1.{}", "0".repeat(1050));
+        assert_eq!(eval("#x# / 2", &huge_scale), "0");
     }
 }
