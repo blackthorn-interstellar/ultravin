@@ -65,6 +65,18 @@ pub(crate) fn configured_entries() -> usize {
         .unwrap_or(DEFAULT_ENTRIES)
 }
 
+/// Entries of a table shared across many chunks: `ULTRAVIN_RESULT_CACHE` if
+/// explicitly set, otherwise `DEFAULT_ENTRIES.min(cap)` so long-lived streams
+/// keep cross-chunk locality without retaining hundreds of megabytes of stale
+/// prefixes.
+#[cfg(any(feature = "cli", feature = "parquet"))]
+pub(crate) fn configured_entries_capped(cap: usize) -> usize {
+    std::env::var("ULTRAVIN_RESULT_CACHE")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| DEFAULT_ENTRIES.min(cap))
+}
+
 /// Ids a worker takes from [`NEXT_ID`] at a time.
 const ID_BLOCK: u64 = 4096;
 
@@ -193,6 +205,42 @@ pub(crate) struct Keys {
     depths: Vec<(u64, u8)>,
 }
 
+/// Transliteration value (`0..=9`) for every valid default VIN character
+/// (`[0-9A-HJ-NPR-Z]`), and `0x80` for everything else. Fits in four cache lines
+/// and validates all 17 bytes plus computes the check digit without branches.
+const KEY_TRANSLIT: [u8; 256] = {
+    let mut t = [0x80u8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = b - b'0';
+        b += 1;
+    }
+    t[b'A' as usize] = 1;
+    t[b'J' as usize] = 1;
+    t[b'B' as usize] = 2;
+    t[b'K' as usize] = 2;
+    t[b'S' as usize] = 2;
+    t[b'C' as usize] = 3;
+    t[b'L' as usize] = 3;
+    t[b'T' as usize] = 3;
+    t[b'D' as usize] = 4;
+    t[b'M' as usize] = 4;
+    t[b'U' as usize] = 4;
+    t[b'E' as usize] = 5;
+    t[b'N' as usize] = 5;
+    t[b'V' as usize] = 5;
+    t[b'F' as usize] = 6;
+    t[b'W' as usize] = 6;
+    t[b'G' as usize] = 7;
+    t[b'P' as usize] = 7;
+    t[b'X' as usize] = 7;
+    t[b'H' as usize] = 8;
+    t[b'Y' as usize] = 8;
+    t[b'R' as usize] = 9;
+    t[b'Z' as usize] = 9;
+    t
+};
+
 impl Keys {
     /// [`Db::wmi_key_depth`] through the memo.
     fn wmi_key_depth(&mut self, db: &Db, wmi: &[u8]) -> Option<u8> {
@@ -216,12 +264,72 @@ impl Keys {
     /// database. Check-digit exceptions are not ruled out here.
     pub(crate) fn key(&mut self, db: &Db, vin: &str, caller_year: Option<i32>) -> Option<Key> {
         let b = <&[u8; 17]>::try_from(vin.as_bytes()).ok()?;
-        if !b.iter().all(|&c| checkdigit::is_default_char(c))
-            || checkdigit::check_digit_with_flag(vin, false) != Some(char::from(b[8]))
+        let t0 = KEY_TRANSLIT[b[0] as usize];
+        let t1 = KEY_TRANSLIT[b[1] as usize];
+        let t2 = KEY_TRANSLIT[b[2] as usize];
+        let t3 = KEY_TRANSLIT[b[3] as usize];
+        let t4 = KEY_TRANSLIT[b[4] as usize];
+        let t5 = KEY_TRANSLIT[b[5] as usize];
+        let t6 = KEY_TRANSLIT[b[6] as usize];
+        let t7 = KEY_TRANSLIT[b[7] as usize];
+        let t8 = KEY_TRANSLIT[b[8] as usize];
+        let t9 = KEY_TRANSLIT[b[9] as usize];
+        let t10 = KEY_TRANSLIT[b[10] as usize];
+        let t11 = KEY_TRANSLIT[b[11] as usize];
+        let t12 = KEY_TRANSLIT[b[12] as usize];
+        let t13 = KEY_TRANSLIT[b[13] as usize];
+        let t14 = KEY_TRANSLIT[b[14] as usize];
+        let t15 = KEY_TRANSLIT[b[15] as usize];
+        let t16 = KEY_TRANSLIT[b[16] as usize];
+        let invalid = (t0
+            | t1
+            | t2
+            | t3
+            | t4
+            | t5
+            | t6
+            | t7
+            | t8
+            | t9
+            | t10
+            | t11
+            | t12
+            | t13
+            | t14
+            | t15
+            | t16)
+            & 0x80;
+        let nine = b[2] == b'9';
+        if invalid != 0
+            || !checkdigit::is_my_char(b[9])
+            || !b[14].is_ascii_digit()
+            || !b[15].is_ascii_digit()
+            || !b[16].is_ascii_digit()
+            || (!nine && !b[13].is_ascii_digit())
         {
             return None;
         }
-        let nine = b[2] == b'9';
+        let sum = 8 * u16::from(t0)
+            + 7 * u16::from(t1)
+            + 6 * u16::from(t2)
+            + 5 * u16::from(t3)
+            + 4 * u16::from(t4)
+            + 3 * u16::from(t5)
+            + 2 * u16::from(t6)
+            + 10 * u16::from(t7)
+            + 9 * u16::from(t9)
+            + 8 * u16::from(t10)
+            + 7 * u16::from(t11)
+            + 6 * u16::from(t12)
+            + 5 * u16::from(t13)
+            + 4 * u16::from(t14)
+            + 3 * u16::from(t15)
+            + 2 * u16::from(t16);
+        let rem = (sum % 11) as u8;
+        let expected = if rem == 10 { b'X' } else { b'0' + rem };
+        if b[8] != expected {
+            return None;
+        }
         let mut wmi = [0u8; 6];
         wmi[..3].copy_from_slice(&b[..3]);
         wmi[3..].copy_from_slice(&b[11..14]);
@@ -470,7 +578,7 @@ mod tests {
             .map(|row| year.filter(|_| row % 3 != 0))
             .collect();
         let each = crate::native_stream::Years::Each(&years);
-        let no_output = |_: &crate::NativeBatch<'_, '_>| {};
+        let no_output = |_: &mut crate::NativeBatch<'_, '_>| {};
         db.stream_at(
             inputs,
             None,

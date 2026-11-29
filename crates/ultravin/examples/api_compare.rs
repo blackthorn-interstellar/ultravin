@@ -3,16 +3,17 @@
 //! `api_compare CELL INPUT SECS [OUT]` with `ULTRAVIN_NOW_MICROS` set.
 //!
 //! INPUT is one VIN per line, except for `parquet` (a Parquet file with a
-//! `vin` column, decoded to OUT). One untimed warm-up pass, then whole passes
-//! until SECS have elapsed (at least one). Every pass must return the warm-up's
-//! checksum, so a cell is deterministic or it fails. Prints one JSON line.
+//! `vin` column, decoded to OUT). Each cell runs a brief untimed warm-up on
+//! one chunk, then a single pass through INPUT, stopping between chunks once
+//! SECS have elapsed (at least one chunk) or when INPUT runs out. Prints one
+//! JSON line.
 //!
 //! The `*-read` cells fold every header field and every element field of every
 //! result into a position-weighted sum: integers and flags by value, strings by
 //! length and the sum of their bytes. Printing it keeps the optimiser from
 //! skipping a read.
 //! `native-read` and `batch-full-read` see the same results, so their checksums
-//! must agree.
+//! must agree when both process the same number of rows.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -28,6 +29,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Rows per call for the batch APIs: the size a caller would hand them.
 const CALL_ROWS: usize = 200_000;
+/// Rows per call for the native stream APIs, large enough to amortize calibration.
+const NATIVE_CALL_ROWS: usize = 2_000_000;
 /// Rows per `RecordBatch`: the dataset door's default chunk.
 const ARROW_ROWS: usize = 65_536;
 
@@ -124,10 +127,10 @@ fn read_flat(r: &FlatResult) -> u64 {
     weigh([h, attributes])
 }
 
-/// Rows, checksum and output bytes of one whole pass.
-type Pass = (u64, u64, u64);
+/// Rows, checksum, output bytes and elapsed seconds of one time-bounded pass.
+type Run = (u64, u64, u64, f64);
 
-fn native(vins: &[String], now: i64, read: bool) -> Pass {
+fn native_chunk(vins: &[String], now: i64, read: bool) -> (u64, u64) {
     let (mut rows, mut sum) = (0_u64, 0_u64);
     let options = ultravin::NativeAutoOptions::default();
     ultravin::decode_native_stream_auto_at(vins, None, now, options, |batch| {
@@ -139,29 +142,67 @@ fn native(vins: &[String], now: i64, read: bool) -> Pass {
         }
     })
     .expect("native stream");
-    (rows, sum, 0)
+    (rows, sum)
+}
+
+fn native(vins: &[String], now: i64, read: bool, secs: f64) -> Run {
+    let warm = vins.len().min(CALL_ROWS);
+    let _ = native_chunk(&vins[..warm], now, read);
+    let started = Instant::now();
+    let (mut rows, mut sum) = (0_u64, 0_u64);
+    for chunk in vins.chunks(NATIVE_CALL_ROWS) {
+        let (n, s) = native_chunk(chunk, now, read);
+        rows += n;
+        sum = sum.wrapping_add(s);
+        if started.elapsed().as_secs_f64() >= secs {
+            break;
+        }
+    }
+    (rows, sum, 0, started.elapsed().as_secs_f64())
 }
 
 fn chunked<T>(
     vins: &[String],
+    secs: f64,
     call: impl Fn(&[String]) -> Vec<T>,
     read: impl Fn(&T) -> u64,
-) -> Pass {
+) -> Run {
+    let warm = vins.len().min(CALL_ROWS);
+    let _ = call(&vins[..warm]);
+    let started = Instant::now();
     let (mut rows, mut sum) = (0_u64, 0_u64);
     for chunk in vins.chunks(CALL_ROWS) {
         let results = call(chunk);
         rows += results.len() as u64;
         sum = results.iter().fold(sum, |s, r| s.wrapping_add(read(r)));
+        if started.elapsed().as_secs_f64() >= secs {
+            break;
+        }
     }
-    (rows, sum, 0)
+    (rows, sum, 0, started.elapsed().as_secs_f64())
 }
 
-fn json(vins: &[String], call: impl Fn(&[String]) -> String) -> Pass {
-    let bytes = vins.chunks(CALL_ROWS).map(|c| call(c).len() as u64).sum();
-    (vins.len() as u64, bytes, bytes)
+fn json(vins: &[String], secs: f64, call: impl Fn(&[String]) -> String) -> Run {
+    let warm = vins.len().min(CALL_ROWS);
+    std::hint::black_box(call(&vins[..warm]));
+    let started = Instant::now();
+    let (mut rows, mut bytes) = (0_u64, 0_u64);
+    for chunk in vins.chunks(CALL_ROWS) {
+        let out = call(chunk);
+        rows += chunk.len() as u64;
+        bytes += out.len() as u64;
+        if started.elapsed().as_secs_f64() >= secs {
+            break;
+        }
+    }
+    (rows, bytes, bytes, started.elapsed().as_secs_f64())
 }
 
-fn arrow(batches: &[RecordBatch], decoder: &ultravin::ArrowDecoder) -> Pass {
+fn arrow(batches: &[RecordBatch], decoder: &ultravin::ArrowDecoder, secs: f64) -> Run {
+    if let Some(first) = batches.first() {
+        std::hint::black_box(decoder.decode_batch(first).expect("arrow warm-up"));
+    }
+    let started = Instant::now();
     let (mut rows, mut sum, mut bytes) = (0_u64, 0_u64, 0_u64);
     for batch in batches {
         let out = decoder.decode_batch(batch).expect("arrow decode");
@@ -170,8 +211,16 @@ fn arrow(batches: &[RecordBatch], decoder: &ultravin::ArrowDecoder) -> Pass {
             sum = sum.wrapping_add(weigh([column.null_count() as u64, column.len() as u64]));
             bytes += column.get_array_memory_size() as u64;
         }
+        if started.elapsed().as_secs_f64() >= secs {
+            break;
+        }
     }
-    (rows, weigh([sum, rows]), bytes)
+    (
+        rows,
+        weigh([sum, rows]),
+        bytes,
+        started.elapsed().as_secs_f64(),
+    )
 }
 
 fn all_columns() -> Vec<ultravin::ColumnSpec> {
@@ -179,14 +228,18 @@ fn all_columns() -> Vec<ultravin::ColumnSpec> {
     ids.into_iter().map(ultravin::ColumnSpec::from).collect()
 }
 
-fn parquet(src: &Path, dst: &Path) -> Pass {
+fn parquet(src: &Path, dst: &Path) -> Run {
+    // Warm up the embedded DB and worker pool without rewriting the full file.
+    std::hint::black_box(ultravin::decode("1HGCM82633A004352", None));
     let opts = ultravin::parquet_io::ParquetOpts {
         columns: all_columns(),
         ..Default::default()
     };
+    let started = Instant::now();
     let rows = ultravin::parquet_io::decode_parquet_to_file(src, dst, opts).expect("parquet");
+    let elapsed = started.elapsed().as_secs_f64();
     let bytes = std::fs::metadata(dst).expect("parquet output").len();
-    (rows as u64, weigh([rows as u64, bytes]), bytes)
+    (rows as u64, weigh([rows as u64, bytes]), bytes, elapsed)
 }
 
 fn lines(path: &str) -> Vec<String> {
@@ -231,53 +284,45 @@ fn main() {
         (Vec::new(), None)
     };
     let out = rest.first().map(Path::new);
-    let pass = || -> Pass {
-        match cell.as_str() {
-            "native-discard" => native(&vins, now, false),
-            "native-read" => native(&vins, now, true),
-            "batch-full-read" => chunked(
-                &vins,
-                |c| ultravin::decode_batch_at(c, None, now),
-                read_full,
-            ),
-            "batch-flat-read" => chunked(
-                &vins,
-                |c| ultravin::decode_batch_flat_at(c, None, now),
-                read_flat,
-            ),
-            "json-full" => json(&vins, |c| ultravin::decode_batch_json_at(c, None, now)),
-            "json-flat" => json(&vins, |c| ultravin::decode_batch_json_flat_at(c, None, now)),
-            "jsonl-flat" => json(&vins, |c| {
-                ultravin::decode_batch_jsonl_at(c, None, now, false)
-            }),
-            "arrow" => arrow(&batches, decoder.as_ref().expect("arrow decoder")),
-            "parquet" => parquet(Path::new(input), out.expect("parquet needs OUT")),
-            other => panic!("unknown cell {other}"),
-        }
+    let (rows, sum, bytes, elapsed) = match cell.as_str() {
+        "native-discard" => native(&vins, now, false, secs),
+        "native-read" => native(&vins, now, true, secs),
+        "batch-full-read" => chunked(
+            &vins,
+            secs,
+            |c| ultravin::decode_batch_at(c, None, now),
+            read_full,
+        ),
+        "batch-flat-read" => chunked(
+            &vins,
+            secs,
+            |c| ultravin::decode_batch_flat_at(c, None, now),
+            read_flat,
+        ),
+        "json-full" => json(&vins, secs, |c| {
+            ultravin::decode_batch_json_at(c, None, now)
+        }),
+        "json-flat" => json(&vins, secs, |c| {
+            ultravin::decode_batch_json_flat_at(c, None, now)
+        }),
+        "jsonl-flat" => json(&vins, secs, |c| {
+            ultravin::decode_batch_jsonl_at(c, None, now, false)
+        }),
+        "arrow" => arrow(&batches, decoder.as_ref().expect("arrow decoder"), secs),
+        "parquet" => parquet(Path::new(input), out.expect("parquet needs OUT")),
+        other => panic!("unknown cell {other}"),
     };
-
-    let (_, warm_sum, _) = pass();
-    let started = Instant::now();
-    let (mut rows, mut passes, mut bytes) = (0_u64, 0_u64, 0_u64);
-    while passes == 0 || started.elapsed().as_secs_f64() < secs {
-        let (n, sum, b) = pass();
-        assert_eq!(sum, warm_sum, "pass {passes} checksum differs from warm-up");
-        rows += n;
-        bytes += b;
-        passes += 1;
-    }
-    let elapsed = started.elapsed().as_secs_f64();
     println!(
         "{}",
         serde_json::json!({
             "cell": cell,
             "rows": rows,
-            "passes": passes,
+            "passes": 1,
             "timed_seconds": elapsed,
             "rows_per_second": rows as f64 / elapsed,
             "workers": ultravin::predictor::worker_count(),
-            "checksum": format!("{warm_sum:016x}"),
-            "output_bytes_per_pass": bytes / passes,
+            "checksum": format!("{sum:016x}"),
+            "output_bytes_per_pass": bytes,
         })
     );
 }

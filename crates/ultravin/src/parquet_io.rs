@@ -43,7 +43,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowColumnWriter};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 
 use crate::adaptive::BatchFeedback;
@@ -461,7 +461,7 @@ impl ParquetChunkIter {
             return Ok(false);
         };
         let reader_batch_size = if self.feedback.is_some() {
-            8_192
+            65_536
         } else {
             self.opts.batch_size.max(1)
         };
@@ -697,10 +697,20 @@ impl ParquetSink {
         row_group: usize,
         feedback: Option<BatchFeedback>,
     ) -> Result<Self, ParquetError> {
-        let props = WriterProperties::builder()
+        let mut builder = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
-            .set_max_row_group_row_count(Some(row_group.max(1)))
-            .build();
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_max_row_group_row_count(Some(row_group.max(1)));
+        // The first column is the passthrough VIN column: VINs are almost all
+        // distinct, so dictionary encoding builds and then discards a full hash
+        // table on every row group (same optimization as `decode_compact`).
+        if let Some(first) = schema.fields().first() {
+            if first.data_type() == &DataType::Utf8 {
+                builder = builder
+                    .set_column_dictionary_enabled(ColumnPath::from(first.name().as_str()), false);
+            }
+        }
+        let props = builder.build();
         Self::with_props(schema, dst, props, feedback)
     }
 
@@ -771,11 +781,11 @@ impl ParquetSink {
             let batch = batch?;
             rows += batch.num_rows();
             let started = Instant::now();
-            file.write(&batch).map_err(io)?;
             if let Some(feedback) = &self.feedback {
-                file.flush()
-                    .map_err(|e| ParquetError::Io(format!("flushing row group: {e}")))?;
+                file.write_and_flush(&batch).map_err(io)?;
                 feedback.add_output_time(started.elapsed());
+            } else {
+                file.write(&batch).map_err(io)?;
             }
         }
         let tmp = &self.tmp.0;
@@ -940,8 +950,53 @@ impl RowGroups {
         Ok(())
     }
 
+    /// [`ArrowWriter::write`] followed immediately by [`Self::flush`]: when a
+    /// whole row group arrives in one batch (the adaptive mode and exact
+    /// row-group chunks), creating, writing, and closing each column in one
+    /// parallel pass halves barrier overhead and keeps column writers hot.
+    fn write_and_flush(&mut self, batch: &RecordBatch) -> WriteResult<()> {
+        if self.open.is_none() && batch.num_rows() > 0 && batch.num_rows() <= self.max_rows {
+            return self.write_single_row_group(batch);
+        }
+        self.write(batch)?;
+        self.flush()
+    }
+
+    fn write_single_row_group(&mut self, batch: &RecordBatch) -> WriteResult<()> {
+        let group_idx = self.file.flushed_row_groups().len();
+        let writers = self.factory.create_column_writers(group_idx)?;
+        let schema = batch.schema();
+        if writers.len() == schema.fields().len() {
+            let num_rows = batch.num_rows();
+            let active: Vec<bool> = batch
+                .columns()
+                .iter()
+                .map(|c| c.null_count() < num_rows)
+                .collect();
+            let chunks = by_column_balanced(writers, &active, |i, mut writer| {
+                for leaf in compute_leaves(schema.field(i), batch.column(i))? {
+                    writer.write(&leaf)?;
+                }
+                writer.close()
+            });
+            let mut group = self.file.next_row_group()?;
+            for chunk in chunks {
+                chunk?.append_to_row_group(&mut group)?;
+            }
+            group.close()?;
+            Ok(())
+        } else {
+            self.open = Some((writers, 0));
+            self.write_chunk(batch)?;
+            self.flush()
+        }
+    }
+
     fn write_chunk(&mut self, batch: &RecordBatch) -> WriteResult<()> {
         let rows = batch.num_rows();
+        if self.open.is_none() && rows == self.max_rows {
+            return self.write_single_row_group(batch);
+        }
         if self.open.is_none() {
             let group = self.file.flushed_row_groups().len();
             self.open = Some((self.factory.create_column_writers(group)?, 0));
@@ -1006,6 +1061,53 @@ fn by_column<X: Send, R: Send>(items: Vec<X>, work: impl Fn(usize, X) -> R + Syn
         let mut shares: Vec<Vec<(usize, X)>> = (0..threads).map(|_| Vec::new()).collect();
         for (i, item) in items.into_iter().enumerate() {
             shares[i % threads].push((i, item));
+        }
+        let shares: Vec<std::sync::Mutex<Vec<(usize, X)>>> =
+            shares.into_iter().map(std::sync::Mutex::new).collect();
+        let mut done: Vec<(usize, R)> = rayon::broadcast(|thread| {
+            let share = std::mem::take(
+                &mut *shares[thread.index()]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            share
+                .into_iter()
+                .map(|(i, item)| (i, work(i, item)))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        done.sort_unstable_by_key(|&(i, _)| i);
+        done.into_iter().map(|(_, result)| result).collect()
+    })
+}
+
+/// Like [`by_column`], but splits active (non-null) and all-null columns
+/// separately across threads in deterministic order so a thread is never
+/// stuck with a cluster of heavy columns while another only writes nulls.
+/// Column 0 (the wide plain-encoded VIN column) counts as two active slots.
+fn by_column_balanced<X: Send, R: Send>(
+    items: Vec<X>,
+    active: &[bool],
+    work: impl Fn(usize, X) -> R + Sync,
+) -> Vec<R> {
+    crate::install_batch_work(|| {
+        let threads = rayon::current_num_threads();
+        let mut shares: Vec<Vec<(usize, X)>> = (0..threads).map(|_| Vec::new()).collect();
+        let mut active_slot = 0usize;
+        let mut null_slot = 0usize;
+        for (i, item) in items.into_iter().enumerate() {
+            let bucket = if active[i] {
+                let b = active_slot % threads;
+                active_slot += if i == 0 { 2 } else { 1 };
+                b
+            } else {
+                let b = null_slot % threads;
+                null_slot += 1;
+                b
+            };
+            shares[bucket].push((i, item));
         }
         let shares: Vec<std::sync::Mutex<Vec<(usize, X)>>> =
             shares.into_iter().map(std::sync::Mutex::new).collect();
@@ -1405,6 +1507,7 @@ fn compact(
     let props = |row_group: usize| {
         WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
+            .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_max_row_group_row_count(Some(row_group))
     };
     // VINs are all distinct: a dictionary would only be built to be dropped.
@@ -1501,6 +1604,9 @@ fn compact_chunks(
     feeds: &Feeds,
 ) -> Result<(), ParquetError> {
     let stopped = || ParquetError::Io("a compact output writer stopped".to_string());
+    let db = Db::embedded();
+    let table =
+        crate::result_cache::Table::new(crate::result_cache::configured_entries_capped(2_048));
     for chunk in chunks {
         let CompactChunk { vins, years } = chunk?;
         let inputs: Vec<&str> = vins
@@ -1513,17 +1619,23 @@ fn compact_chunks(
         let years = years.as_deref();
         let mut ids = vec![0u64; inputs.len()];
         let mut sent = true;
-        let convert = |batch: &NativeBatch<'_, 'static>| vehicles.gather(batch, years);
-        Db::embedded()
-            .batch_stream_at(&inputs, years, now_micros, convert, |batch, gathered| {
+        let convert = |batch: &mut NativeBatch<'_, 'static>| vehicles.gather(batch, years);
+        db.batch_stream_with_table_at(
+            &inputs,
+            years,
+            now_micros,
+            &table,
+            convert,
+            |batch, gathered| {
                 for (index, &id) in batch.input_indices().zip(batch.result_ids()) {
                     ids[index] = id;
                 }
                 if let Some(gathered) = gathered {
                     sent &= feeds.vehicles.send(Ok(gathered)).is_ok();
                 }
-            })
-            .map_err(|e| ParquetError::Io(e.to_string()))?;
+            },
+        )
+        .map_err(|e| ParquetError::Io(e.to_string()))?;
         drop(inputs);
         if !sent {
             return Err(stopped());

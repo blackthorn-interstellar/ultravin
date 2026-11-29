@@ -79,7 +79,7 @@ def test_run_cell_parses_a_rust_child(tmp_path, monkeypatch):
     assert record["clock"] == "pinned"
 
 
-def test_run_cell_repeats_a_cli_until_the_budget_and_counts_its_rows(tmp_path, monkeypatch):
+def test_run_cell_runs_a_cli_once_and_counts_its_rows(tmp_path, monkeypatch):
     calls = []
 
     def fake_capture(command, env, stdout=None):
@@ -91,10 +91,10 @@ def test_run_cell_repeats_a_cli_until_the_budget_and_counts_its_rows(tmp_path, m
     monkeypatch.setattr(api_compare, "capture", fake_capture)
     cell = api_compare.CELL_NAMES["cli-decode-batch"]
     record = api_compare.run_cell(cell, tmp_path / "in.txt", tmp_path, 3, 1, 1.0, tmp_path / "venv", 5)
-    assert calls[0] == [str(tmp_path / "venv/bin/ultravin"), "decode-batch", str(tmp_path / "in.txt"), "--jsonl"]
-    assert record["passes"] == 3
-    assert record["rows"] == 9
-    assert record["peak_rss_bytes"] == 30
+    assert calls == [[str(tmp_path / "venv/bin/ultravin"), "decode-batch", str(tmp_path / "in.txt"), "--jsonl"]]
+    assert record["passes"] == 1
+    assert record["rows"] == 3
+    assert record["peak_rss_bytes"] == 10
     assert record["clock"] == "system"
     with pytest.raises(RuntimeError, match="wrote 3 rows for 4 inputs"):
         api_compare.run_cell(cell, tmp_path / "in.txt", tmp_path, 4, 1, 1.0, tmp_path / "venv", 5)
@@ -125,20 +125,28 @@ def test_main_rejects_unknown_cells_and_missing_corpora(tmp_path):
         api_compare.main(corpus=[f"x={tmp_path / 'absent.txt'}"], cells=[], workers=[1], limit_rows=0, seconds=1)
 
 
-def test_worker_measure_requires_every_pass_to_match_the_warm_up():
-    results = iter([(3, 1), (3, 1), (3, 1)])
-    record = worker.measure(lambda: next(results), 0.0)
-    assert (record["rows"], record["passes"], record["checksum"]) == (3, 1, f"{1:016x}")
-    drifting = iter([(3, 1), (3, 2)])
-    with pytest.raises(AssertionError, match="differs from warm-up"):
-        worker.measure(lambda: next(drifting), 0.0)
+def test_worker_measure_warms_up_and_stops_at_budget():
+    calls = 0
+
+    def make_chunks():
+        nonlocal calls
+        calls += 1
+        return iter([(3, 10), (4, 20)])
+
+    record = worker.measure(make_chunks, 0.0)
+    assert calls == 2
+    assert (record["rows"], record["passes"], record["checksum"]) == (3, 1, f"{10:016x}")
+    record = worker.measure(make_chunks, 60.0)
+    assert (record["rows"], record["passes"], record["checksum"]) == (7, 1, f"{30:016x}")
 
 
 @pytest.mark.parametrize("cell", ["py-dicts-flat", "py-dicts-full", "py-json-flat", "py-stream-arrow"])
 def test_worker_passes_decode_every_row(cell, tmp_path):
     text, table, _ = api_compare.prepare_inputs(_corpus(tmp_path), tmp_path, 0, parquet=True)
     source = table if cell == "py-stream-arrow" else text
-    rows, checksum = worker._pass_for(cell, source, 2 if cell.startswith("py-dicts") else 0, NOW)()
+    chunks = list(worker._chunks_for(cell, source, 2 if cell.startswith("py-dicts") else 0, NOW)())
+    rows = sum(r for r, _ in chunks)
+    checksum = sum(c for _, c in chunks)
     assert rows == (2 if cell.startswith("py-dicts") else len(VINS))
     assert checksum > 0
 

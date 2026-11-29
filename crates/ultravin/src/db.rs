@@ -155,6 +155,10 @@ pub struct Db {
     /// Per WMI string (slot = its first row), the deepest VIN position any of
     /// its pattern keys constrains, filled on first use; `0` = not yet known.
     wmi_key_depths: OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
+    /// Per vinschema row, the deepest VIN position any of its pattern keys
+    /// constrains (`0` = not yet known, `>= 11` = computed). Schemas are shared
+    /// across many WMIs, so caching per schema avoids rescanning the pattern table.
+    schema_key_depths: OnceLock<Box<[std::sync::atomic::AtomicU8]>>,
 }
 
 /// The Make table's first id and one lazily filled slot per id in its span.
@@ -248,6 +252,7 @@ impl Db {
             make_texts: OnceLock::new(),
             conversion_sources: OnceLock::new(),
             wmi_key_depths: OnceLock::new(),
+            schema_key_depths: OnceLock::new(),
         }
     }
 
@@ -1032,6 +1037,52 @@ impl Db {
     /// pattern scan, formula values and the correction charset (which unions QC
     /// and orphan schemas too). Key index `k` (1-based, a `[...]` class counts
     /// once) is VIN position `k + 3`; only `*` leaves a position unread.
+    fn schema_key_depth(&self, schema_id: i32) -> u8 {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let compute = || {
+            let mut depth = 11u8;
+            let mut prev_key = u32::MAX;
+            for p in self.patterns_for(schema_id) {
+                let key_id = p.keys.to_native();
+                if key_id == prev_key {
+                    continue;
+                }
+                prev_key = key_id;
+                let key = self.s(key_id);
+                let bytes = key.as_bytes();
+                // Pure-ASCII keys without `%` or `[` have depth <= bytes.len() + 3,
+                // so any key this short cannot raise `depth`.
+                if bytes.len() <= usize::from(depth - 3)
+                    && bytes
+                        .iter()
+                        .all(|&b| b.is_ascii() && b != b'%' && b != b'[')
+                {
+                    continue;
+                }
+                depth = depth.max(key_vin_depth(key));
+                if depth == 17 {
+                    break;
+                }
+            }
+            depth
+        };
+        let Some(pos) = self.schema_position(schema_id) else {
+            return compute();
+        };
+        let slots = self.schema_key_depths.get_or_init(|| {
+            (0..self.a().vinschema.len())
+                .map(|_| AtomicU8::new(0))
+                .collect()
+        });
+        let known = slots[pos].load(Ordering::Relaxed);
+        if known != 0 {
+            return known;
+        }
+        let depth = compute();
+        slots[pos].store(depth, Ordering::Relaxed);
+        depth
+    }
+
     pub(crate) fn wmi_key_depth(&self, wmi: &str) -> Option<u8> {
         use std::sync::atomic::{AtomicU8, Ordering};
         let rows = self.wmi_rows(wmi);
@@ -1045,12 +1096,15 @@ impl Db {
         if known != 0 {
             return Some(known);
         }
-        let depth = rows
-            .iter()
-            .flat_map(|row| self.wmi_vinschema_for(row.id.to_native()))
-            .flat_map(|link| self.patterns_for(link.vinschemaid.to_native()))
-            .map(|p| key_vin_depth(self.s(p.keys.to_native())))
-            .fold(11, u8::max);
+        let mut depth = 11u8;
+        'rows: for row in rows {
+            for link in self.wmi_vinschema_for(row.id.to_native()) {
+                depth = depth.max(self.schema_key_depth(link.vinschemaid.to_native()));
+                if depth == 17 {
+                    break 'rows;
+                }
+            }
+        }
         slots[position].store(depth, Ordering::Relaxed);
         Some(depth)
     }

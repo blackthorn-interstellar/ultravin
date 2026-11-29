@@ -308,16 +308,27 @@ impl ArrowDecoder {
     }
 
     /// Estimate buffers owned by one decode batch without charging a zero-copy
-    /// passthrough slice for the full upstream allocation it references.
+    /// passthrough slice for the full upstream allocation it references, and
+    /// counting buffers shared across all-null columns only once.
     pub fn batch_working_bytes(&self, output: &RecordBatch) -> usize {
         let rows = output.num_rows();
         let passthrough = 1 + usize::from(self.year_idx.is_some());
-        let owned: usize = output
-            .columns()
-            .iter()
-            .skip(passthrough)
-            .map(|column| column.get_array_memory_size())
-            .sum();
+        let mut seen = crate::hash::IntSet::<usize>::default();
+        let mut owned = 0usize;
+        for column in output.columns().iter().skip(passthrough) {
+            let data = column.to_data();
+            for buf in data.buffers() {
+                if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
+                    owned += buf.len();
+                }
+            }
+            if let Some(nulls) = data.nulls() {
+                let buf = nulls.buffer();
+                if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
+                    owned += buf.len();
+                }
+            }
+        }
         let vin = output.column(0).as_string::<i32>();
         let offsets = vin.value_offsets();
         let vin_values = offsets
@@ -343,12 +354,21 @@ impl ArrowDecoder {
                 batch.num_columns()
             )));
         }
-        let vin_arr = cast(batch.column(self.vin_idx), &DataType::Utf8)
-            .map_err(|e| ArrowError::Io(format!("casting VIN column: {e}")))?;
+        let vin_col = batch.column(self.vin_idx);
+        let vin_arr = if vin_col.data_type() == &DataType::Utf8 {
+            vin_col.clone()
+        } else {
+            cast(vin_col, &DataType::Utf8)
+                .map_err(|e| ArrowError::Io(format!("casting VIN column: {e}")))?
+        };
         let vin = vin_arr.as_string::<i32>();
-        let vins: Vec<&str> = (0..vin.len())
-            .map(|i| if vin.is_null(i) { "" } else { vin.value(i) })
-            .collect();
+        let vins: Vec<&str> = if vin.null_count() == 0 {
+            (0..vin.len()).map(|i| vin.value(i)).collect()
+        } else {
+            (0..vin.len())
+                .map(|i| if vin.is_null(i) { "" } else { vin.value(i) })
+                .collect()
+        };
 
         // The caller-year column is cast once and reused: the kernel reads it and
         // the passthrough emits it, both as Int32.
@@ -590,10 +610,19 @@ impl<'v> BatchKeys<'v> {
     }
 
     fn key(&mut self, row: usize) -> Option<crate::result_cache::Key> {
-        self.vin = crate::sanitize_into(self.vins[row], std::mem::take(&mut self.vin));
-        let key = self
-            .keys
-            .key(self.db, &self.vin, crate::year_at(self.years, row))?;
+        let raw = self.vins[row];
+        let year = crate::year_at(self.years, row);
+        // Fast path: 17-byte printable non-lowercase ASCII needs no sanitization copy.
+        if raw.len() == 17
+            && raw
+                .bytes()
+                .all(|b| b > 0x20 && b < 0x7F && !b.is_ascii_lowercase())
+        {
+            let key = self.keys.key(self.db, raw, year)?;
+            return (!self.db.vinexception_checkdigit(raw)).then_some(key);
+        }
+        self.vin = crate::sanitize_into(raw, std::mem::take(&mut self.vin));
+        let key = self.keys.key(self.db, &self.vin, year)?;
         (!self.db.vinexception_checkdigit(&self.vin)).then_some(key)
     }
 }
@@ -761,35 +790,55 @@ impl Runs {
         }
     }
 
-    /// Every column's rows, in output order. The buffers are allocated here
-    /// and filled on the decoder pool: allocating them on its threads and
-    /// freeing them on the caller's left each pool thread's allocator holding
-    /// its own share of old batches (+25% peak RSS at 8 workers).
+    /// Every column's rows, in output order. All-null columns share one set of
+    /// zero buffers (skipping allocation and run iteration for ~two thirds of a
+    /// wide schema). Active columns allocate buffers here and fill them on the
+    /// decoder pool: allocating them on pool threads and freeing them on the
+    /// caller's left each pool thread's allocator holding its own share of old
+    /// batches (+25% peak RSS at 8 workers).
     fn gather(&self, columns: &[ArrayRef]) -> Vec<ArrayRef> {
         use rayon::prelude::*;
-        let space: Vec<Space> = columns.iter().map(|column| self.space(column)).collect();
-        crate::install_batch_work(|| {
-            columns
-                .par_iter()
-                .zip(space)
-                .map(|(column, space)| self.fill(column, space))
-                .collect()
-        })
+        let decoded_rows = columns.first().map_or(0, |c| c.len());
+        let mut counts = vec![0u32; decoded_rows];
+        for &(s, n) in &self.runs {
+            counts[s as usize] += n;
+        }
+        let mut null_templates: Option<NullTemplates> = None;
+        let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
+        let mut active: Vec<(usize, Space)> = Vec::with_capacity(columns.len());
+        for (ci, column) in columns.iter().enumerate() {
+            if column.null_count() == column.len() {
+                let templates = null_templates.get_or_insert_with(|| NullTemplates::new(self.rows));
+                out[ci] = Some(templates.array(column.data_type()));
+            } else {
+                active.push((ci, self.space(column, &counts)));
+            }
+        }
+        if !active.is_empty() {
+            let filled: Vec<(usize, ArrayRef)> = crate::install_batch_work(|| {
+                active
+                    .into_par_iter()
+                    .map(|(ci, space)| (ci, self.fill(&columns[ci], space)))
+                    .collect()
+            });
+            for (ci, array) in filled {
+                out[ci] = Some(array);
+            }
+        }
+        out.into_iter()
+            .map(|col| col.expect("every column is gathered"))
+            .collect()
     }
 
-    fn space(&self, column: &ArrayRef) -> Space {
-        let nulls = column
-            .nulls()
-            .map(|_| arrow_buffer::BooleanBufferBuilder::new(self.rows));
+    fn space(&self, column: &ArrayRef, counts: &[u32]) -> Space {
+        let nulls = (column.null_count() > 0).then(|| vec![0u8; self.rows.div_ceil(8)]);
         let values = match column.data_type() {
             DataType::Utf8 => {
                 let offsets = column.as_string::<i32>().value_offsets();
-                let bytes: usize = self
-                    .runs
-                    .iter()
-                    .map(|&(s, n)| {
-                        (offsets[s as usize + 1] - offsets[s as usize]) as usize * n as usize
-                    })
+                let bytes: usize = offsets
+                    .windows(2)
+                    .zip(counts)
+                    .map(|(w, &c)| (w[1] - w[0]) as usize * c as usize)
                     .sum();
                 // As a `StringBuilder` would, refuse what `i32` offsets cannot hold.
                 assert!(
@@ -807,14 +856,23 @@ impl Runs {
 
     fn fill(&self, column: &ArrayRef, space: Space) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
-        let nulls = space.nulls.map(|mut nulls| {
+        let nulls = space.nulls.map(|mut bits| {
             let source = column
                 .nulls()
                 .expect("space for nulls only when there are some");
+            let mut bit = 0usize;
             for &(s, n) in &self.runs {
-                nulls.append_n(n as usize, source.is_valid(s as usize));
+                let count = n as usize;
+                if source.is_valid(s as usize) {
+                    set_bits(&mut bits, bit, count);
+                }
+                bit += count;
             }
-            arrow_buffer::NullBuffer::new(nulls.finish())
+            arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
+                arrow_buffer::Buffer::from_vec(bits),
+                0,
+                self.rows,
+            ))
         });
         match space.values {
             Values::Str(values, ends) => {
@@ -834,10 +892,20 @@ impl Runs {
         column: &arrow_array::PrimitiveArray<T>,
         mut values: Vec<T::Native>,
         nulls: Option<arrow_buffer::NullBuffer>,
-    ) -> arrow_array::PrimitiveArray<T> {
+    ) -> arrow_array::PrimitiveArray<T>
+    where
+        T::Native: PartialEq,
+    {
         let source = column.values();
+        if nulls.is_none() && !source.is_empty() {
+            let first = source[0];
+            if source[1..].iter().all(|&v| v == first) {
+                values.resize(self.rows, first);
+                return arrow_array::PrimitiveArray::new(values.into(), None);
+            }
+        }
         for &(s, n) in &self.runs {
-            values.extend(std::iter::repeat_n(source[s as usize], n as usize));
+            values.resize(values.len() + n as usize, source[s as usize]);
         }
         arrow_array::PrimitiveArray::new(values.into(), nulls)
     }
@@ -852,22 +920,42 @@ impl Runs {
         let offsets = column.value_offsets();
         let source = column.values().as_slice();
         ends.push(0);
+        // Fast path: a non-null constant string column (common for defaults like
+        // "Not Applicable") fills values and offsets in one pass instead of per run.
+        if nulls.is_none() && !column.is_empty() {
+            let first = &source[offsets[0] as usize..offsets[1] as usize];
+            let constant = column.len() == 1
+                || (offsets[1] - offsets[0] == offsets[2] - offsets[1]
+                    && (1..column.len())
+                        .all(|i| &source[offsets[i] as usize..offsets[i + 1] as usize] == first));
+            if constant {
+                fill_repeated_bytes(&mut values, first, self.rows);
+                fill_linear_offsets(&mut ends, 0, first.len() as i32, self.rows);
+                // SAFETY: every row holds a copy of `first`, valid UTF-8, and
+                // `ends` marks each copy's exact end.
+                return unsafe {
+                    arrow_array::StringArray::new_unchecked(
+                        arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
+                        values.into(),
+                        None,
+                    )
+                };
+            }
+        }
         for &(s, n) in &self.runs {
             let value = &source[offsets[s as usize] as usize..offsets[s as usize + 1] as usize];
             let start = values.len();
-            if !value.is_empty() {
-                // Copy the value once, then the copies made so far.
-                values.extend_from_slice(value);
-                let full = value.len() * n as usize;
-                while values.len() - start < full {
-                    let copied = values.len() - start;
-                    values.extend_from_within(start..start + copied.min(full - copied));
-                }
+            let count = n as usize;
+            if value.is_empty() {
+                ends.resize(ends.len() + count, start as i32);
+                continue;
             }
-            let mut end = start as i32;
-            for _ in 0..n {
-                end += value.len() as i32;
-                ends.push(end);
+            if count == 1 {
+                values.extend_from_slice(value);
+                ends.push((start + value.len()) as i32);
+            } else {
+                fill_repeated_bytes(&mut values, value, count);
+                fill_linear_offsets(&mut ends, start as i32, value.len() as i32, count);
             }
         }
         // SAFETY: each run copies whole values of a valid string column, and
@@ -883,10 +971,153 @@ impl Runs {
     }
 }
 
+/// Set `count` bits starting at `bit` in a little-endian Arrow validity bitmap.
+#[inline]
+fn set_bits(buf: &mut [u8], mut bit: usize, mut count: usize) {
+    if count == 0 {
+        return;
+    }
+    let head = bit & 7;
+    if head != 0 {
+        let take = (8 - head).min(count);
+        let mask = (((1u16 << take) - 1) as u8) << head;
+        buf[bit >> 3] |= mask;
+        bit += take;
+        count -= take;
+    }
+    let full_bytes = count >> 3;
+    if full_bytes != 0 {
+        let byte = bit >> 3;
+        buf[byte..byte + full_bytes].fill(0xFF);
+        bit += full_bytes << 3;
+        count &= 7;
+    }
+    if count != 0 {
+        let mask = ((1u16 << count) - 1) as u8;
+        buf[bit >> 3] |= mask;
+    }
+}
+
+/// Append `count` copies of `value` to `values` via doubling copies into the
+/// pre-reserved spare capacity.
+#[inline]
+fn fill_repeated_bytes(values: &mut Vec<u8>, value: &[u8], count: usize) {
+    let vlen = value.len();
+    let full = vlen * count;
+    if full == 0 {
+        return;
+    }
+    values.reserve(full);
+    let old_len = values.len();
+    // SAFETY: `reserve(full)` guarantees `old_len + full <= values.capacity()`,
+    // and each doubling copy uses non-overlapping ranges `[base, base+chunk)`
+    // and `[base+copied, base+copied+chunk)` since `chunk <= copied`.
+    unsafe {
+        let base = values.as_mut_ptr().add(old_len);
+        if vlen == 1 {
+            std::ptr::write_bytes(base, value[0], count);
+        } else {
+            std::ptr::copy_nonoverlapping(value.as_ptr(), base, vlen);
+            let mut copied = vlen;
+            while copied < full {
+                let chunk = copied.min(full - copied);
+                std::ptr::copy_nonoverlapping(base, base.add(copied), chunk);
+                copied += chunk;
+            }
+        }
+        values.set_len(old_len + full);
+    }
+}
+
+/// Append `start + step`, `start + 2*step`, ..., `start + count*step` to `ends`.
+/// Caller must have reserved at least `count` elements in `ends`.
+#[inline]
+fn fill_linear_offsets(ends: &mut Vec<i32>, start: i32, step: i32, count: usize) {
+    let old_len = ends.len();
+    debug_assert!(ends.capacity() - old_len >= count);
+    let spare = &mut ends.spare_capacity_mut()[..count];
+    let mut end = start;
+    for slot in spare {
+        end += step;
+        slot.write(end);
+    }
+    // SAFETY: all `count` slots in `spare` were just initialized.
+    unsafe { ends.set_len(old_len + count) };
+}
+
+/// Shared zero buffers for all-null columns of one gathered batch.
+struct NullTemplates {
+    rows: usize,
+    nulls: arrow_buffer::NullBuffer,
+    str_offsets: Option<arrow_buffer::OffsetBuffer<i32>>,
+    empty_bytes: arrow_buffer::Buffer,
+    zero_words: Option<arrow_buffer::Buffer>,
+}
+
+impl NullTemplates {
+    fn new(rows: usize) -> Self {
+        let bits = arrow_buffer::Buffer::from_vec(vec![0u8; rows.div_ceil(8)]);
+        let nulls = arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(bits, 0, rows));
+        Self {
+            rows,
+            nulls,
+            str_offsets: None,
+            empty_bytes: arrow_buffer::Buffer::from_vec(Vec::<u8>::new()),
+            zero_words: None,
+        }
+    }
+
+    fn array(&mut self, dtype: &DataType) -> ArrayRef {
+        match dtype {
+            DataType::Utf8 => {
+                let offsets = self
+                    .str_offsets
+                    .get_or_insert_with(|| {
+                        let buf = arrow_buffer::ScalarBuffer::from(vec![0i32; self.rows + 1]);
+                        // SAFETY: all-zero offsets are monotonically non-decreasing.
+                        unsafe { arrow_buffer::OffsetBuffer::new_unchecked(buf) }
+                    })
+                    .clone();
+                // SAFETY: all slices are 0..0 (empty UTF-8) and `nulls` has `self.rows` entries.
+                Arc::new(unsafe {
+                    arrow_array::StringArray::new_unchecked(
+                        offsets,
+                        self.empty_bytes.clone(),
+                        Some(self.nulls.clone()),
+                    )
+                })
+            }
+            DataType::Int64 => {
+                let buf = self
+                    .zero_words
+                    .get_or_insert_with(|| arrow_buffer::Buffer::from_vec(vec![0u64; self.rows]))
+                    .clone();
+                let values = arrow_buffer::ScalarBuffer::<i64>::new(buf, 0, self.rows);
+                Arc::new(arrow_array::Int64Array::new(
+                    values,
+                    Some(self.nulls.clone()),
+                ))
+            }
+            DataType::Float64 => {
+                let buf = self
+                    .zero_words
+                    .get_or_insert_with(|| arrow_buffer::Buffer::from_vec(vec![0u64; self.rows]))
+                    .clone();
+                let values = arrow_buffer::ScalarBuffer::<f64>::new(buf, 0, self.rows);
+                Arc::new(arrow_array::Float64Array::new(
+                    values,
+                    Some(self.nulls.clone()),
+                ))
+            }
+            other => unreachable!("decoded columns are text or numbers, not {other}"),
+        }
+    }
+}
+
 /// A gathered column's buffers, allocated to size.
 struct Space {
     values: Values,
-    nulls: Option<arrow_buffer::BooleanBufferBuilder>,
+    nulls: Option<Vec<u8>>,
 }
 
 enum Values {
@@ -1731,6 +1962,55 @@ mod tests {
                 for (got, want) in got.columns()[3..].iter().zip(&columns) {
                     assert_eq!(got, want, "rows {start}..+{rows}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn set_bits_matches_boolean_buffer_builder() {
+        let runs: &[(bool, usize)] = &[
+            (false, 0),
+            (true, 1),
+            (false, 2),
+            (true, 3),
+            (false, 5),
+            (true, 17),
+            (false, 8),
+            (true, 64),
+            (false, 1),
+            (true, 2),
+            (false, 9),
+            (true, 31),
+            (false, 4),
+            (true, 9),
+        ];
+        let total: usize = runs.iter().map(|&(_, n)| n).sum();
+        let mut builder = arrow_buffer::BooleanBufferBuilder::new(total);
+        let mut bits = vec![0u8; total.div_ceil(8)];
+        let mut pos = 0;
+        for &(valid, n) in runs {
+            builder.append_n(n, valid);
+            if valid {
+                set_bits(&mut bits, pos, n);
+            }
+            pos += n;
+        }
+        let want = builder.finish();
+        let got = arrow_buffer::BooleanBuffer::new(arrow_buffer::Buffer::from_vec(bits), 0, total);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fill_repeated_bytes_matches_repeat() {
+        for value in [b"".as_slice(), b"4", b"AB", b"Not Applicable"] {
+            for count in [0, 1, 2, 3, 7, 16, 33] {
+                let mut buf = b"prefix".to_vec();
+                fill_repeated_bytes(&mut buf, value, count);
+                let mut want = b"prefix".to_vec();
+                for _ in 0..count {
+                    want.extend_from_slice(value);
+                }
+                assert_eq!(buf, want, "value={value:?} count={count}");
             }
         }
     }

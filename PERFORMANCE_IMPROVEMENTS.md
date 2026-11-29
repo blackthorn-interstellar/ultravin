@@ -31,6 +31,7 @@ identified as such.
 - [November 14: batch JSON and dicts reuse each vehicle's output](#november-14-batch-json-and-dicts-reuse-each-vehicles-output)
 - [November 14: wide columns decode each vehicle once and encode in parallel](#november-14-wide-columns-decode-each-vehicle-once-and-encode-in-parallel)
 - [November 15: the JSONL writer writes each vehicle once per batch](#november-15-the-jsonl-writer-writes-each-vehicle-once-per-batch)
+- [November 28: by-output sweep across Arrow, Parquet, JSON, CLI, and Python](#november-28-by-output-sweep-across-arrow-parquet-json-cli-and-python)
 - [Experiments we rejected or replaced](#experiments-we-rejected-or-replaced)
 - [SQL oracle and development resources](#sql-oracle-and-development-resources)
 - [Correctness and measurement rules](#correctness-and-measurement-rules)
@@ -1855,6 +1856,117 @@ paired this build with the previous decoder: 1.12–1.30× fewer cycles per VIN.
   GIL, ~3 GB/s of lines), and both sides swing ±15% between rounds. Six
   alternating single runs at 8 workers (`time -l`): sorted NY 261-268 →
   285-295 MiB, synthetic 325-327 → 325-328 MiB.
+
+## November 28: by-output sweep across Arrow, Parquet, JSON, CLI, and Python
+
+- **Bottlenecks.** Profiling every cell in `README.md#by-output` on the full
+  11,926,226 sorted New York VINs (macOS `sample`) surfaced six distinct
+  hotspots across the output paths:
+  1. `Db::wmi_key_depth` rescanned the 1.67M-row pattern table across every
+     shared schema on WMI misses (~35% of `rust-arrow`, #1 frame in
+     `py-dicts-flat`), and `result_cache::Keys::key` ran a branchy character
+     loop + 8.7 KB table per VIN.
+  2. Columnar gather (`arrow_io::Runs::gather`) allocated separate buffers for
+     ~90 all-null columns per batch, indexed `offsets[s]` indirectly across
+     every run to sum byte lengths, used `BooleanBufferBuilder::append_n` even
+     for sparse null runs, and underutilized 8 cores when deduped distinct VINs
+     were split into fixed 256-row chunks (`ids::decode_chunks_at`).
+  3. Parquet writers (`parquet_io.rs`) left dictionary encoding enabled on the
+     all-distinct `vin` column in `ParquetSink::open`, computed per-page
+     min/max statistics (`EnabledStatistics::Page`, burning hundreds of
+     `memcmp` samples per batch), used two barriers per row group, and pinned
+     columns by raw `i % threads` rather than balancing active vs all-null
+     columns.
+  4. Flat JSON (`json.rs`) built an intermediate `FlatResult` and called
+     `serde_json` per unique vehicle, and `Rows::join` cloned one
+     `Arc<Vec<u8>>` per row; CLI JSONL (`cli.rs`) created a fresh result cache
+     per 65k chunk and used a tiny default `BufReader`.
+  5. Rust batch APIs (`lib.rs`) copied decoded outputs into a reorder buffer
+     instead of writing directly into final input-order slots, and sorted
+     already-sorted inputs.
+  6. Python bindings (`ultravin-py/src/lib.rs`) allocated one Rust `String` per
+     input VIN under the GIL, scanned every flat attributes dict via
+     `PyDict_Next` + `isinstance(PyList)` on repeat copies, round-tripped full
+     element lists through a Rust `Vec`, and repeated TLS lookups for interned
+     keys.
+- **Mechanisms.**
+  - **Key depth & cache key** ([db.rs](crates/ultravin/src/db.rs),
+    [result_cache.rs](crates/ultravin/src/result_cache.rs)): per-schema
+    `OnceLock<Box<[AtomicU8]>>` cache in `Db::wmi_key_depth` (deduplicating
+    consecutive keys and short-circuiting at 17); 256-byte branchless
+    `KEY_TRANSLIT` table in `Keys::key`.
+  - **Arrow & columnar decode** ([arrow_io.rs](crates/ultravin/src/arrow_io.rs),
+    [ids.rs](crates/ultravin/src/ids.rs)): dynamic chunk sizing
+    `inputs.len().div_ceil(workers * 4).clamp(32, 256)` in `decode_chunks_at`;
+    shared zero buffers (`NullTemplates`) for all-null columns; per-decoded-row
+    `counts` vector for sequential SIMD byte-length summation; direct
+    `spare_capacity_mut()` linear offset fill, `ptr::copy_nonoverlapping`
+    doubling byte fill (plus `write_bytes` for 1-byte values), constant-column
+    fast paths for strings and primitives, and a zeroed validity bitmap helper
+    (`set_bits`) that skips null runs; zero-copy `DataType::Utf8` passthrough
+    and `BatchKeys::key` clean-ASCII fast path; deduplicated shared buffer
+    pointers in `batch_working_bytes`.
+  - **Parquet** ([parquet_io.rs](crates/ultravin/src/parquet_io.rs)): disabled
+    dictionary encoding on column 0 (`vin`) in `ParquetSink::open`; switched
+    from `EnabledStatistics::Page` to `EnabledStatistics::Chunk` (keeping
+    row-group min/max statistics for predicate pushdown while dropping per-page
+    `memcmp`); fused single-barrier `write_single_row_group` with deterministic
+    active/null column load balancing (`by_column_balanced`); raised adaptive
+    `reader_batch_size` to `65_536`; shared a 2,048-entry capped
+    `result_cache::Table` across `compact_chunks`.
+  - **JSON, JSONL, CLI** ([json.rs](crates/ultravin/src/json.rs),
+    [jsonl_write.rs](crates/ultravin/src/jsonl_write.rs),
+    [cli.rs](crates/ultravin/src/cli.rs)): direct flat JSON encoder
+    (`encode_flat_into` + stack integer formatters, zero `FlatResult` or
+    `serde_json`); `Arc`-free `BatchRows` + direct `ptr::copy_nonoverlapping`
+    join; shared 2,048-entry capped `result_cache::Table` across CLI JSONL
+    chunks, 1 MiB `BufReader`, and zero-copy ASCII line fast path in
+    `Rows::chunk`.
+  - **Rust batch & stream** ([lib.rs](crates/ultravin/src/lib.rs),
+    [native_stream.rs](crates/ultravin/src/native_stream.rs)): panic-safe
+    `DirectOut<T>` writing directly into input-order slots; `locality_order`
+    skips allocation/sort when input is already sorted; internal `&[&str]`
+    slice entry points for `ultravin-py`.
+  - **Python bindings** ([crates/ultravin-py/src/lib.rs](crates/ultravin-py/src/lib.rs)):
+    contiguous `PyVins` extraction (borrowing `PyList`/`PyTuple` items via
+    `PyList_GetItem`/`PyTuple_GetItem`, retaining clean input `Py<PyString>` to
+    reuse via `Py_INCREF`); pre-sized output `PyList` populated directly via
+    `PyList_SetItem`; `FxMap`-stored `FlatTemplate`/`FullTemplate` (storing
+    multi-valued `(key, list)` pairs so repeat copies skip `PyDict_Next`
+    scans); per-batch `BatchKeys` eliminating per-VIN TLS intern lookups;
+    fast `[0]` error-code list construction; shared `STATIC_STRS` metadata.
+- **Benchmark harness.** Updated `api_compare` to run single-pass time-bounded
+  60-second runs over the full 11,926,226-VIN `ny-sorted` corpus (removing the
+  2M slice and 200k Python dict cap) so fast paths finish the full corpus and
+  slow paths stop cleanly between chunks at 60 seconds.
+- **Correctness.** All 300 Rust tests (including flat JSON byte-for-byte
+  `serde_json` parity, `set_bits` vs `BooleanBufferBuilder`,
+  `fill_repeated_bytes`, and `Repeats` equivalence) and 1,050 Python tests pass
+  (`make lint typecheck rust test`), plus exact per-cell output checksums match
+  across 1, 4, and 8 workers and against the pre-change baseline.
+- **Results (same-host paired 5s `ny-sorted` baseline → Round 2, plus final 60s
+  run in `scripts/bench/api_compare_2026_11_28.json`).**
+
+  | cell | 1c baseline → Round 2 | 8c baseline → Round 2 | 8c 60s final (peak RSS) |
+  |---|---:|---:|---:|
+  | `cli-decode-compact` | 1,686k → **2,185k** (+30%) | 3,834k → **8,235k** (+115%) | **8,158,552** (0.7 GB) |
+  | `rust-arrow` | 1,209k → **1,802k** (+49%) | 3,235k → **7,137k** (+121%) | **7,385,574** (1.6 GB) |
+  | `rust-json-flat` | 1,205k → **1,637k** (+36%) | 3,073k → **6,333k** (+106%) | **6,317,137** (2.4 GB) |
+  | `py-stream-arrow` | 1,145k → **1,888k** (+65%) | 2,062k → **4,990k** (+142%) | **4,871,476** (0.4 GB) |
+  | `cli-decode-parquet` | 512k → **628k** (+23%) | 951k → **2,086k** (+119%) | **2,005,285** (0.4 GB) |
+  | `py-json-flat` | 710k → **1,038k** (+46%) | 1,127k → **1,742k** (+55%) | **1,744,895** (11.4 GB) |
+  | `rust-json-full` | 435k → **521k** (+20%) | 981k → **1,499k** (+53%) | **1,635,001** (7.3 GB) |
+  | `cli-decode-batch` | 384k → **830k** (+116%) | 283k → **881k** (+211%) | **1,177,865** (0.4 GB) |
+  | `py-dicts-flat` | 352k → **784k** (+123%) | 566k → **1,036k** (+83%) | **994,541** (1.4 GB) |
+  | `rust-batch-flat-read` | 434k → **526k** (+21%) | 1,004k → **1,043k** (+4%) | **947,395** (2.0 GB) |
+  | `rust-native-read` | 474k → **679k** (+43%) | 778k → **784k** (+1%) | **759,260** (1.2 GB) |
+  | `rust-batch-full-read` | 510k → **594k** (+16%) | 722k → **737k** (+2%) | **693,453** (2.1 GB) |
+  | `py-dicts-full` | 69.8k → **97.3k** (+39%) | 87.9k → **94.6k** (+8%) | **104,914** (2.1 GB) |
+
+  Never-repeating 2M `synthetic` regression check (8c): `rust-json-flat`
+  1.22M, `cli-decode-compact` 964k, `cli-decode-batch` 891k, `rust-arrow`
+  836k, `py-stream-arrow` 736k, `py-json-flat` 592k, `cli-decode-parquet`
+  540k, `py-dicts-flat` 243k VIN/s (zero regressions).
 
 ## Experiments we rejected or replaced
 

@@ -2,12 +2,12 @@
 
 One fresh child process per cell (API x corpus x workers), workers set through
 ``RAYON_NUM_THREADS`` and the clock pinned through ``ULTRAVIN_NOW_MICROS``.
-Each child does one untimed warm-up pass, then whole passes until ``--seconds``
-have elapsed (at least one), and must return the same checksum every pass.
-Rust cells run ``crates/ultravin/examples/api_compare.rs``; Python and CLI cells
-run a release wheel installed into a scratch venv, never the dev build. CLI
-cells are timed by process wall clock, startup included, and use the system
-clock (the CLI takes no ``--now``).
+Each child does a brief untimed warm-up chunk, then a single pass through the
+corpus stopping between chunks once ``--seconds`` have elapsed (or earlier if
+the corpus runs out). Rust cells run ``crates/ultravin/examples/api_compare.rs``;
+Python and CLI cells run a release wheel installed into a scratch venv, never
+the dev build. CLI cells run once over the input file, timed by process wall
+clock, startup included, and use the system clock (the CLI takes no ``--now``).
 
 Full run (writes target/bench/api-compare.json and prints a markdown table)::
 
@@ -45,13 +45,12 @@ WORKER = Path(__file__).with_name("_api_compare_worker.py")
 DEFAULT_VENV = ROOT / "target/bench/api-compare-venv"
 DEFAULT_OUTPUT = ROOT / "target/bench/api-compare.json"
 NOW_MICROS = 1_788_220_800_000_000
-SCRATCH = Path(
-    "/private/tmp/claude-501/-Volumes-fast-4tb-projects-ultravin/6877b06b-ea14-45af-aaf6-5fe48c90a2b8/scratchpad"
-)
-DEFAULT_CORPORA = [f"ny-sorted-2m={SCRATCH / 'ny-sorted-2m.txt'}", f"synth-2m={SCRATCH / 'synth-2m.txt'}"]
-DEFAULT_WORKERS = [1, 12]
+DEFAULT_CORPORA = [
+    f"ny-sorted={ROOT / 'target/bench/ny/ny-corpus-sorted.txt'}",
+    f"synthetic={ROOT / 'target/bench/realistic-corpus.txt'}",
+]
+DEFAULT_WORKERS = [1, 4, 8]
 NO_CELLS: list[str] = []
-PY_DICT_ROWS = 200_000
 #: Strings only a debug build carries: `debug_assert!` messages from the decoder.
 DEBUG_MARKERS = (b"assertion failed: vin.is_ascii()", b"assertion failed: elements.is_empty()")
 
@@ -84,8 +83,8 @@ CELLS = (
     Cell("rust-jsonl-flat", "Rust decode_batch_jsonl_at x200k", "rust"),
     Cell("rust-arrow", "Rust ArrowDecoder::decode_batch x65,536, all columns", "rust"),
     Cell("rust-parquet", "Rust decode_parquet_to_file, all columns", "rust", input="parquet"),
-    Cell("py-dicts-flat", "Python decode_batch x10k", "python", max_rows=PY_DICT_ROWS),
-    Cell("py-dicts-full", "Python decode_batch(full=True) x10k", "python", max_rows=PY_DICT_ROWS),
+    Cell("py-dicts-flat", "Python decode_batch x10k", "python"),
+    Cell("py-dicts-full", "Python decode_batch(full=True) x10k", "python"),
     Cell("py-json-flat", "Python decode_batch_json x200k", "python"),
     Cell("py-stream-arrow", "Python decode_stream(parquet) into pyarrow", "python", input="parquet"),
     Cell(
@@ -185,23 +184,20 @@ def run_cell(
     if cell.kind == "cli":
         argv = [str(venv / "bin/ultravin"), *(arg.format(src=src, out=out) for arg in cell.argv)]
         stdout = out / "stdout"
-        runs = [capture(argv, env, stdout)]
-        while sum(run["wall_seconds"] for run in runs) < seconds:
-            runs.append(capture(argv, env, stdout))
+        run = capture(argv, env, stdout)
         produced = count_rows(cell, out, stdout)
         if produced != input_rows:
             message = f"{cell.name} wrote {produced} rows for {input_rows} inputs"
             raise RuntimeError(message)
-        wall = sum(run["wall_seconds"] for run in runs)
+        wall = run["wall_seconds"]
         result: dict[str, Any] = {
-            "rows": produced * len(runs),
-            "passes": len(runs),
+            "rows": produced,
+            "passes": 1,
             "timed_seconds": wall,
-            "rows_per_second": produced * len(runs) / wall,
+            "rows_per_second": produced / wall,
             "checksum": None,
             "clock": "system",
         }
-        run = {"wall_seconds": wall, "peak_rss_bytes": max(r["peak_rss_bytes"] for r in runs)}
     else:
         if cell.kind == "rust":
             command = [
@@ -267,7 +263,7 @@ def build(venv: Path, python: bool, rust: bool) -> None:
         (wheel,) = Path(wheels).glob("ultravin-*.whl")
         subprocess.run(["uv", "venv", "--clear", "--python", sys.executable, str(venv)], check=True, env=env)
         pyarrow = f"pyarrow=={importlib.metadata.version('pyarrow')}"
-        install = ["uv", "pip", "install", "--python", str(venv / "bin/python"), str(wheel), pyarrow]
+        install = ["uv", "pip", "install", "--offline", "--python", str(venv / "bin/python"), str(wheel), pyarrow]
         subprocess.run(install, check=True, env=env)
 
 
@@ -336,7 +332,9 @@ def main(
     cells: Annotated[list[str], typer.Option(help="Cell names to run (default: all); repeatable.")] = NO_CELLS,
     workers: Annotated[list[int], typer.Option(help="RAYON_NUM_THREADS values; repeatable.")] = DEFAULT_WORKERS,
     limit_rows: Annotated[int, typer.Option(help="Use only the first N VINs of each corpus (0 = all).")] = 0,
-    seconds: Annotated[float, typer.Option(help="Minimum timed seconds per cell (at least one full pass).")] = 3.0,
+    seconds: Annotated[float, typer.Option(help="Target timed seconds per cell (stops early if corpus runs out).")] = (
+        60.0
+    ),
     venv: Annotated[Path, typer.Option(help="Scratch venv holding the release wheel.")] = DEFAULT_VENV,
     rebuild: Annotated[
         bool, typer.Option("--build/--no-build", help="--no-build reuses the example and venv; a debug one is refused.")

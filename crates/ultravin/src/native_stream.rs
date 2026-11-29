@@ -524,7 +524,7 @@ fn worker<'db, S, T, C>(
     published: &mpsc::Sender<Published>,
 ) where
     S: AsRef<str>,
-    C: Fn(&NativeBatch<'_, 'db>) -> T,
+    C: Fn(&mut NativeBatch<'_, 'db>) -> T,
 {
     let inputs = job.inputs;
     let base = job.batch_size;
@@ -577,12 +577,21 @@ fn worker<'db, S, T, C>(
                 let hits = decode_workspace.results.hits();
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let input = |row: usize| job.order.map_or(row, |order| order[row] as usize);
-                    order.clear();
-                    order.extend(
-                        (start..end)
-                            .map(|row| (crate::locality_key(inputs[input(row)].as_ref()), row)),
-                    );
-                    order.sort_unstable_by_key(|&(key, _)| key);
+                    let need_sort = if job.order.is_some() {
+                        false
+                    } else {
+                        let mut prev = 0u64;
+                        let mut sorted = true;
+                        for vin in &inputs[start..end] {
+                            let key = crate::locality_key(vin.as_ref());
+                            if key < prev {
+                                sorted = false;
+                                break;
+                            }
+                            prev = key;
+                        }
+                        !sorted
+                    };
                     let Slot {
                         results,
                         ids,
@@ -590,7 +599,7 @@ fn worker<'db, S, T, C>(
                         output,
                         ..
                     } = &mut *slot;
-                    for (_, row) in order.iter().copied() {
+                    let mut decode_row = |row: usize| {
                         let index = input(row);
                         let result_slot = &mut results[row - start];
                         let (result, id, decoded) = decode_full_cached(
@@ -619,8 +628,23 @@ fn worker<'db, S, T, C>(
                         {
                             panic!("injected partial native decode panic");
                         }
+                    };
+                    if need_sort {
+                        order.clear();
+                        order.extend(
+                            (start..end)
+                                .map(|row| (crate::locality_key(inputs[row].as_ref()), row)),
+                        );
+                        order.sort_unstable_by_key(|&(key, _)| key);
+                        for (_, row) in order.iter().copied() {
+                            decode_row(row);
+                        }
+                    } else {
+                        for row in start..end {
+                            decode_row(row);
+                        }
                     }
-                    *output = Some((job.convert)(&NativeBatch {
+                    *output = Some((job.convert)(&mut NativeBatch {
                         batch_index: batch,
                         start_index: start,
                         results: &mut results[..end - start],
@@ -635,7 +659,7 @@ fn worker<'db, S, T, C>(
                         let misses = rows - (decode_workspace.results.hits() - hits) as usize;
                         permit.settle(misses);
                         len = if misses * MISS_SHARE <= rows {
-                            (len * 2).min(job.max_batch_size)
+                            len.saturating_mul(2).min(job.max_batch_size)
                         } else {
                             base
                         };
@@ -735,18 +759,95 @@ impl Db {
     where
         S: AsRef<str> + Sync,
         T: Send,
-        C: Fn(&NativeBatch<'_, 'db>) -> T + Sync,
+        C: Fn(&mut NativeBatch<'_, 'db>) -> T + Sync,
         F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T),
+    {
+        match self.stream_at_try(
+            inputs,
+            order,
+            years,
+            now_micros,
+            config,
+            result_cache_entries,
+            convert,
+            |batch, output| {
+                consume(batch, output);
+                Ok::<(), std::convert::Infallible>(())
+            },
+        ) {
+            Ok(()) => Ok(()),
+            Err(StreamConsumerError::Stream(err)) => Err(err),
+            Err(StreamConsumerError::Consumer(never)) => match never {},
+        }
+    }
+
+    /// Fallible variant of [`Self::stream_at`]: if `consume` returns `Err(e)`,
+    /// workers are cancelled cleanly without unwinding (so callers remain
+    /// sound under `panic = "abort"`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_at_try<'db, S, T, E, C, F>(
+        &'db self,
+        inputs: &[S],
+        order: Option<&[u32]>,
+        years: Years<'_>,
+        now_micros: i64,
+        config: NativeStreamConfig,
+        result_cache_entries: usize,
+        convert: C,
+        consume: F,
+    ) -> Result<(), StreamConsumerError<E>>
+    where
+        S: AsRef<str> + Sync,
+        T: Send,
+        C: Fn(&mut NativeBatch<'_, 'db>) -> T + Sync,
+        F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T) -> Result<(), E>,
+    {
+        // A stream stores at most one entry per input; a bigger table only
+        // costs its setup and teardown, which a short batch call would feel.
+        let result_table = crate::result_cache::Table::new(result_cache_entries.min(inputs.len()));
+        self.stream_with_table_at_try(
+            inputs,
+            order,
+            years,
+            now_micros,
+            config,
+            &result_table,
+            convert,
+            consume,
+        )
+    }
+
+    /// [`Self::stream_at_try`] using a caller-owned result table so multi-chunk
+    /// jobs (JSONL streaming, compact parquet) keep their warm cache across chunks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stream_with_table_at_try<'db, S, T, E, C, F>(
+        &'db self,
+        inputs: &[S],
+        order: Option<&[u32]>,
+        years: Years<'_>,
+        now_micros: i64,
+        config: NativeStreamConfig,
+        result_table: &crate::result_cache::Table<'db>,
+        convert: C,
+        mut consume: F,
+    ) -> Result<(), StreamConsumerError<E>>
+    where
+        S: AsRef<str> + Sync,
+        T: Send,
+        C: Fn(&mut NativeBatch<'_, 'db>) -> T + Sync,
+        F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T) -> Result<(), E>,
     {
         debug_assert!(order.is_none_or(|order| order.len() == inputs.len()));
         // Workers are jobs on the decoder pool: a caller that is one of its
         // threads would wait on workers that may need that very thread.
         if crate::batch_pool().current_thread_index().is_some() {
-            return Err(NativeStreamError::InvalidConfig(
-                "a native stream must not be started from a decoder-pool thread",
+            return Err(StreamConsumerError::Stream(
+                NativeStreamError::InvalidConfig(
+                    "a native stream must not be started from a decoder-pool thread",
+                ),
             ));
         }
-        let config = config.validate()?;
+        let config = config.validate().map_err(StreamConsumerError::Stream)?;
         if inputs.is_empty() {
             return Ok(());
         }
@@ -772,9 +873,6 @@ impl Db {
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        // A stream stores at most one entry per input; a bigger table only
-        // costs its setup and teardown, which a short batch call would feel.
-        let result_table = crate::result_cache::Table::new(result_cache_entries.min(inputs.len()));
         let job = Job {
             db: self,
             inputs,
@@ -787,12 +885,13 @@ impl Db {
                 .batch_size
                 .saturating_add(config.max_inflight_rows / active_workers),
             retain_results,
-            result_table: &result_table,
+            result_table,
             convert: &convert,
         };
         let (published_tx, published_rx) = mpsc::channel();
         let mut panic_payload = None;
         let mut stream_error = None;
+        let mut consumer_error = None;
         // Workers run on the decoder pool's long-lived threads rather than
         // threads of their own: results that outlive the stream (a batch
         // call's `Vec`) are then freed into heaps that keep their pages, not
@@ -860,14 +959,20 @@ impl Db {
                                                 output
                                                     .take()
                                                     .expect("a published slot holds its output"),
-                                            );
+                                            )
                                         }),
                                     );
                                     slot.state = SlotState::Recycle { len, permit };
                                     drop(slot);
                                     coordinator.wakes[owner].wake();
-                                    if let Err(payload) = consumed {
-                                        std::panic::resume_unwind(payload);
+                                    match consumed {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(err)) => {
+                                            consumer_error = Some(err);
+                                            coordinator.cancel();
+                                            break 'consume;
+                                        }
+                                        Err(payload) => std::panic::resume_unwind(payload),
                                     }
                                     next += 1;
                                     start += len;
@@ -909,11 +1014,19 @@ impl Db {
         if let Some(payload) = panic_payload {
             std::panic::resume_unwind(payload);
         }
+        if let Some(error) = consumer_error {
+            return Err(StreamConsumerError::Consumer(error));
+        }
         match stream_error {
-            Some(error) => Err(error),
+            Some(error) => Err(StreamConsumerError::Stream(error)),
             None => Ok(()),
         }
     }
+}
+
+pub(crate) enum StreamConsumerError<E> {
+    Consumer(E),
+    Stream(NativeStreamError),
 }
 
 #[cfg(test)]

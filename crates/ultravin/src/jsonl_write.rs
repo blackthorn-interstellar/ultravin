@@ -1,10 +1,9 @@
 //! JSON Lines written as they decode: the native stream in input order, each
 //! batch's lines handed to a writer, so a whole job never sits in memory.
 
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, PoisonError};
 
-use crate::native_stream::Years;
+use crate::native_stream::{StreamConsumerError, Years};
 use crate::predictor::{predict_batch, BatchFormat};
 use crate::{json, Db, NativeStreamConfig, NativeStreamError};
 
@@ -15,10 +14,6 @@ pub enum WriteJsonlError<E> {
     Write(E),
     Stream(NativeStreamError),
 }
-
-/// Unwinds out of the stream's consumer once the writer fails, which cancels
-/// the workers instead of decoding the rest of the inputs for nothing.
-struct Stop;
 
 impl Db {
     /// Decode `inputs` and pass their JSON Lines to `write` in input order,
@@ -34,6 +29,34 @@ impl Db {
         now_micros: i64,
         full: bool,
         memory_bytes: usize,
+        write: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), WriteJsonlError<E>> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let table = crate::result_cache::Table::new(
+            crate::result_cache::configured_entries().min(inputs.len()),
+        );
+        self.write_batch_jsonl_with_table_at(
+            inputs,
+            years,
+            now_micros,
+            full,
+            memory_bytes,
+            &table,
+            write,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_batch_jsonl_with_table_at<'db, E>(
+        &'db self,
+        inputs: &[String],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        full: bool,
+        memory_bytes: usize,
+        table: &crate::result_cache::Table<'db>,
         mut write: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), WriteJsonlError<E>> {
         if inputs.is_empty() {
@@ -44,49 +67,40 @@ impl Db {
             if full {
                 json::encode_into(self, result, out);
             } else {
-                serde_json::to_writer(out, &self.flatten(result))
-                    .expect("FlatResult is infallibly serializable");
+                json::encode_flat_into(self, result, out);
             }
         };
         // Written buffers go back to the workers: freed on this thread while
         // the workers seldom allocate, they stay held (+50 MB at 8 workers).
         let buffers = Mutex::new(Vec::<Vec<u8>>::new());
-        let convert = |batch: &crate::NativeBatch<'_, '_>| {
+        let convert = |batch: &mut crate::NativeBatch<'_, '_>| {
             let pooled = buffers.lock().unwrap_or_else(PoisonError::into_inner).pop();
             let mut out = pooled.unwrap_or_else(|| Vec::with_capacity(batch.len() * 2048));
             json::lines_into(batch, encode, &mut out);
             out
         };
-        let mut failed = None;
-        let streamed = catch_unwind(AssertUnwindSafe(|| {
-            self.stream_at(
-                inputs,
-                None,
-                Years::each(years),
-                now_micros,
-                config,
-                crate::result_cache::configured_entries(),
-                convert,
-                |_, mut lines: Vec<u8>| {
-                    if let Err(error) = write(&lines) {
-                        failed = Some(error);
-                        resume_unwind(Box::new(Stop));
-                    }
-                    if lines.capacity() <= json::MAX_SCRATCH {
-                        lines.clear();
-                        let mut pool = buffers.lock().unwrap_or_else(PoisonError::into_inner);
-                        pool.push(lines);
-                    }
-                },
-            )
-        }));
-        match streamed {
-            Ok(done) => done.map_err(WriteJsonlError::Stream),
-            Err(payload) => match failed {
-                Some(error) if payload.is::<Stop>() => Err(WriteJsonlError::Write(error)),
-                _ => resume_unwind(payload),
+        self.stream_with_table_at_try(
+            inputs,
+            None,
+            Years::each(years),
+            now_micros,
+            config,
+            table,
+            convert,
+            |_, mut lines: Vec<u8>| {
+                write(&lines)?;
+                if lines.capacity() <= json::MAX_SCRATCH {
+                    lines.clear();
+                    let mut pool = buffers.lock().unwrap_or_else(PoisonError::into_inner);
+                    pool.push(lines);
+                }
+                Ok(())
             },
-        }
+        )
+        .map_err(|err| match err {
+            StreamConsumerError::Consumer(error) => WriteJsonlError::Write(error),
+            StreamConsumerError::Stream(error) => WriteJsonlError::Stream(error),
+        })
     }
 }
 

@@ -295,12 +295,15 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
         }
     }
 
-    // Bound the worker's typed buffers. A whole-batch row-major enum matrix
-    // duplicates the final columns and costs 210 MiB at 65,536 x 140 cells.
-    const CHUNK_ROWS: usize = 256;
+    // Bound the worker's typed buffers while keeping enough chunks to fill
+    // every worker when a deduped batch has only a few thousand distinct VINs.
+    // A whole-batch row-major enum matrix duplicates the final columns and
+    // costs 210 MiB at 65,536 x 140 cells.
     crate::install_batch_work(|| {
+        let workers = rayon::current_num_threads().max(1);
+        let chunk_rows = inputs.len().div_ceil(workers * 4).clamp(32, 256);
         inputs
-            .par_chunks(CHUNK_ROWS)
+            .par_chunks(chunk_rows)
             .enumerate()
             .map(|(chunk_index, vins)| {
                 let mut columns: Vec<_> = metas
@@ -310,7 +313,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                 let mut model_year = Vec::with_capacity(vins.len());
                 let mut clean = Vec::with_capacity(vins.len());
                 for (row, vin) in vins.iter().enumerate() {
-                    let input_index = chunk_index * CHUNK_ROWS + row;
+                    let input_index = chunk_index * chunk_rows + row;
                     let mut r = decode_items(
                         db,
                         vin.as_ref(),

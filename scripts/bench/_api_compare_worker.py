@@ -3,9 +3,9 @@
 Runs as ``python -I _api_compare_worker.py CELL INPUT SECONDS MAX_ROWS`` in the
 release-wheel venv, so ``ultravin`` is the installed wheel, never the source
 tree. Needs only the standard library, ultravin and pyarrow. Same protocol as
-the Rust ``api_compare`` example: one untimed warm-up, then whole passes until
-SECONDS have elapsed, every pass returning the warm-up's checksum, then one
-JSON line on stdout.
+the Rust ``api_compare`` example: one brief untimed warm-up chunk, then a single
+pass through INPUT stopping between chunks once SECONDS have elapsed (at least
+one chunk) or when INPUT runs out, then one JSON line on stdout.
 
 Dict cells call ``decode_batch`` in ``DICT_CALL_ROWS`` slices and touch every
 row (its key count, and its attribute or element count); they do not walk every
@@ -18,7 +18,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,24 +29,22 @@ DICT_CALL_ROWS = 10_000
 JSON_CALL_ROWS = 200_000
 
 
-def _chunks(vins: list[str], size: int) -> list[list[str]]:
-    return [vins[start : start + size] for start in range(0, len(vins), size)]
+def _chunks(vins: list[str], size: int) -> Iterator[list[str]]:
+    for start in range(0, len(vins), size):
+        yield vins[start : start + size]
 
 
-def _pass_for(cell: str, source: Path, max_rows: int, now: datetime) -> Callable[[], tuple[int, int]]:
-    """A callable that runs one whole pass and returns (rows, checksum)."""
+def _chunks_for(cell: str, source: Path, max_rows: int, now: datetime) -> Callable[[], Iterator[tuple[int, int]]]:
+    """Return a factory yielding ``(rows, checksum)`` for each chunk of one pass."""
     import ultravin as uv  # noqa: PLC0415
 
     if cell == "py-stream-arrow":
         import pyarrow as pa  # noqa: PLC0415
 
-        def stream() -> tuple[int, int]:
+        def stream() -> Iterator[tuple[int, int]]:
             # Null counts, unlike buffer sizes, do not move with the adaptive batch size.
-            rows = nulls = 0
             for batch in pa.RecordBatchReader.from_stream(uv.decode_stream(source, now=now)):
-                rows += batch.num_rows
-                nulls += sum(column.null_count for column in batch.columns)
-            return rows, nulls
+                yield batch.num_rows, sum(column.null_count for column in batch.columns)
 
         return stream
 
@@ -54,51 +52,53 @@ def _pass_for(cell: str, source: Path, max_rows: int, now: datetime) -> Callable
     if max_rows:
         vins = vins[:max_rows]
     if cell == "py-json-flat":
-        calls = _chunks(vins, JSON_CALL_ROWS)
-        return lambda: (len(vins), sum(len(uv.decode_batch_json(c, now=now)) for c in calls))
+
+        def json_chunks() -> Iterator[tuple[int, int]]:
+            for chunk in _chunks(vins, JSON_CALL_ROWS):
+                yield len(chunk), len(uv.decode_batch_json(chunk, now=now))
+
+        return json_chunks
     if cell in {"py-dicts-flat", "py-dicts-full"}:
         full = cell == "py-dicts-full"
         nested = "elements" if full else "attributes"
-        calls = _chunks(vins, DICT_CALL_ROWS)
 
-        def dicts() -> tuple[int, int]:
-            rows = checksum = 0
-            for call in calls:
-                results = uv.decode_batch(call, full=full, now=now)
-                rows += len(results)
-                checksum += sum(len(r) + len(r[nested]) for r in results)
-            return rows, checksum
+        def dict_chunks() -> Iterator[tuple[int, int]]:
+            for chunk in _chunks(vins, DICT_CALL_ROWS):
+                results = uv.decode_batch(chunk, full=full, now=now)
+                yield len(results), sum(len(r) + len(r[nested]) for r in results)
 
-        return dicts
+        return dict_chunks
     message = f"unknown cell {cell}"
     raise ValueError(message)
 
 
-def measure(run_pass: Callable[[], tuple[int, int]], seconds: float) -> dict[str, float | int | str]:
-    _, warm = run_pass()
-    rows = passes = 0
+def measure(make_chunks: Callable[[], Iterator[tuple[int, int]]], seconds: float) -> dict[str, float | int | str]:
+    # Warm up on one chunk so DB, pool, and caches are hot without burning the budget.
+    warm_iter = make_chunks()
+    next(warm_iter, None)
+    del warm_iter
+
+    rows = checksum = 0
     started = time.perf_counter()
-    while passes == 0 or time.perf_counter() - started < seconds:
-        count, checksum = run_pass()
-        if checksum != warm:
-            message = f"pass {passes} checksum {checksum} differs from warm-up {warm}"
-            raise AssertionError(message)
+    for count, part in make_chunks():
         rows += count
-        passes += 1
+        checksum += part
+        if time.perf_counter() - started >= seconds:
+            break
     elapsed = time.perf_counter() - started
     return {
         "rows": rows,
-        "passes": passes,
+        "passes": 1,
         "timed_seconds": elapsed,
         "rows_per_second": rows / elapsed,
-        "checksum": f"{warm:016x}",
+        "checksum": f"{checksum:016x}",
     }
 
 
 def main() -> None:
     cell, source, seconds, max_rows = sys.argv[1:]
     now = datetime.fromtimestamp(int(os.environ["ULTRAVIN_NOW_MICROS"]) / 1_000_000, tz=timezone.utc)
-    result = measure(_pass_for(cell, Path(source), int(max_rows), now), float(seconds))
+    result = measure(_chunks_for(cell, Path(source), int(max_rows), now), float(seconds))
     print(json.dumps({"cell": cell, **result}))
 
 

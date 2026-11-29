@@ -302,7 +302,7 @@ fn execute(
                 run(stdin)?;
             } else {
                 let opened = File::open(&file).map_err(|e| unreadable(&file, &e))?;
-                run(&mut BufReader::with_capacity(1 << 16, opened))?;
+                run(&mut BufReader::with_capacity(1 << 20, opened))?;
             }
         }
         Command::DecodeParquet {
@@ -454,15 +454,54 @@ impl<'a> Rows<'a> {
     /// Up to `limit` rows: the VINs, and their years if any row gives one.
     /// A bad line fails the whole chunk, so none of it is decoded.
     fn chunk(&mut self, limit: usize) -> Result<Chunk, Failure> {
-        let (mut vins, mut years) = (Vec::new(), Vec::new());
+        let cap = limit.min(JSONL_MAX_ROWS);
+        let (mut vins, mut years) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+        let mut any_year = false;
         while vins.len() < limit {
+            // Fast path: scan clean printable ASCII lines directly from the
+            // BufRead buffer without per-line copying, `\r` sentinel or Unicode strip.
+            if self.at >= self.buffer.len() {
+                let consumed = {
+                    let avail = self
+                        .lines
+                        .fill_buf()
+                        .map_err(|e| unreadable(self.file, &e))?;
+                    let mut pos = 0;
+                    while vins.len() < limit && pos < avail.len() {
+                        let Some(rel) = memchr::memchr(b'\n', &avail[pos..]) else {
+                            break;
+                        };
+                        let raw = &avail[pos..pos + rel];
+                        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+                        // Only take the fast path for non-empty plain VIN lines
+                        // (printable ASCII, no whitespace, no comma, no lone `\r`).
+                        if line.is_empty()
+                            || line.iter().any(|&b| b <= 0x20 || b >= 0x7F || b == b',')
+                        {
+                            break;
+                        }
+                        // SAFETY: every byte in `line` is in `0x21..=0x7E` (valid ASCII UTF-8).
+                        let vin = unsafe { std::str::from_utf8_unchecked(line) };
+                        vins.push(vin.to_owned());
+                        years.push(None);
+                        self.line += 1;
+                        pos += rel + 1;
+                    }
+                    pos
+                };
+                if consumed > 0 {
+                    self.lines.consume(consumed);
+                    continue;
+                }
+            }
             let Some((vin, year)) = self.next()? else {
                 break;
             };
+            any_year |= year.is_some();
             vins.push(vin);
             years.push(year);
         }
-        let hints = years.iter().any(Option::is_some).then_some(years);
+        let hints = any_year.then_some(years);
         Ok((vins, hints))
     }
 }
@@ -507,6 +546,9 @@ impl Batch<'_> {
     ) -> Result<(), Failure> {
         let memory_bytes = memory_bytes(megabytes)?;
         let (full, now, out) = (self.full, self.now_micros, self.out);
+        let table = matches!(batch_size, BatchSize::Auto).then(|| {
+            crate::result_cache::Table::new(crate::result_cache::configured_entries_capped(2_048))
+        });
         let mut size = JSONL_FIRST_ROWS;
         for chunk in 0.. {
             let limit = match batch_size {
@@ -526,7 +568,15 @@ impl Batch<'_> {
                 BatchSize::Auto => {
                     let write = |lines: &[u8]| out.write_all(lines);
                     Db::embedded()
-                        .write_batch_jsonl_at(&vins, years, now, full, memory_bytes, write)
+                        .write_batch_jsonl_with_table_at(
+                            &vins,
+                            years,
+                            now,
+                            full,
+                            memory_bytes,
+                            table.as_ref().expect("auto mode creates a result table"),
+                            write,
+                        )
                         .map_err(|error| match error {
                             WriteJsonlError::Write(error) => Failure::Output(error),
                             WriteJsonlError::Stream(error) => Failure::Input(error.to_string()),
