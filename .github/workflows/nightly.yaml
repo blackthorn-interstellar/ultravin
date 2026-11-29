@@ -731,7 +731,7 @@ jobs:
   # checks are still red, deps-merge labels the PR needs-human and ends red.
   deps-remedy:
     needs: deps-watch
-    if: needs['deps-watch'].outputs.failed == 'true' && needs['deps-watch'].outputs.rejected != 'true' && needs['deps-watch'].outputs.security_only != 'true'
+    if: ${{ !cancelled() && needs['deps-watch'].result == 'success' && needs['deps-watch'].outputs.failed == 'true' && needs['deps-watch'].outputs.rejected != 'true' && needs['deps-watch'].outputs.security_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # XAI_API_KEY lives in this environment, whose deployment branch
