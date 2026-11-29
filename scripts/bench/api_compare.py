@@ -27,6 +27,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -181,45 +182,50 @@ def run_cell(
     env = {**os.environ, "RAYON_NUM_THREADS": str(workers), "ULTRAVIN_NOW_MICROS": str(now)}
     out = work / f"out-{cell.name}"
     out.mkdir(exist_ok=True)
-    if cell.kind == "cli":
-        argv = [str(venv / "bin/ultravin"), *(arg.format(src=src, out=out) for arg in cell.argv)]
-        stdout = out / "stdout"
-        run = capture(argv, env, stdout)
-        produced = count_rows(cell, out, stdout)
-        if produced != input_rows:
-            message = f"{cell.name} wrote {produced} rows for {input_rows} inputs"
-            raise RuntimeError(message)
-        wall = run["wall_seconds"]
-        result: dict[str, Any] = {
-            "rows": produced,
-            "passes": 1,
-            "timed_seconds": wall,
-            "rows_per_second": produced / wall,
-            "checksum": None,
-            "clock": "system",
-        }
-    else:
-        if cell.kind == "rust":
-            command = [
-                str(RUST_BINARY),
-                cell.name.removeprefix("rust-"),
-                str(src),
-                str(seconds),
-                str(out / "o.parquet"),
-            ]
+    try:
+        if cell.kind == "cli":
+            argv = [str(venv / "bin/ultravin"), *(arg.format(src=src, out=out) for arg in cell.argv)]
+            stdout = out / "stdout"
+            run = capture(argv, env, stdout)
+            produced = count_rows(cell, out, stdout)
+            if produced != input_rows:
+                message = f"{cell.name} wrote {produced} rows for {input_rows} inputs"
+                raise RuntimeError(message)
+            wall = run["wall_seconds"]
+            result: dict[str, Any] = {
+                "rows": produced,
+                "passes": 1,
+                "timed_seconds": wall,
+                "rows_per_second": produced / wall,
+                "checksum": None,
+                "clock": "system",
+            }
         else:
-            command = [
-                str(venv / "bin/python"),
-                "-I",
-                str(WORKER),
-                cell.name,
-                str(src),
-                str(seconds),
-                str(cell.max_rows),
-            ]
-        run = capture(command, env)
-        result = json.loads(run["stdout"].strip().splitlines()[-1])
-        result["clock"] = "pinned"
+            if cell.kind == "rust":
+                command = [
+                    str(RUST_BINARY),
+                    cell.name.removeprefix("rust-"),
+                    str(src),
+                    str(seconds),
+                    str(out / "o.parquet"),
+                ]
+            else:
+                command = [
+                    str(venv / "bin/python"),
+                    "-I",
+                    str(WORKER),
+                    cell.name,
+                    str(src),
+                    str(seconds),
+                    str(cell.max_rows),
+                ]
+            run = capture(command, env)
+            result = json.loads(run["stdout"].strip().splitlines()[-1])
+            result["clock"] = "pinned"
+    finally:
+        # Reclaim multi-GB CLI/Parquet outputs immediately so they do not hold
+        # APFS extents or page-cache pressure into subsequent worker counts.
+        shutil.rmtree(out, ignore_errors=True)
     return {
         "cell": cell.name,
         "api": cell.api,

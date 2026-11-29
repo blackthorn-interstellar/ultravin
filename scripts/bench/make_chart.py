@@ -44,21 +44,21 @@ ROWS: list[tuple[str, str | dict[int, str], bool]] = [
     ("NHTSA vPIC API (rate limit)", "nhtsa-api", False),
 ]
 
-# (label, api_compare cell) top -> bottom, fastest at eight cores first.
+# (label, api_compare cell); render_api sorts rows fastest-first by peak rate.
 API_CORPUS = "ny-sorted"
 API_ROWS = [
-    ("Rust: Arrow columns", "rust-arrow"),
     ("decode-compact (two Parquet files)", "cli-decode-compact"),
+    ("Rust: Arrow columns", "rust-arrow"),
     ("Rust: flat JSON", "rust-json-flat"),
     ("Python: decode_stream (Arrow)", "py-stream-arrow"),
     ("decode-parquet (one wide file)", "cli-decode-parquet"),
-    ("Rust: full JSON", "rust-json-full"),
     ("Python: decode_batch_json", "py-json-flat"),
+    ("Rust: full JSON", "rust-json-full"),
+    ("decode-batch --jsonl", "cli-decode-batch"),
     ("Python: decode_batch dicts", "py-dicts-flat"),
     ("Rust: flat results", "rust-batch-flat-read"),
     ("Rust: stream, full results", "rust-native-read"),
     ("Rust: full results", "rust-batch-full-read"),
-    ("decode-batch --jsonl", "cli-decode-batch"),
     ("Python: decode_batch full dicts", "py-dicts-full"),
 ]
 
@@ -135,9 +135,10 @@ def render(data: dict) -> str:
 
 
 def render_api(data: dict) -> str:
-    """Return the API comparison SVG for one api_compare JSON."""
+    """Return the API comparison SVG for one api_compare JSON, ordered fastest-first."""
     rates = {(r["cell"], r["workers"]): r["vins_per_second"] for r in data["records"] if r["corpus"] == API_CORPUS}
     rows = [(lbl, [(n, rates[cell, n]) for n in CORES], False) for lbl, cell in API_ROWS]
+    rows.sort(key=lambda row: max(value for _, value in row[1]), reverse=True)
     desc = (
         f"Ultravin output paths on {API_CORPUS} at commit {data['commit']}: VINs per second with the "
         "output consumed, at the worker counts in the legend."

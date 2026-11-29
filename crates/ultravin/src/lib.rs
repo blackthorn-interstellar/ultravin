@@ -61,6 +61,8 @@ pub use ids::{
     all_public_ids, decode_batch_ids, decode_batch_ids_at, resolve_columns, resolve_ids,
     ColumnSpec, ColumnValues, IdMeta, IdsBatch, IdsDType,
 };
+#[doc(hidden)]
+pub use json::JsonEncoding;
 pub use jsonl_write::WriteJsonlError;
 pub use matcher::sqlwild_to_regex;
 pub use native_auto::{
@@ -738,10 +740,17 @@ impl Db {
         C: Fn(&DecodeResult<'db>, bool) -> T + Sync,
         F: FnMut(Vec<(usize, Option<u64>, T)>),
     {
-        self.decode_batch_map_ids_slice_at(inputs, years, now_micros, convert, consume)
+        self.decode_batch_map_ids_slice_at(
+            inputs,
+            years,
+            now_micros,
+            |_, r, rep| convert(r, rep),
+            consume,
+        )
     }
 
-    /// [`Self::decode_batch_map_ids_at`] over any `&[S]` (`&str`, `String`). Not part of the API.
+    /// [`Self::decode_batch_map_ids_at`] over any `&[S]` (`&str`, `String`),
+    /// passing each row's input index to `convert`. Not part of the API.
     #[doc(hidden)]
     pub fn decode_batch_map_ids_slice_at<'db, S, T, C, F>(
         &'db self,
@@ -754,12 +763,12 @@ impl Db {
     where
         S: AsRef<str> + Sync,
         T: Send,
-        C: Fn(&DecodeResult<'db>, bool) -> T + Sync,
+        C: Fn(usize, &DecodeResult<'db>, bool) -> T + Sync,
         F: FnMut(Vec<(usize, Option<u64>, T)>),
     {
         if inputs.len() < STREAM_MIN_ROWS {
             let values = batch_at(self, inputs, years, now_micros, |i, r| {
-                (i, None, convert(&r.full(), false))
+                (i, None, convert(i, &r.full(), false))
             });
             if !values.is_empty() {
                 consume(values);
@@ -775,7 +784,7 @@ impl Db {
                     let slot = &mut seen[id as usize % seen.len()];
                     let repeat = *slot == id;
                     *slot = id;
-                    (index, Some(id), convert(result, repeat))
+                    (index, Some(id), convert(index, result, repeat))
                 })
                 .collect::<Vec<_>>()
         };
@@ -797,6 +806,32 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> String {
+        let batches = self.batch_json_rows_at(inputs, years, now_micros, full);
+        json::join(batches, jsonl)
+    }
+
+    /// [`Self::batch_json_slice_at`] returning [`JsonEncoding`] so `ultravin-py`
+    /// can hand pure-ASCII or Latin-1 batches directly to CPython's fast decoders.
+    #[doc(hidden)]
+    pub fn batch_json_for_python_at<S: AsRef<str> + Sync>(
+        &self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        full: bool,
+        jsonl: bool,
+    ) -> JsonEncoding {
+        let batches = self.batch_json_rows_at(inputs, years, now_micros, full);
+        json::join_for_python(batches, jsonl)
+    }
+
+    fn batch_json_rows_at<S: AsRef<str> + Sync>(
+        &self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        full: bool,
+    ) -> Vec<json::BatchRows> {
         let encode = |result: &DecodeResult<'_>, out: &mut Vec<u8>| {
             if full {
                 json::encode_into(self, result, out);
@@ -819,7 +854,7 @@ impl Db {
                 };
                 (i, text)
             });
-            return json::join(vec![json::BatchRows::from_whole(rows)], jsonl);
+            return vec![json::BatchRows::from_whole(rows)];
         }
         let tables = json::Rows::default();
         let mut batches = Vec::with_capacity(inputs.len().div_ceil(64));
@@ -833,7 +868,7 @@ impl Db {
         .expect("native decode workers");
         // The join frees each batch's text once written; tables would keep some.
         drop(tables);
-        json::join(batches, jsonl)
+        batches
     }
 
     /// [`decode_batch_flat`](fn@decode_batch_flat) against this database.

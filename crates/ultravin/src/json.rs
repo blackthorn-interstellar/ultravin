@@ -407,7 +407,7 @@ impl RowEntry {
     }
 }
 
-/// `{"vin":` followed by a JSON-quoted `vin`, stored inline for ordinary lengths.
+/// `{"vin":` followed by a JSON-quoted `vin`, stored inline for ordinary ASCII lengths.
 enum Vin {
     Short(u8, [u8; 36]),
     Long(Box<[u8]>),
@@ -418,8 +418,13 @@ impl Vin {
         let bytes = vin.as_bytes();
         let (words, tail) = bytes.as_chunks::<8>();
         let clean = bytes.len() <= 27
-            && !words.iter().any(|w| needs_escape(u64::from_ne_bytes(*w)))
-            && !tail.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\');
+            && !words.iter().any(|w| {
+                let word = u64::from_ne_bytes(*w);
+                (word & 0x8080_8080_8080_8080) != 0 || needs_escape(word)
+            })
+            && !tail
+                .iter()
+                .any(|&b| !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\');
         if clean {
             let mut short = [0u8; 36];
             short[..7].copy_from_slice(VIN_KEY);
@@ -795,6 +800,181 @@ pub(crate) fn join(mut batches: Vec<BatchRows>, lines: bool) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
+/// Encoding classification of a JSON batch built for Python, letting the Python
+/// binding route pure-ASCII and Latin-1 outputs straight to CPython's
+/// `PyUnicode_DecodeASCII` / `PyUnicode_DecodeLatin1` fast paths instead of
+/// single-threaded UTF-8 decoding.
+#[doc(hidden)]
+pub enum JsonEncoding {
+    Ascii(String),
+    Latin1(Vec<u8>),
+    Utf8(String),
+}
+
+/// Classify a valid UTF-8 byte slice: `0` = ASCII (`<= 0x7F`), `1` = Latin-1
+/// (`<= 0xFF`), `2` = contains code points `> 0xFF`.
+pub(crate) fn classify_utf8(bytes: &[u8]) -> u8 {
+    let mut kind = 0u8;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for w in words {
+        if (u64::from_ne_bytes(*w) & 0x8080_8080_8080_8080) != 0 {
+            for &b in w {
+                if b >= 0xC4 {
+                    return 2;
+                }
+            }
+            kind = 1;
+        }
+    }
+    for &b in tail {
+        if b >= 0xC4 {
+            return 2;
+        }
+        if b >= 0x80 {
+            kind = 1;
+        }
+    }
+    kind
+}
+
+/// Transcode valid UTF-8 whose code points are all `<= 0xFF` into Latin-1 bytes
+/// (`1 byte == 1 code point`), in parallel across the decoder pool.
+fn utf8_to_latin1_parallel(text: &str) -> Vec<u8> {
+    use rayon::prelude::*;
+
+    let bytes = text.as_bytes();
+    const CHUNK: usize = 2 << 20;
+    if bytes.len() <= CHUNK {
+        let mut out = Vec::with_capacity(bytes.len());
+        transcode_latin1_slice(bytes, &mut out);
+        return out;
+    }
+    // Split on UTF-8 codepoint boundaries.
+    let mut bounds = Vec::with_capacity(bytes.len() / CHUNK + 2);
+    bounds.push(0);
+    let mut pos = CHUNK;
+    while pos < bytes.len() {
+        while pos < bytes.len() && (bytes[pos] & 0xC0) == 0x80 {
+            pos += 1;
+        }
+        if pos < bytes.len() {
+            bounds.push(pos);
+        }
+        pos = pos.saturating_add(CHUNK);
+    }
+    bounds.push(bytes.len());
+    let spans: Vec<&[u8]> = bounds.windows(2).map(|w| &bytes[w[0]..w[1]]).collect();
+    let chunks: Vec<Vec<u8>> = crate::install_batch_work(|| {
+        spans
+            .into_par_iter()
+            .map(|slice| {
+                let mut part = Vec::with_capacity(slice.len());
+                transcode_latin1_slice(slice, &mut part);
+                part
+            })
+            .collect()
+    });
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut starts = Vec::with_capacity(chunks.len());
+    let mut cursor = 0usize;
+    for chunk in &chunks {
+        starts.push(cursor);
+        cursor += chunk.len();
+    }
+    let mut out = Vec::<u8>::with_capacity(total);
+    let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
+    crate::install_batch_work(|| {
+        chunks
+            .into_par_iter()
+            .zip(starts.into_par_iter())
+            .for_each(|(part, start)| {
+                // SAFETY: each chunk owns its disjoint slice `start..start + part.len()`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(part.as_ptr(), base.at(start), part.len());
+                }
+            });
+    });
+    // SAFETY: every byte in `0..total` was written above.
+    unsafe { out.set_len(total) };
+    out
+}
+
+fn transcode_latin1_slice(bytes: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    let mut run_start = 0;
+    while i < bytes.len() {
+        // Fast-skip 8 ASCII bytes at a time.
+        while i + 8 <= bytes.len() {
+            let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if (word & 0x8080_8080_8080_8080) != 0 {
+                break;
+            }
+            i += 8;
+        }
+        while i < bytes.len() && bytes[i] < 0x80 {
+            i += 1;
+        }
+        if i > run_start {
+            out.extend_from_slice(&bytes[run_start..i]);
+        }
+        if i < bytes.len() {
+            let b0 = bytes[i];
+            let b1 = bytes[i + 1];
+            debug_assert!(b0 == 0xC2 || b0 == 0xC3);
+            out.push(((b0 & 0x03) << 6) | (b1 & 0x3F));
+            i += 2;
+            run_start = i;
+        }
+    }
+}
+
+impl BatchRows {
+    /// Maximum UTF-8 encoding width among the bytes this batch can emit:
+    /// `0` = ASCII, `1` = Latin-1, `2` = wider UTF-8. Only inspects the
+    /// deduplicated `texts` buffers and any non-inline `Vin::Long` values.
+    fn max_encoding_kind(&self) -> u8 {
+        let mut kind = 0u8;
+        for text in &self.texts {
+            kind = kind.max(classify_utf8(text));
+            if kind == 2 {
+                return 2;
+            }
+        }
+        for (_, row) in &self.rows {
+            if let Some(Vin::Long(bytes)) = &row.vin {
+                kind = kind.max(classify_utf8(bytes));
+                if kind == 2 {
+                    return 2;
+                }
+            }
+        }
+        kind
+    }
+}
+
+/// [`join`] paired with its [`JsonEncoding`] for Python, avoiding an extra pass
+/// over the joined output buffer when pure ASCII.
+pub(crate) fn join_for_python(batches: Vec<BatchRows>, lines: bool) -> JsonEncoding {
+    use rayon::prelude::*;
+
+    let kind = if batches.len() <= 1 {
+        batches.first().map_or(0, BatchRows::max_encoding_kind)
+    } else {
+        crate::install_batch_work(|| {
+            batches
+                .par_iter()
+                .map(BatchRows::max_encoding_kind)
+                .reduce(|| 0, u8::max)
+        })
+    };
+    let text = join(batches, lines);
+    match kind {
+        0 => JsonEncoding::Ascii(text),
+        1 => JsonEncoding::Latin1(utf8_to_latin1_parallel(&text)),
+        _ => JsonEncoding::Utf8(text),
+    }
+}
+
 /// The start of an output buffer the decoder pool writes rows into.
 #[derive(Clone, Copy)]
 struct Base(*mut u8);
@@ -1041,5 +1221,30 @@ mod tests {
             format!("[{}]", parts.join(","))
         );
         assert_eq!(crate::decode_batch_json(&[], None), "[]");
+    }
+
+    #[test]
+    fn classify_and_transcode_latin1_handles_all_code_points_and_chunk_boundaries() {
+        assert_eq!(classify_utf8(b""), 0);
+        assert_eq!(classify_utf8(b"1HGCM82633A004352"), 0);
+        assert_eq!(classify_utf8("Ü".as_bytes()), 1);
+        assert_eq!(classify_utf8("1234567890½".as_bytes()), 1);
+        assert_eq!(classify_utf8("hello – world".as_bytes()), 2);
+        assert_eq!(classify_utf8("😀".as_bytes()), 2);
+
+        let all_latin1: String = (0u8..=255u8).map(char::from).collect();
+        assert_eq!(classify_utf8(all_latin1.as_bytes()), 1);
+        let transcoded = utf8_to_latin1_parallel(&all_latin1);
+        assert_eq!(transcoded, (0u8..=255u8).collect::<Vec<u8>>());
+
+        // Exercise parallel chunk splitting across a 2-byte UTF-8 boundary (> 2 MiB).
+        let mut big = "a".repeat((2 << 20) - 1);
+        big.push('Ü');
+        big.push_str(&"b".repeat(1024));
+        big.push('½');
+        assert_eq!(classify_utf8(big.as_bytes()), 1);
+        let big_latin1 = utf8_to_latin1_parallel(&big);
+        let expected: Vec<u8> = big.chars().map(|c| c as u8).collect();
+        assert_eq!(big_latin1, expected);
     }
 }

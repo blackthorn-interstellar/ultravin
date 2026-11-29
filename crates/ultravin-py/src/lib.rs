@@ -315,6 +315,56 @@ struct BatchKeys<'py> {
     zero: Bound<'py, PyAny>,
 }
 
+/// GIL-independent handle holding one call's [`BatchKeys`] so streaming
+/// callbacks do not repeat 11 TLS `intern!` lookups per 64-row batch.
+struct OwnedBatchKeys {
+    vin: Py<PyString>,
+    wmi: Py<PyString>,
+    descriptor: Py<PyString>,
+    model_year: Py<PyString>,
+    error_codes: Py<PyString>,
+    check_digit_valid: Py<PyString>,
+    corrected_vin: Py<PyString>,
+    attributes: Py<PyString>,
+    elements: Py<PyString>,
+    not_applicable: Py<PyString>,
+    zero: Py<PyAny>,
+}
+
+impl OwnedBatchKeys {
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
+            vin: intern!(py, "vin").clone().unbind(),
+            wmi: intern!(py, "wmi").clone().unbind(),
+            descriptor: intern!(py, "descriptor").clone().unbind(),
+            model_year: intern!(py, "model_year").clone().unbind(),
+            error_codes: intern!(py, "error_codes").clone().unbind(),
+            check_digit_valid: intern!(py, "check_digit_valid").clone().unbind(),
+            corrected_vin: intern!(py, "corrected_vin").clone().unbind(),
+            attributes: intern!(py, "attributes").clone().unbind(),
+            elements: intern!(py, "elements").clone().unbind(),
+            not_applicable: intern!(py, "Not Applicable").clone().unbind(),
+            zero: 0i32.into_pyobject(py)?.into_any().unbind(),
+        })
+    }
+
+    fn borrow<'py>(&self, py: Python<'py>) -> BatchKeys<'py> {
+        BatchKeys {
+            vin: self.vin.as_ptr(),
+            wmi: self.wmi.as_ptr(),
+            descriptor: self.descriptor.as_ptr(),
+            model_year: self.model_year.as_ptr(),
+            error_codes: self.error_codes.as_ptr(),
+            check_digit_valid: self.check_digit_valid.as_ptr(),
+            corrected_vin: self.corrected_vin.as_ptr(),
+            attributes: self.attributes.as_ptr(),
+            elements: self.elements.as_ptr(),
+            not_applicable: self.not_applicable.bind(py).clone(),
+            zero: self.zero.bind(py).clone(),
+        }
+    }
+}
+
 impl<'py> BatchKeys<'py> {
     fn new(py: Python<'py>) -> PyResult<Self> {
         Ok(Self {
@@ -980,8 +1030,9 @@ fn decode_batch<'py>(
     }
     let db = ultravin::Db::embedded();
     let out_list = ffi_new_list(py, n)?.unbind();
+    let owned_keys = OwnedBatchKeys::new(py)?;
     if full {
-        let mut dicts = Dicts::<FullTemplate>::new(out_list);
+        let mut dicts = Dicts::<FullTemplate>::new(out_list, owned_keys);
         let decoded = py.detach(|| {
             db.decode_batch_stream_strs_at(&slices, years, now_micros, |batch| {
                 let ids = batch.result_ids().iter().map(|&id| Some(id));
@@ -1010,54 +1061,98 @@ fn decode_batch<'py>(
         decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         dicts.finish(py)
     } else {
-        let mut dicts = Dicts::<FlatTemplate>::new(out_list);
-        let decoded = py.detach(|| {
-            let flatten = |result: &DecodeResult<'static>, repeat: bool| {
-                if repeat {
-                    Err(result.vin.clone())
+        let mut dicts = Dicts::<FlatTemplate>::new(out_list, owned_keys);
+        let flatten = |index: usize, result: &DecodeResult<'static>, repeat: bool| {
+            if repeat {
+                if py_vins.py_vin(index).is_some() {
+                    FlatRow::RepeatClean
                 } else {
-                    Ok(FlatText::new(db, result))
+                    FlatRow::RepeatVin(result.vin.clone())
                 }
-            };
-            db.decode_batch_map_ids_slice_at(&slices, years, now_micros, flatten, |rows| {
-                dicts.build(
+            } else {
+                FlatRow::Full(FlatText::new(db, result))
+            }
+        };
+        fn to_flat_dict<'py>(
+            py: Python<'py>,
+            keys: &BatchKeys<'py>,
+            row: &FlatRow,
+            memo: &mut Memo,
+            vin_obj: Option<&Py<PyString>>,
+        ) -> PyResult<(Bound<'py, PyDict>, FlatTemplate)> {
+            match row {
+                FlatRow::Full(flat) => {
+                    let (dict, error_codes, attrs, lists) =
+                        flat_to_dict(py, keys, flat, memo, vin_obj)?;
+                    let template = FlatTemplate {
+                        header: dict.clone().unbind(),
+                        attributes: attrs.unbind(),
+                        lists: lists.into_boxed_slice(),
+                        codes_is_zero: flat.error_codes == [0],
+                        error_codes: error_codes.unbind(),
+                    };
+                    Ok((dict, template))
+                }
+                FlatRow::RepeatClean | FlatRow::RepeatVin(_) => Err(PyRuntimeError::new_err(
+                    "a repeated flat row arrived before its result",
+                )),
+            }
+        }
+        // Moderate flat batches decode completely in one GIL-released parallel
+        // pass, then build all Python dicts in one uninterrupted GIL loop so
+        // workers never lock-step with per-64-row GIL acquisitions.
+        const FLAT_COLLECT_MAX_ROWS: usize = 65_536;
+        if n <= FLAT_COLLECT_MAX_ROWS {
+            let mut batches = Vec::with_capacity(n.div_ceil(64));
+            let decoded = py.detach(|| {
+                db.decode_batch_map_ids_slice_at(&slices, years, now_micros, flatten, |rows| {
+                    batches.push(rows);
+                })
+            });
+            decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            for rows in batches {
+                dicts.build_with_py(
+                    py,
                     rows.into_iter(),
                     &py_vins,
                     flat_vin,
-                    |py, keys, row, memo, vin_obj| match row {
-                        Ok(flat) => {
-                            let (dict, error_codes, attrs, lists) =
-                                flat_to_dict(py, keys, flat, memo, vin_obj)?;
-                            let template = FlatTemplate {
-                                header: dict.clone().unbind(),
-                                attributes: attrs.unbind(),
-                                lists: lists.into_boxed_slice(),
-                                codes_is_zero: flat.error_codes == [0],
-                                error_codes: error_codes.unbind(),
-                            };
-                            Ok((dict, template))
-                        }
-                        Err(_) => Err(PyRuntimeError::new_err(
-                            "a repeated flat row arrived before its result",
-                        )),
-                    },
+                    to_flat_dict,
                     copy_flat,
                 );
-            })
-        });
-        decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-        dicts.finish(py)
+            }
+            dicts.finish(py)
+        } else {
+            let decoded = py.detach(|| {
+                db.decode_batch_map_ids_slice_at(&slices, years, now_micros, flatten, |rows| {
+                    dicts.build(
+                        rows.into_iter(),
+                        &py_vins,
+                        flat_vin,
+                        to_flat_dict,
+                        copy_flat,
+                    );
+                })
+            });
+            decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            dicts.finish(py)
+        }
     }
 }
 
-/// A flat row of a batch call: its result, or only its `vin` when an earlier
-/// row of its batch had the same result id.
-type FlatRow = Result<FlatText, String>;
+/// A flat row of a batch call: its result, or a repeat marker when an earlier
+/// row of its batch had the same result id (avoiding per-row `String` clones
+/// whenever the caller's Python VIN object is already clean).
+enum FlatRow {
+    Full(FlatText),
+    RepeatClean,
+    RepeatVin(String),
+}
 
 fn flat_vin(row: &FlatRow) -> &str {
     match row {
-        Ok(flat) => flat.text(&flat.vin),
-        Err(vin) => vin,
+        FlatRow::Full(flat) => flat.text(&flat.vin),
+        FlatRow::RepeatVin(vin) => vin,
+        FlatRow::RepeatClean => "",
     }
 }
 
@@ -1124,6 +1219,7 @@ fn copy_full<'py>(
 /// A batch call's dicts, written directly into the final `PyList` by input index.
 struct Dicts<T> {
     out: Py<PyList>,
+    keys: OwnedBatchKeys,
     /// The template of the first dict built for each result id.
     templates: FxMap<u64, T>,
     /// The first conversion error; no dicts are built after it.
@@ -1132,9 +1228,10 @@ struct Dicts<T> {
 }
 
 impl<T> Dicts<T> {
-    fn new(out: Py<PyList>) -> Self {
+    fn new(out: Py<PyList>, keys: OwnedBatchKeys) -> Self {
         Self {
             out,
+            keys,
             templates: FxMap::default(),
             failed: None,
             memo: Memo::new(),
@@ -1166,42 +1263,62 @@ impl<T> Dicts<T> {
         if self.failed.is_some() {
             return;
         }
-        Python::attach(|py| {
-            let keys = match BatchKeys::new(py) {
-                Ok(keys) => keys,
-                Err(error) => return self.failed = Some(error),
-            };
-            let out_ptr = self.out.as_ptr();
-            for (index, id, row) in rows {
-                let vin_obj = py_vins.py_vin(index);
-                let built = if let Some(tpl) = id.and_then(|id| self.templates.get(&id)) {
-                    let owned_vin;
-                    let vin_ptr = match vin_obj {
-                        Some(v) => v.as_ptr(),
-                        None => {
-                            owned_vin = PyString::new(py, vin(&row));
-                            owned_vin.as_ptr()
-                        }
-                    };
-                    copy(py, &keys, tpl, vin_ptr).map(|dict| (dict, None))
-                } else {
-                    to_dict(py, &keys, &row, &mut self.memo, vin_obj)
-                        .map(|(dict, tpl)| (dict, id.map(|id| (id, tpl))))
-                };
-                match built {
-                    Ok((dict, new_tpl)) => {
-                        if let Err(error) = ffi_list_set_steal(py, out_ptr, index, dict.into_any())
-                        {
-                            return self.failed = Some(error);
-                        }
-                        if let Some((id, tpl)) = new_tpl {
-                            self.templates.insert(id, tpl);
-                        }
+        Python::attach(|py| self.build_with_py(py, rows, py_vins, vin, to_dict, copy));
+    }
+
+    fn build_with_py<'py, R>(
+        &mut self,
+        py: Python<'py>,
+        rows: impl Iterator<Item = (usize, Option<u64>, R)>,
+        py_vins: &PyVins,
+        vin: impl Fn(&R) -> &str,
+        to_dict: impl for<'a> Fn(
+            Python<'a>,
+            &BatchKeys<'a>,
+            &R,
+            &mut Memo,
+            Option<&Py<PyString>>,
+        ) -> PyResult<(Bound<'a, PyDict>, T)>,
+        copy: impl for<'a> Fn(
+            Python<'a>,
+            &BatchKeys<'a>,
+            &T,
+            *mut ffi::PyObject,
+        ) -> PyResult<Bound<'a, PyDict>>,
+    ) {
+        if self.failed.is_some() {
+            return;
+        }
+        let keys = self.keys.borrow(py);
+        let out_ptr = self.out.as_ptr();
+        for (index, id, row) in rows {
+            let vin_obj = py_vins.py_vin(index);
+            let built = if let Some(tpl) = id.and_then(|id| self.templates.get(&id)) {
+                let owned_vin;
+                let vin_ptr = match vin_obj {
+                    Some(v) => v.as_ptr(),
+                    None => {
+                        owned_vin = PyString::new(py, vin(&row));
+                        owned_vin.as_ptr()
                     }
-                    Err(error) => return self.failed = Some(error),
+                };
+                copy(py, &keys, tpl, vin_ptr).map(|dict| (dict, None))
+            } else {
+                to_dict(py, &keys, &row, &mut self.memo, vin_obj)
+                    .map(|(dict, tpl)| (dict, id.map(|id| (id, tpl))))
+            };
+            match built {
+                Ok((dict, new_tpl)) => {
+                    if let Err(error) = ffi_list_set_steal(py, out_ptr, index, dict.into_any()) {
+                        return self.failed = Some(error);
+                    }
+                    if let Some((id, tpl)) = new_tpl {
+                        self.templates.insert(id, tpl);
+                    }
                 }
+                Err(error) => return self.failed = Some(error),
             }
-        });
+        }
     }
 
     fn finish(self, py: Python<'_>) -> PyResult<Bound<'_, PyList>> {
@@ -1270,6 +1387,42 @@ fn elements(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     Ok(out)
 }
 
+/// Construct a Python `str` from a pre-classified [`ultravin::JsonEncoding`],
+/// using CPython's fast ASCII / Latin-1 decoders whenever the batch allows it.
+fn json_encoding_to_py_str<'py>(
+    py: Python<'py>,
+    encoded: ultravin::JsonEncoding,
+) -> PyResult<Bound<'py, PyString>> {
+    match encoded {
+        ultravin::JsonEncoding::Ascii(text) => {
+            let len = ffi::Py_ssize_t::try_from(text.len())
+                .map_err(|_| PyValueError::new_err("JSON output exceeds platform string size"))?;
+            // SAFETY: `text` contains only ASCII bytes (`< 0x80`).
+            let ptr =
+                unsafe { ffi::PyUnicode_DecodeASCII(text.as_ptr().cast(), len, std::ptr::null()) };
+            if ptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // SAFETY: `ptr` is a newly allocated owned `PyUnicodeObject`.
+            Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyString>() })
+        }
+        ultravin::JsonEncoding::Latin1(bytes) => {
+            let len = ffi::Py_ssize_t::try_from(bytes.len())
+                .map_err(|_| PyValueError::new_err("JSON output exceeds platform string size"))?;
+            // SAFETY: `bytes` are ISO-8859-1 code points.
+            let ptr = unsafe {
+                ffi::PyUnicode_DecodeLatin1(bytes.as_ptr().cast(), len, std::ptr::null())
+            };
+            if ptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // SAFETY: `ptr` is a newly allocated owned `PyUnicodeObject`.
+            Ok(unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyString>() })
+        }
+        ultravin::JsonEncoding::Utf8(text) => Ok(PyString::new(py, &text)),
+    }
+}
+
 /// Decode a batch of VINs to a single JSON array string.
 ///
 /// Decode *and* JSON serialization run in parallel with the GIL released; the
@@ -1278,18 +1431,18 @@ fn elements(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
 /// `decode_batch`, which must build a ~15-key dict per element under the GIL.
 #[pyfunction]
 #[pyo3(signature = (vins, *, years = None, full = false, now = None))]
-fn decode_batch_json(
-    py: Python<'_>,
-    vins: &Bound<'_, PyAny>,
+fn decode_batch_json<'py>(
+    py: Python<'py>,
+    vins: &Bound<'py, PyAny>,
     years: Option<Vec<Option<i32>>>,
     full: bool,
-    now: Option<Bound<'_, PyDateTime>>,
-) -> PyResult<String> {
+    now: Option<Bound<'py, PyDateTime>>,
+) -> PyResult<Bound<'py, PyString>> {
     let py_vins = PyVins::extract(vins, false)?;
     check_years(py_vins.len(), &years)?;
     let (now_micros, _) = decode_clock(now.as_ref())?;
     let slices = py_vins.slices();
-    Ok(py.detach(|| {
+    let encoded = py.detach(|| {
         let years = years.as_deref();
         if let [vin] = slices.as_slice() {
             let year = years.and_then(|years| years.first()).copied().flatten();
@@ -1298,35 +1451,37 @@ fn decode_batch_json(
             } else {
                 ultravin::decode_json_flat_at(vin, year, now_micros)
             };
-            return format!("[{json}]");
+            return ultravin::JsonEncoding::Utf8(format!("[{json}]"));
         }
-        ultravin::Db::embedded().batch_json_slice_at(&slices, years, now_micros, full, false)
-    }))
+        ultravin::Db::embedded().batch_json_for_python_at(&slices, years, now_micros, full, false)
+    });
+    json_encoding_to_py_str(py, encoded)
 }
 
 /// Internal CLI path: decode and frame one compact JSON object per line.
 #[pyfunction]
 #[pyo3(signature = (vins, *, years = None, full = false, now = None))]
-fn _decode_batch_jsonl(
-    py: Python<'_>,
-    vins: &Bound<'_, PyAny>,
+fn _decode_batch_jsonl<'py>(
+    py: Python<'py>,
+    vins: &Bound<'py, PyAny>,
     years: Option<Vec<Option<i32>>>,
     full: bool,
-    now: Option<Bound<'_, PyDateTime>>,
-) -> PyResult<String> {
+    now: Option<Bound<'py, PyDateTime>>,
+) -> PyResult<Bound<'py, PyString>> {
     let py_vins = PyVins::extract(vins, false)?;
     check_years(py_vins.len(), &years)?;
     let (now_micros, _) = decode_clock(now.as_ref())?;
     let slices = py_vins.slices();
-    Ok(py.detach(|| {
-        ultravin::Db::embedded().batch_json_slice_at(
+    let encoded = py.detach(|| {
+        ultravin::Db::embedded().batch_json_for_python_at(
             &slices,
             years.as_deref(),
             now_micros,
             full,
             true,
         )
-    }))
+    });
+    json_encoding_to_py_str(py, encoded)
 }
 
 /// Upper bound on a single `generate` request. A larger `n` is almost certainly a

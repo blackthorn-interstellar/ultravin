@@ -9,10 +9,10 @@
 **An extremely fast, fully offline NHTSA vPIC VIN decoder, written in Rust.**
 
 <p align="center">
-  <img src="assets/benchmark.svg" alt="VINs decoded per second, disk to disk, on 1, 4 and 8 cores: ultravin on sorted New York registrations 1,963,445 / 5,142,356 / 6,906,661, on random synthetic VINs 234,846 / 827,139 / 1,197,917, vs corgi v3 83, corgi v2 33, NHTSA MSSQL 22.5, NHTSA Postgres 19.5" width="640">
+  <img src="assets/benchmark.svg" alt="VINs decoded per second, disk to disk, on 1, 4 and 8 cores: ultravin on sorted New York registrations 2,228,699 / 5,964,441 / 8,352,664, on random synthetic VINs 231,148 / 820,746 / 1,245,910, vs corgi v3 83, corgi v2 33, NHTSA MSSQL 22.5, NHTSA Postgres 19.5" width="640">
 </p>
 
-- ⚡️ ~307,000× faster than NHTSA's own `spVinDecode` — 6.9 million VIN/s on 8 cores, file in to file out, on New York's real registrations
+- ⚡️ ~371,000× faster than NHTSA's own `spVinDecode` — 8.4 million VIN/s on 8 cores, file in to file out, on New York's real registrations
 - 🦀 Pure Rust core, shipped as a Python library and a Rust crate
 - 📦 The entire vPIC vehicle database baked into the wheel
 - 🔌 Fully offline — no network, no database, no data files at runtime
@@ -24,7 +24,7 @@ ultravin brings the complete `spVinDecode` algorithm into your process: vehicle
 attributes, model-year resolution, VIN correction, errors, and provenance.
 It checks every output field against NHTSA's unmodified Postgres procedure and
 corrects documented defects in the upstream data and procedures. You get vPIC
-fidelity with better answers on those defective cases, at **over 300,000× the
+fidelity with better answers on those defective cases, at **over 370,000× the
 NHTSA SQL Server baseline** on 8 cores.
 [Benchmarks and reproduction](docs/BENCHMARKS.md).
 
@@ -299,7 +299,7 @@ ultravin decode-parquet registrations.parquet decoded.parquet --column-names id
 
 Real fleets repeat: in New York's registrations 97% of VINs decode to a vehicle
 an earlier VIN already did. `decode-compact` writes each such vehicle once, which
-on that file (sorted) runs more than twice as fast as `decode-parquet`: 6.9M
+on that file (sorted) runs more than three times as fast as `decode-parquet`: 8.4M
 VIN/s on 8 cores, disk to disk.
 
 ```bash
@@ -325,8 +325,8 @@ MSSQL `spVinDecode` baseline of 22.5 VIN/s.
 
 | engine | 1 core | 4 cores | 8 cores | 8 cores vs NHTSA MSSQL |
 |---|---:|---:|---:|---:|
-| **ultravin** — sorted (New York registrations) | **1,963,445** | **5,142,356** | **6,906,661** | ~306,963× faster |
-| **ultravin** — random (synthetic, no repeats) | **234,846** | **827,139** | **1,197,917** | ~53,241× faster |
+| **ultravin** — sorted (New York registrations) | **2,228,699** | **5,964,441** | **8,352,664** | ~371,229× faster |
+| **ultravin** — random (synthetic, no repeats) | **231,148** | **820,746** | **1,245,910** | ~55,374× faster |
 
 | engine | VIN/s | vs NHTSA MSSQL |
 |---|---:|---:|
@@ -338,8 +338,8 @@ MSSQL `spVinDecode` baseline of 22.5 VIN/s.
 
 The ultravin rows are whole jobs a customer can run: `ultravin decode-compact`
 reads a Parquet file of VINs and writes the decoded [compact output](#compact-output)
-to disk, timed from process start to exit. Commit `5ab93e6`, November 14, 2026,
-Apple M2 Max (eight performance and four efficiency cores), one run per figure.
+to disk, timed from process start to exit. November 29, 2026,
+Apple M2 Max (eight performance and four efficiency cores), one full-corpus run per figure.
 
 - **Sorted** is every 17-character VIN in New York's public
   [registration file](https://data.ny.gov/d/w4pv-hbkt), 11,926,226 unique VINs,
@@ -349,9 +349,9 @@ Apple M2 Max (eight performance and four efficiency cores), one run per figure.
   and 5% with one realistic defect. Nothing repeats, so this is the floor: every
   VIN is decoded and written in full.
 
-On one core that is ~87,264× and ~10,438× the NHTSA rate. The four efficiency
-cores add little: twelve workers reach 7,338,780 VIN/s sorted and 1,113,817
-random ([details](docs/BENCHMARKS.md#headline-disk-to-disk-november-14-2026-commit-5ab93e6)).
+On one core that is ~99,053× and ~10,273× the NHTSA rate. The four efficiency
+cores add little: twelve workers reach 8,648,807 VIN/s sorted and 1,228,556
+random ([details](docs/BENCHMARKS.md#headline-disk-to-disk-november-29-2026)).
 
 ### By output
 
@@ -360,7 +360,7 @@ The same decoder behind every way of getting results out, run for up to
 output actually consumed: files written, strings built, every field of every
 result read. Fast paths finish the entire 11.9M-VIN corpus in a few seconds;
 slower paths stop between chunks once 60 seconds have elapsed (e.g.,
-`decode_batch(full=True)` decodes 6.31M VINs in 60.1s).
+`decode_batch(full=True)` decodes 6.21M VINs in 60.1s).
 
 <p align="center">
   <img src="assets/api-benchmark.svg" alt="VINs per second by output path on 1, 4 and 8 cores; the figures are in the table below" width="720">
@@ -368,19 +368,19 @@ slower paths stop between chunks once 60 seconds have elapsed (e.g.,
 
 | output | 1 core | 4 cores | 8 cores | peak memory |
 |---|---:|---:|---:|---:|
-| Rust `ArrowDecoder::decode_batch` — all columns in memory | 1,994,125 | 5,783,630 | 8,473,797 | 1.7 GB |
-| `ultravin decode-compact` — `vins.parquet` + `vehicles.parquet` on disk | 2,237,274 | 6,040,152 | 7,655,541 | 0.7 GB |
-| Rust `decode_batch_json_at`, flat — one JSON string | 1,801,357 | 4,579,164 | 6,489,136 | 2.4 GB |
-| Python `decode_stream` — Arrow batches into pyarrow | 2,003,419 | 4,518,566 | 5,217,580 | 0.5 GB |
-| `ultravin decode-parquet` — one wide Parquet file on disk | 649,761 | 1,653,885 | 2,205,597 | 0.5 GB |
-| Rust `decode_batch_json_at`, full — one JSON string | 504,947 | 1,187,018 | 1,634,934 | 7.3 GB |
-| Python `decode_batch_json` — one JSON string | 1,026,581 | 1,562,856 | 1,523,888 | 11.4 GB |
-| Python `decode_batch` — a dict per VIN | 838,447 | 994,746 | 981,319 | 1.4 GB |
-| Rust `decode_batch_flat_at` — flat results, every field read | 478,819 | 809,881 | 910,945 | 2.0 GB |
-| Rust `decode_batch_stream_at` — full results, every field read on the calling thread | 663,521 | 756,202 | 755,778 | 1.3 GB |
-| Rust `decode_batch_at` — full results, every field read | 563,725 | 643,857 | 691,978 | 2.0 GB |
-| `ultravin decode-batch --jsonl` — JSON lines on disk | 915,428 | 1,018,028 | 573,793 | 0.4 GB |
-| Python `decode_batch(full=True)` — a dict per VIN with every element | 103,849 | 103,434 | 104,430 | 2.1 GB |
+| `ultravin decode-compact` — `vins.parquet` + `vehicles.parquet` on disk | 2,173,951 | 6,016,138 | 8,521,109 | 0.7 GB |
+| Rust `ArrowDecoder::decode_batch` — all columns in memory | 1,669,849 | 5,830,411 | 7,265,024 | 1.7 GB |
+| Rust `decode_batch_json_at`, flat — one JSON string | 1,509,940 | 4,514,547 | 5,613,951 | 2.4 GB |
+| Python `decode_stream` — Arrow batches into pyarrow | 1,938,919 | 4,370,424 | 5,535,313 | 0.5 GB |
+| `ultravin decode-parquet` — one wide Parquet file on disk | 659,947 | 1,775,326 | 2,530,365 | 0.5 GB |
+| Python `decode_batch_json` — one JSON string | 1,025,940 | 1,568,364 | 1,739,952 | 11.9 GB |
+| Rust `decode_batch_json_at`, full — one JSON string | 423,557 | 1,060,646 | 1,497,738 | 7.3 GB |
+| `ultravin decode-batch --jsonl` — JSON lines on disk | 871,646 | 889,275 | 1,189,391 | 0.4 GB |
+| Python `decode_batch` — a dict per VIN | 772,245 | 933,604 | 968,096 | 1.5 GB |
+| Rust `decode_batch_flat_at` — flat results, every field read | 409,174 | 809,330 | 919,864 | 2.0 GB |
+| Rust `decode_batch_stream_at` — full results, every field read on the calling thread | 659,720 | 744,245 | 741,039 | 1.2 GB |
+| Rust `decode_batch_at` — full results, every field read | 554,571 | 651,985 | 665,690 | 2.0 GB |
+| Python `decode_batch(full=True)` — a dict per VIN with every element | 100,794 | 103,052 | 103,293 | 2.1 GB |
 
 What the result is made of decides the speed, not the decode. A full result
 carries every vPIC element with 15 fields each; building a Python dict or a JSON

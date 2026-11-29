@@ -2018,6 +2018,23 @@ paired this build with the previous decoder: 1.12–1.30× fewer cycles per VIN.
     [lib.rs](crates/ultravin/src/lib.rs)): fused `{"vin":` + quoted VIN in
     `Vin::Short` with 8-byte SWAR checking; added an O(num_batches) contiguous
     fast path in `json::join`; built `FlatResult::attributes` in a single pass.
+  - **Python JSON fast decoders & GIL-batching cleanup**
+    ([json.rs](crates/ultravin/src/json.rs),
+    [crates/ultravin-py/src/lib.rs](crates/ultravin-py/src/lib.rs),
+    [api_compare.py](scripts/bench/api_compare.py)):
+    classified deduplicated batch JSON texts as ASCII / Latin-1 / UTF-8
+    (`JsonEncoding`) and routed ASCII/Latin-1 batches straight to
+    `PyUnicode_DecodeASCII` / `PyUnicode_DecodeLatin1` (2.3× faster than
+    `PyUnicode_FromStringAndSize` on ASCII/Latin-1 chunks, lifting
+    `py-json-flat` 8c from 1.52M to 1.74M VIN/s with clean 1 → 4 → 8 scaling);
+    hoisted `OwnedBatchKeys` out of the per-64-row loop, eliminated 11.5M
+    cross-thread repeat VIN `String` clones (`FlatRow::RepeatClean`), and
+    collected moderate flat batches (`<= 65,536`) in one GIL-released pass to
+    stop 8-worker GIL lock-stepping (`py-dicts-flat` now scales cleanly to
+    968k VIN/s at 8c); cleaned up per-cell temp outputs immediately in
+    `api_compare.py` so 28.2 GB JSONL stdout files no longer linger and
+    exhaust NVMe SLC cache (`cli-decode-batch` 8c recovered from 574k to
+    1.19M VIN/s).
 - **Tried and dropped.** A per-batch 64-slot `FlatResult` template cache in
   `decode_batch_flat_at` slowed 8-core `rust-batch-flat-read` by ~7% because
   storing the template cloned all ~45 heap `String`s an extra time on every
