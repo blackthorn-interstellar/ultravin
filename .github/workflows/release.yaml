@@ -177,9 +177,11 @@ jobs:
           - { kind: windows,   runner: windows-latest, target: x86,     pyarch: x86, smoke: true }
           - { kind: windows,   runner: windows-latest, target: aarch64, pyarch: x64 }
           # GitHub retired macos-13 (Intel) on 2025-12-04; macos-15-intel is the
-          # standard x86_64 replacement. macos-14 is Apple silicon.
+          # standard x86_64 replacement. macos-15 is Apple silicon; GitHub no
+          # longer serves macos-14 ("configuration 'macos-14-arm64-us-default' is
+          # not supported").
           - { kind: macos,     runner: macos-15-intel, target: x86_64,  smoke: true }
-          - { kind: macos,     runner: macos-14,       target: aarch64, smoke: true }
+          - { kind: macos,     runner: macos-15,       target: aarch64, smoke: true }
     steps:
       - name: Distrust the leaked eMudhra CA keys (CVE-2026-111943)
         # The runner image's CA bundle still trusts them via emSign ECC Root CA - G3;
