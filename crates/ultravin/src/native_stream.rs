@@ -1665,6 +1665,10 @@ mod tests {
 
     #[test]
     fn starting_stream_from_decoder_pool_returns_error_instead_of_deadlocking() {
+        if crate::Db::try_embedded().is_none() {
+            eprintln!("skip: artifact not built");
+            return;
+        }
         let inputs = inputs();
         let err = crate::batch_pool()
             .install(|| decode_native_stream_at(&inputs, None, NOW, recycling_config(), |_| {}))
