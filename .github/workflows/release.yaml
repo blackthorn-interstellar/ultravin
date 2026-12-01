@@ -133,7 +133,7 @@ jobs:
       # No Rust cache here either — same reason as the gate job above. This one
       # compiles the importer that emits the artifact embedded in every wheel.
       - uses: ./.github/actions/build-data
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vpic-data
           path: crates/ultravin/data/vpic.rkyv
@@ -207,7 +207,7 @@ jobs:
         run: ./.github/stamp-version.sh "$GITHUB_REF_NAME"
       # Drop the prebuilt artifact where include_bytes! expects it. build.rs only
       # writes its empty stub when the file is absent, so this real data is used.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vpic-data
           path: crates/ultravin/data
@@ -217,7 +217,7 @@ jobs:
       # host Python — both already have a usable interpreter.)
       - name: Set up Python (Windows)
         if: matrix.kind == 'windows'
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
           architecture: ${{ matrix.pyarch }}
@@ -279,7 +279,7 @@ jobs:
       # runners get one here (native arch — matches the wheel).
       - name: Set up Python for smoke
         if: ${{ matrix.smoke && runner.os != 'Windows' }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Smoke test the built wheel
@@ -328,7 +328,7 @@ jobs:
         run: |
           set -euo pipefail
           if command -v sha256sum >/dev/null; then sha256sum dist/*; else shasum -a 256 dist/*; fi | diff - "${RUNNER_TEMP}/dist.sha256"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.kind }}-${{ matrix.target }}
           path: dist
@@ -354,7 +354,7 @@ jobs:
       # The sdist embeds the artifact (pyproject [tool.maturin] include) so a
       # source install works offline — without it, build.rs would stub an empty
       # one and the decoder would return nothing.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vpic-data
           path: crates/ultravin/data
@@ -381,7 +381,7 @@ jobs:
       # get from maturin-action; the sdist build itself only packages source.
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
       - name: Set up Python for smoke
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Smoke test the sdist (source build)
@@ -400,7 +400,7 @@ jobs:
         run: |
           set -euo pipefail
           if command -v sha256sum >/dev/null; then sha256sum dist/*; else shasum -a 256 dist/*; fi | diff - "${RUNNER_TEMP}/dist.sha256"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-sdist
           path: dist
@@ -421,12 +421,12 @@ jobs:
         # rustup, cargo, git, curl and Python all read it. A no-op once images ship
         # ca-certificates >= 20260816. Probe with scripts/check_emudhra.py.
         run: sudo sed -i 's|^mozilla/emSign_ECC_Root_CA_-_G3\.crt$|!&|' /etc/ca-certificates.conf && sudo update-ca-certificates --fresh >/dev/null
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-*
           merge-multiple: true
           path: dist
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vpic-data
           path: data
@@ -438,7 +438,7 @@ jobs:
         with:
           subject-path: 'dist/*'
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
       # The Rust crate can't ship the 82MB artifact (crates.io size cap), so the
@@ -495,7 +495,7 @@ jobs:
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: steps.probe.outputs.publish == 'true'
         id: auth
       # --allow-dirty: the stamp above edits Cargo.toml/Cargo.lock in place and
