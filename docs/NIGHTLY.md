@@ -82,6 +82,10 @@ codebase and config-disables it (justified in the PR body) where it is churn.
 The codebase is not a hostage to whatever ruff rolls out. What it may never
 do is weaken an existing check or edit the automation itself (`.github/**`,
 `Makefile` — such diffs are refused at publish, and again at merge).
+The one file under `.github/` it may edit is `.github/actionlint.yaml`:
+actionlint and its shellcheck are locked in `uv.lock` (the `workflow-lint`
+group, run by `make lint` and the Security scan), so their new rules arrive in
+the bump like ruff's, and that config is where one is switched off.
 
 The PR is also **content-reviewed**: `data-review.yaml` gates `deps/*` the
 same way it gates `data/*`, with an adversarial read-only Grok reviewer and
@@ -156,6 +160,20 @@ no CI logs, which is what lets it hold the write token. The single refusal
 beyond the two verdicts: a diff touching `.github/**` or the `Makefile` fails
 the merge step for a human, because the machinery must not be able to edit its
 own judges.
+
+A crate move off a **yanked** pin skips the cooldown the same way an advisory
+fix does (`scripts/bump_deps.py`): cargo-deny fails every scan on a yanked pin,
+so waiting out the window would hold the lane red for a week.
+
+## Dependabot's Actions bump
+
+Dependabot opens one grouped PR a month for the pinned GitHub Actions. It
+edits the workflows, so nothing merges it but a human. Two jobs keep it honest
+in the meantime. After the night's merges, `actions-bump-rebase` gives a bump
+that has fallen behind master one `@dependabot rebase` per head commit
+(Dependabot's push re-runs every check). Before the next night's,
+`actions-bump-ready` labels a bump that is current and green `needs-human`
+with a comment.
 
 ## The fixes lane
 

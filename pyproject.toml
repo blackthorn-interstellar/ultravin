@@ -35,6 +35,13 @@ dev = [
     # shipped `ultravin` command is Rust and needs nothing.
     "typer",
 ]
+# actionlint and the shellcheck it runs, locked so new lint rules arrive through
+# the nightly bump. Kept out of `dev`: actionlint-py ships no wheels (its build
+# downloads the binary), and only `make lint` and security.yaml need it.
+workflow-lint = [
+    "actionlint-py>=1.7.12.25",
+    "shellcheck-py>=0.11.0.1",
+]
 
 [project.urls]
 Documentation = "https://github.com/blackthorn-interstellar/ultravin"

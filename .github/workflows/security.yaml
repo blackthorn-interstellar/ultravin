@@ -395,9 +395,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          args: -color
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - name: Lint the workflows
+        # actionlint and the shellcheck it shells out to are pinned in uv.lock
+        # (the workflow-lint group), so a release with new rules arrives in the
+        # nightly bump, where `make lint` judges it, instead of turning master
+        # red overnight. The action built its image from a floating shellcheck tag.
+        run: uv run --frozen --only-group workflow-lint actionlint -color
 
   scorecard:
     name: supply-chain (openssf scorecard)

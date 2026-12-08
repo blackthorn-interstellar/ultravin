@@ -21,8 +21,9 @@ autoformat:  ## Run the autoformatters (Python + Rust).
 	@uv run -- ruff format .
 	@cargo fmt --all
 
-lint:  ## Run the Python linter.
+lint:  ## Run the Python and workflow linters.
 	@uv run -- ruff check .
+	@uv run --only-group workflow-lint -- actionlint
 	@echo -e "✅ No linting errors - well done! ✨ 🍰 ✨"
 
 typecheck: ## Run the Python type checker.

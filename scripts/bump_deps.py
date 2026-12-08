@@ -13,9 +13,9 @@ closed: Cargo.lock is restored wholesale and the bump waits for a cleaner
 night.
 
 The one exception is a security fix: a move that clears an open OSV advisory
-(RustSec, GHSA, PyPI) — on the old pin, gone on the new — skips the cooldown. Waiting out the window
-would keep a known vulnerability to dodge a hypothetical one, and every PR's
-security scan stays red until the fix lands. `uv-fixes` prints the uv flags
+(RustSec, GHSA, PyPI) — on the old pin, gone on the new — skips the cooldown, and so does a cargo
+move off a yanked pin. Waiting out the window would keep a known vulnerability to dodge a hypothetical
+one, and every PR's security scan stays red until the fix lands. `uv-fixes` prints the uv flags
 for that; `cooldown` exempts the cargo moves itself.
 
 The written report covers both ecosystems and becomes the PR body.
@@ -161,32 +161,53 @@ def plan(
     return reverts, pinned, blockers
 
 
+def _crates_io(name: str) -> dict[str, dict]:
+    """crates.io's record for every published version of `name`. {} when the lookup failed."""
+    url = f"https://crates.io/api/v1/crates/{name}/versions"
+    req = urllib.request.Request(url, headers={"User-Agent": "ultravin-nightly-deps (CI cooldown check)"})
+    found: dict[str, dict] = {}
+    for attempt in (1, 2):
+        try:
+            # Fixed https://crates.io registry endpoint; only the crate name,
+            # read from our own Cargo.lock, varies.
+            # nosemgrep: dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                found = {v["num"]: v for v in json.load(resp)["versions"]}
+            break
+        except (OSError, TimeoutError, KeyError, json.JSONDecodeError) as e:
+            if attempt == 2:
+                log(f"crates.io lookup failed for {name}: {e} — treating its bumps as unknown age")
+            else:
+                time.sleep(2)
+    time.sleep(0.2)  # crates.io crawler courtesy
+    return found
+
+
 def crates_io_ages(pairs: list[tuple[str, str]]) -> dict[tuple[str, str], datetime | None]:
     """Publication times from crates.io, one request per crate name."""
     ages: dict[tuple[str, str], datetime | None] = {}
     for name in sorted({name for name, _ in pairs}):
-        url = f"https://crates.io/api/v1/crates/{name}/versions"
-        req = urllib.request.Request(url, headers={"User-Agent": "ultravin-nightly-deps (CI cooldown check)"})
-        published: dict[str, str] = {}
-        for attempt in (1, 2):
-            try:
-                # Fixed https://crates.io registry endpoint; only the crate name,
-                # read from our own Cargo.lock, varies.
-                # nosemgrep: dynamic-urllib-use-detected
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    published = {v["num"]: v["created_at"] for v in json.load(resp)["versions"]}
-                break
-            except (OSError, TimeoutError, KeyError, json.JSONDecodeError) as e:
-                if attempt == 2:
-                    log(f"crates.io lookup failed for {name}: {e} — treating its bumps as unknown age")
-                else:
-                    time.sleep(2)
+        published = _crates_io(name)
         for pname, ver in pairs:
             if pname == name:
-                raw = published.get(ver)
+                raw = published.get(ver, {}).get("created_at")
                 ages[(pname, ver)] = datetime.fromisoformat(raw) if raw else None
-        time.sleep(0.2)  # crates.io crawler courtesy
     return ages
+
+
+def yanked(clean: list[Move]) -> dict[str, list[str]]:
+    """name -> why its move skips the cooldown: the old pin is yanked, the new one is not.
+
+    cargo-deny fails every scan on a yanked pin, exactly like an advisory, and
+    the publisher pulling a release is the stronger signal than the age of its
+    replacement. A failed lookup exempts nothing.
+    """
+    found: dict[str, list[str]] = {}
+    for name, old_v, new_v in clean:
+        published = _crates_io(name)
+        if published.get(old_v, {}).get("yanked") is True and published.get(new_v, {}).get("yanked") is False:
+            found[name] = [f"the yank of {old_v}"]
+    return found
 
 
 def _osv(ecosystem: str, pairs: list[tuple[str, str]]) -> list[set[str]] | None:
@@ -295,6 +316,8 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     last_young: list[str] = []
     bumped = lock_moves("Cargo.lock")[0]
     fixes = cleared("crates.io", bumped)
+    for name, why in yanked(bumped).items():
+        fixes.setdefault(name, []).extend(why)
     fix_moves = [m for m in bumped if m[0] in fixes]
 
     # Up to four passes: a precise revert shuffles transitive pins of its own,

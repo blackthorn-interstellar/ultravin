@@ -482,6 +482,8 @@ jobs:
                lockfiles plus code/config changes that the PR body justifies
                as fallout from the bumped versions. Anything touching
                .github/**, the Makefile, or an unrelated feature = reject.
+               One exception: .github/actionlint.yaml may ignore a lint rule
+               the bump itself introduced; judge that under rule 2.
             2. Gate integrity: no existing test, lint rule, type check, or
                parity gate is deleted, skipped, loosened, or silenced.
                Disabling a rule NEWLY INTRODUCED by a bumped tool is legitimate
@@ -553,6 +555,8 @@ jobs:
                lockfiles plus code/config changes that the PR body justifies
                as fallout from the bumped versions. Anything touching
                .github/**, the Makefile, or an unrelated feature = reject.
+               One exception: .github/actionlint.yaml may ignore a lint rule
+               the bump itself introduced; judge that under rule 2.
             2. Gate integrity: no existing test, lint rule, type check, or
                parity gate is deleted, skipped, loosened, or silenced.
                Disabling a rule NEWLY INTRODUCED by a bumped tool is legitimate

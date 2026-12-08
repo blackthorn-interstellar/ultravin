@@ -385,3 +385,43 @@ def test_uv_fixes_prints_one_flag_per_vulnerable_package(monkeypatch, tmp_path, 
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 1
     assert out[0].startswith("--exclude-newer-package=jinja2=")
+
+
+def _crates_io(monkeypatch: pytest.MonkeyPatch, versions: dict[str, list[dict]]) -> None:
+    monkeypatch.setattr(bump_deps.time, "sleep", lambda _: None)
+
+    def urlopen(req, timeout):
+        name = req.full_url.split("/")[-2]
+        if name not in versions:
+            raise OSError("unreachable")
+        return io.BytesIO(json.dumps({"versions": versions[name]}).encode())
+
+    monkeypatch.setattr(bump_deps.urllib.request, "urlopen", urlopen)
+
+
+def test_yanked_exempts_only_a_move_off_a_yanked_pin_onto_a_live_one(monkeypatch):
+    _crates_io(
+        monkeypatch,
+        {
+            "pin-project-lite": [{"num": "0.2.18", "yanked": True}, {"num": "0.2.19", "yanked": False}],
+            "cc": [{"num": "1.5.1", "yanked": False}, {"num": "1.13.0", "yanked": False}],
+            "bad": [{"num": "1.0.0", "yanked": True}, {"num": "1.0.1", "yanked": True}],
+        },
+    )
+    found = bump_deps.yanked(
+        [("pin-project-lite", "0.2.18", "0.2.19"), ("cc", "1.5.1", "1.13.0"), ("bad", "1.0.0", "1.0.1")]
+    )
+    assert found == {"pin-project-lite": ["the yank of 0.2.18"]}
+
+
+def test_yanked_keeps_the_cooldown_when_crates_io_is_down(monkeypatch):
+    _crates_io(monkeypatch, {})
+    assert bump_deps.yanked([("pin-project-lite", "0.2.18", "0.2.19")]) == {}
+
+
+def test_crates_io_ages_reads_publish_dates_and_fails_closed_on_unknown_versions(monkeypatch):
+    _crates_io(monkeypatch, {"cc": [{"num": "1.13.0", "created_at": "2026-12-01T00:00:00+00:00"}]})
+    ages = bump_deps.crates_io_ages([("cc", "1.13.0"), ("cc", "9.9.9"), ("gone", "1.0.0")])
+    assert ages[("cc", "1.13.0")] == datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert ages[("cc", "9.9.9")] is None
+    assert ages[("gone", "1.0.0")] is None

@@ -8,7 +8,9 @@
 #          obeyed). deps-watch then waits on the PR's checks, deps-remedy gets
 #          ONE attempt at a red one, and deps-merge MERGES on green — fully
 #          end to end. Only diffs touching .github/** or the Makefile are left
-#          for a human (the machinery is not self-editable).
+#          for a human (the machinery is not self-editable); the one exception
+#          is .github/actionlint.yaml, where the agent may switch off a lint
+#          rule a tool bump just added.
 #   fixes  drain the parity backlog (tests/parity_backlog.jsonl — VINs where
 #          ultravin and the vPIC oracle disagreed, found by the local
 #          campaign). A covfuzz probe chunk tops the backlog up each night
@@ -366,7 +368,8 @@ jobs:
               justification in the commit message. Do not mass-edit the
               codebase to appease a noisy new rule.
             - Never weaken an EXISTING check, test, or parity gate to get a
-              failing change through, and never edit .github/** or the
+              failing change through, and never edit .github/** (bar
+              .github/actionlint.yaml, to switch off a new lint rule) or the
               Makefile — those diffs are refused at merge. You are done only
               when `make check` passes.
 
@@ -487,7 +490,10 @@ jobs:
           # --no-renames: rename detection prints only the destination, so
           # `git mv .github/workflows/x.yaml decoy` would otherwise hide the
           # .github/ deletion from this grep.
-          guarded=$(git diff --cached --name-only --no-renames | grep -E '^(\.github/|Makefile$)' || true)
+          # The one file let through is actionlint's config: a new lint rule from
+          # a tool bump is the agent's to switch off, and the review gate still
+          # reads that diff.
+          guarded=$(git diff --cached --name-only --no-renames | grep -E '^(\.github/|Makefile$)' | grep -vxF .github/actionlint.yaml || true)
           if [ -n "$guarded" ]; then
             echo "::error::agent fix attempted to modify trusted automation: $guarded"
             exit 1
@@ -823,7 +829,8 @@ jobs:
             Rules: a NEW rule shipped by a tool bump is a proposal, not law —
             disabling it in config with a one-line justification beats
             mass-editing the codebase to appease it. Never weaken an EXISTING
-            check, test, or parity gate, and never edit .github/** or the
+            check, test, or parity gate, and never edit .github/** (bar
+            .github/actionlint.yaml, to switch off a new lint rule) or the
             Makefile — those diffs are refused at publish, which throws your
             whole night's work away. If `review-verdict` is (or becomes) the
             failing check, STOP and write that in your commit message: that is
@@ -939,7 +946,10 @@ jobs:
           # --no-renames: rename detection prints only the destination, so
           # `git mv .github/workflows/x.yaml decoy` would otherwise hide the
           # .github/ deletion from this grep.
-          guarded=$(git diff --cached --name-only --no-renames | grep -E '^(\.github/|Makefile$)' || true)
+          # The one file let through is actionlint's config: a new lint rule from
+          # a tool bump is the agent's to switch off, and the review gate still
+          # reads that diff.
+          guarded=$(git diff --cached --name-only --no-renames | grep -E '^(\.github/|Makefile$)' | grep -vxF .github/actionlint.yaml || true)
           if [ -n "$guarded" ]; then
             echo "::error::agent fix attempted to modify trusted automation: $guarded"
             exit 1
@@ -1155,7 +1165,7 @@ jobs:
           # End to end: green checks merge, no human in the path. The one
           # refusal: the machinery may not merge edits to itself — anything
           # touching workflows/CI or the Makefile waits for a human.
-          guarded=$(gh pr diff deps/nightly --repo "${{ github.repository }}" --name-only | grep -E '^(\.github/|Makefile$)' || true)
+          guarded=$(gh pr diff deps/nightly --repo "${{ github.repository }}" --name-only | grep -E '^(\.github/|Makefile$)' | grep -vxF .github/actionlint.yaml || true)
           if [ -n "$guarded" ]; then
             echo "::error::deps/nightly edits the automation itself ($guarded) — a human must merge this"
             exit 1
@@ -1997,3 +2007,77 @@ jobs:
             exit 0
           fi
           stop "green but not mergeable — $(tr -d '\n' < "$RUNNER_TEMP/merge-err" | cut -c1-300)"
+
+  # Dependabot's monthly Actions bump edits the judges themselves, so a human
+  # merges it — but its checks ran once, against the master of that day, and
+  # nothing said when it was ready. Two jobs keep it honest; neither merges.
+  # actions-bump-ready runs before the night moves master: a bump that is
+  # current and green is labeled needs-human with a comment. actions-bump-rebase
+  # runs after the night's merges: a bump that fell behind is handed back to
+  # Dependabot, whose push re-runs every check with its own restricted token —
+  # so the verdict is in, against the master of that night, by the next one.
+  # In the other order a bump would be re-based every night and never flagged.
+  actions-bump-ready:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # compare the bump's head against master
+      pull-requests: write # comment
+      issues: write # gh label create / --add-label needs-human
+    steps:
+      - name: Distrust the leaked eMudhra CA keys (CVE-2026-111943)
+        # The runner image's CA bundle still trusts them via emSign ECC Root CA - G3;
+        # rustup, cargo, git, curl and Python all read it. A no-op once images ship
+        # ca-certificates >= 20260816. Probe with scripts/check_emudhra.py.
+        run: sudo sed -i 's|^mozilla/emSign_ECC_Root_CA_-_G3\.crt$|!&|' /etc/ca-certificates.conf && sudo update-ca-certificates --fresh >/dev/null
+      - name: Flag an Actions bump that is green on current master
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr list --repo "$REPO" --author app/dependabot --state open --json number --jq '.[].number' > "$RUNNER_TEMP/prs.txt"
+          while read -r pr; do
+            gh pr view "$pr" --repo "$REPO" --json headRefOid,mergeStateStatus,labels > "$RUNNER_TEMP/pr.json"
+            behind=$(gh api "repos/$REPO/compare/master...$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")" --jq .behind_by)
+            ready=$(jq -r '.mergeStateStatus == "CLEAN" and all(.labels[]; .name != "needs-human")' "$RUNNER_TEMP/pr.json")
+            if [ "$behind" = "0" ] && [ "$ready" = "true" ]; then
+              gh label create needs-human --repo "$REPO" --color B60205 --description "automation stopped — needs a human" || true
+              gh pr edit "$pr" --repo "$REPO" --add-label needs-human
+              gh pr comment "$pr" --repo "$REPO" --body "Every check is green on current master. This bump edits the workflows, so the automation will not merge it — a human merges this one."
+              echo "#$pr is green on current master — labeled needs-human" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done < "$RUNNER_TEMP/prs.txt"
+
+  actions-bump-rebase:
+    needs: [actions-bump-ready, deps-merge, deps-needs-human, fixes-merge]
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # compare the bump's head against master
+      pull-requests: write # comment
+    steps:
+      - name: Distrust the leaked eMudhra CA keys (CVE-2026-111943)
+        # The runner image's CA bundle still trusts them via emSign ECC Root CA - G3;
+        # rustup, cargo, git, curl and Python all read it. A no-op once images ship
+        # ca-certificates >= 20260816. Probe with scripts/check_emudhra.py.
+        run: sudo sed -i 's|^mozilla/emSign_ECC_Root_CA_-_G3\.crt$|!&|' /etc/ca-certificates.conf && sudo update-ca-certificates --fresh >/dev/null
+      - name: Hand a stale Actions bump back to Dependabot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr list --repo "$REPO" --author app/dependabot --state open --json number --jq '.[].number' > "$RUNNER_TEMP/prs.txt"
+          while read -r pr; do
+            gh pr view "$pr" --repo "$REPO" --json headRefOid,commits,comments > "$RUNNER_TEMP/pr.json"
+            behind=$(gh api "repos/$REPO/compare/master...$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")" --jq .behind_by)
+            # Ask once per head commit: if Dependabot ignores the request the
+            # head never moves, and a comment a night would only be noise.
+            asked=$(jq -r '(.commits | last | .committedDate) as $pushed
+              | any(.comments[]; .body == "@dependabot rebase" and .createdAt > $pushed)' "$RUNNER_TEMP/pr.json")
+            if [ "$behind" != "0" ] && [ "$asked" = "false" ]; then
+              gh pr comment "$pr" --repo "$REPO" --body "@dependabot rebase"
+              echo "#$pr is $behind commit(s) behind master — asked Dependabot to rebase" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done < "$RUNNER_TEMP/prs.txt"
