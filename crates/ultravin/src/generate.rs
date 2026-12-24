@@ -1391,10 +1391,31 @@ pub fn seeded(db: &Db, current_year: i32, limit: usize) -> Vec<String> {
             }
         }
     }
+    // No rule names a pinned descriptor, so each gets a VIN of its own.
+    for vin in pinned_vins(db) {
+        if seen.insert(vin.clone()) {
+            out.push(vin);
+        }
+    }
     if limit > 0 {
         out.truncate(limit);
     }
     out
+}
+
+/// One VIN per descriptor `vpic.VinDescriptor` pins to a model year.
+pub(crate) fn pinned_vins(db: &Db) -> Vec<String> {
+    let mut descriptors: Vec<_> = db.descriptor_years().keys().collect();
+    descriptors.sort_unstable();
+    let vin = |descriptor: &String| {
+        let mut vin = [FILL_SERIAL; 17];
+        for (slot, byte) in vin.iter_mut().zip(descriptor.bytes()) {
+            *slot = byte;
+        }
+        stamp_check_digit(&mut vin);
+        String::from_utf8_lossy(&vin).into_owned()
+    };
+    descriptors.into_iter().map(vin).collect()
 }
 
 /// One schema's rows: a row per distinct rule, seeded and then filled, then

@@ -3986,6 +3986,36 @@
       "missing": [],
       "extra": [],
       "hit_count": 1
+    },
+    {
+      "vin": "KNDJH741X85000000",
+      "mode": "descriptor",
+      "note": "vpic.VinDescriptor pins this descriptor's model year (pass 1)"
+    },
+    {
+      "vin": "KNDJH742985000000",
+      "mode": "descriptor",
+      "note": "vpic.VinDescriptor pins this descriptor's model year (pass 1)"
+    },
+    {
+      "vin": "KNDJJ741485000000",
+      "mode": "descriptor",
+      "note": "vpic.VinDescriptor pins this descriptor's model year (pass 1)"
+    },
+    {
+      "vin": "KMHGC4DH3BU000000",
+      "mode": "descriptor",
+      "note": "vpic.VinDescriptor pins this descriptor's model year (pass 1)"
+    },
+    {
+      "vin": "YV4BR00K4L1000000",
+      "mode": "descriptor",
+      "note": "vpic.VinDescriptor pins this descriptor's model year (pass 1)"
+    },
+    {
+      "vin": "1P9CMG4A5PE843000",
+      "mode": "descriptor",
+      "note": "vpic.VinDescriptor pins this descriptor's model year (pass 1)"
     }
   ]
 }

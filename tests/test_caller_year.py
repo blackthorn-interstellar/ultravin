@@ -32,6 +32,20 @@ def test_batch_years_thread_per_vin() -> None:
     assert json.loads(uv.decode_batch_json([VIN, VIN], years=[None, 1995], full=True)) == full
 
 
+def test_a_pinned_descriptor_overrides_the_caller_year() -> None:
+    # vpic.VinDescriptor pins KNDJH741*85 to 2009, though position 10 says 2008.
+    # Verified on the 2026_12 dump, the first whose spvindecode reads that table.
+    vin = "KNDJH741X85000000"
+    assert (uv.decode(vin)["model_year"], uv.decode(vin)["error_codes"]) == (
+        2009,
+        uv.decode(vin, year=2009)["error_codes"],
+    )
+    hinted = uv.decode(vin, year=2008, full=True)
+    assert hinted["model_year"] == 2009
+    assert 12 in hinted["error_codes"]
+    assert [e["keys"] for e in hinted["elements"] if e["element_id"] == 29] == ["KNDJH741*85"]
+
+
 def test_batch_years_length_mismatch_raises() -> None:
     with pytest.raises(ValueError, match=r"one entry .* per VIN"):
         uv.decode_batch([VIN], years=[2003, 1995])

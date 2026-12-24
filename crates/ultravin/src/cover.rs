@@ -19,7 +19,7 @@ use std::collections::{BinaryHeap, HashSet};
 
 use crate::db::Db;
 use crate::generate::{
-    build_vin, pick_year, stamp_check_digit, sweep, year_char, Dimension, WmiIndex,
+    build_vin, pick_year, pinned_vins, stamp_check_digit, sweep, year_char, Dimension, WmiIndex,
 };
 
 /// One behaviour a VIN demonstrates. Interned as a string so the whole grammar
@@ -35,8 +35,11 @@ pub fn token_signature(
     let mut t: HashSet<Token> = HashSet::new();
     let mut veh_type = String::new();
     let mut n_specs = 0usize;
+    let mut pinned = false;
 
     for e in &result.elements {
+        // Only a year pinned to the descriptor names it as the source.
+        pinned |= e.element_id == 29 && e.keys == result.descriptor;
         let mut src: &str = &e.source;
         if let Some(id) = src
             .strip_prefix("Conversion ")
@@ -74,10 +77,12 @@ pub fn token_signature(
     let pos7_digit = vin.as_bytes().get(6).is_some_and(u8::is_ascii_digit);
     let car_lt = is_car_or_mpv_attr(&veh_type);
     let conclusive = car_lt || raw_year(vin).is_some_and(|y| y > current_year + 2);
-    t.insert(format!(
-        "year|{}|{conclusive}",
+    let kind = if pinned {
+        "pinned"
+    } else {
         year_kind(vin, result.model_year, current_year, &veh_type)
-    ));
+    };
+    t.insert(format!("year|{kind}|{conclusive}"));
     t.insert(format!("year_pass|{car_lt}|{pos7_digit}"));
     t
 }
@@ -172,6 +177,7 @@ pub fn candidates(db: &Db, current_year: i32) -> Vec<(String, Option<Token>)> {
             .map(|v| (v, Some("vspec|noyear".to_string()))),
     );
     out.extend(year_candidates(db).into_iter().map(|v| (v, None)));
+    out.extend(pinned_vins(db).into_iter().map(|v| (v, None)));
     out.extend(error_candidates(db, current_year));
     out
 }
@@ -434,7 +440,7 @@ fn year_candidates(db: &Db) -> Vec<String> {
 }
 
 /// VINs aimed at each reachable error code. Code 12 needs a caller-supplied
-/// model year, which the decode API has no way to accept, so it is unreachable.
+/// model year, which a list of bare VINs cannot carry, so it is unreachable.
 ///
 /// The two invalid-character VINs carry a construction token because the
 /// invalid-char scan splits its alphabet by *position* — the check digit accepts

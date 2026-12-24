@@ -60,6 +60,26 @@
       "first_observed": "2026_08",
       "evidence": "cache cell (wmiyearvalidchars, 2AP, 2026) pos 8 leftover-lists R against fextractvalidcharsperwmiyear ABCDEFGHJKLMNPST; pos 11 = CEKRSV vs ELR; no 2026 2AP pattern key contributes R at key index 5. Deleting the cell's 78 rows inside a rolled-back transaction makes the dump's own fallback run and the oracle then returns codes 1,5,14 with Suggested VIN matching ultravin byte-for-byte.",
       "doc": "KNOWN_DEVIATIONS.md#stale-cache-code-3-vs-5"
+    },
+    {
+      "vin": "10RL66F68TAAA0000",
+      "kind": "deviation",
+      "class": "stale-wmiyearvalidchars-cache",
+      "scope": "clean-decode",
+      "cause": "vpic.wmiyearvalidchars is a derived snapshot of the pattern table, and the (10R, 2026) cell is missing 6 at positions 5 and 8 while vpic.fextractvalidcharsperwmiyear over the same dump's pattern rows allows it: schema 29597 keys *6 and ****[6S] contribute it. The VIN has 6 at both positions, so ultravin's 2026 pass sees one error (position 11, code 2), while the oracle, reading the cache, penalises its own 2026 pass. Position 10 is T, an inconclusive 30-year cycle, so the oracle's 1996 pass (code 5) wins the best-of scoring and the decode resolves to a different vehicle (1996 vs 2026 2Five).",
+      "first_observed": "2026_12",
+      "evidence": "cache cell (wmiyearvalidchars, 10R, 2026) pos 5 = '459AEH' vs fextractvalidcharsperwmiyear '45679AEH', pos 8 = '245HLW' vs '2456HLRSW'. Deleting the cell's 31 rows inside a rolled-back transaction makes the dump's own fallback run and the oracle then answers 2026, code 2,14 and possible values (11:3), which is ultravin's answer.",
+      "doc": "KNOWN_DEVIATIONS.md#stale-wmiyearvalidchars-cache"
+    },
+    {
+      "vin": "1VRG000A8MFAA0000",
+      "kind": "deviation",
+      "class": "stale-wmiyearvalidchars-cache",
+      "scope": "clean-decode",
+      "cause": "vpic.wmiyearvalidchars is a derived snapshot of the pattern table, and the (1VR, 2021) cell is missing G at position 4 while vpic.fextractvalidcharsperwmiyear over the same dump's pattern rows allows it: schema 10056 key G***1 contributes it. The VIN has G at position 4, so ultravin's 2021 pass is clean (code 0,14), while the oracle, reading the cache, penalises its own 2021 pass. Position 10 is M, an inconclusive 30-year cycle, so the oracle's 1991 pass (code 2) wins the best-of scoring and the decode resolves to a different model year.",
+      "first_observed": "2026_12",
+      "evidence": "cache cell (wmiyearvalidchars, 1VR, 2021) pos 4 = '24679ABCNTVYZ' vs fextractvalidcharsperwmiyear '24679ABCGNTVYZ'. Deleting the cell's 62 rows inside a rolled-back transaction makes the dump's own fallback run and the oracle then answers 2021 with code 0,14, which is ultravin's answer.",
+      "doc": "KNOWN_DEVIATIONS.md#stale-wmiyearvalidchars-cache"
     }
   ]
 }

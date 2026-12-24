@@ -11,7 +11,7 @@ use ultravin::tables::{
     serialize_artifact, tag_of_table, Conversion, DefaultValue, Element, EngineModel,
     EngineModelPattern, LookupRow, MakeModel, Pattern, VSpecPattern, VSpecSchema, VSpecSchemaModel,
     VSpecSchemaPattern, VSpecSchemaYear, VinException, VinSchema, VpicData, Wmi, WmiMake,
-    WmiVinSchema, NULL_I32, NULL_I64,
+    WmiVinSchema, NULL_I32, NULL_I64, VIN_DESCRIPTOR,
 };
 
 /// Tables that get their own typed array (vs. the generic lookups).
@@ -373,7 +373,12 @@ impl ArtifactBuilder {
 
         // Lookup tables also feed the generic (tag,id,name) array.
         if let Some(tag) = ctx.tag {
-            if let (Some(id), Some(name)) = (geti("id"), get("name")) {
+            let (id, name) = if ctx.table == VIN_DESCRIPTOR {
+                ("modelyear", "descriptor")
+            } else {
+                ("id", "name")
+            };
+            if let (Some(id), Some(name)) = (geti(id), get(name)) {
                 self.lookups.push((tag, id, name));
             }
         }
@@ -415,7 +420,7 @@ impl ArtifactBuilder {
         self.vinexception.sort_by(|a, b| a.vin.cmp(&b.vin));
         self.conversion.sort_by_key(|c| c.id);
         self.lookups
-            .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            .sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         self.vspecschema
             .sort_by(|a, b| a.makeid.cmp(&b.makeid).then(a.id.cmp(&b.id)));
         self.vspecschemapattern
