@@ -4,12 +4,12 @@ State for the `/converge` loop. `VISION.md` is the fixed reference. Only the hum
 
 ## Ceilings
 
-Measured over tracked files at e4ca6cf (2026-11-14), each set at count + 5%. Raised by the human on 2026-11-14 from 52,304 / 7,326 (set at 3614bce, 2026-09-20).
+Measured over tracked files at 48eb665 (2026-12-24), each set at count + 5%. Raised by the human on 2026-12-24 from 55,371 / 7,892 (set at e4ca6cf, 2026-11-14).
 
 | What | Count at measurement | Ceiling |
 |---|---|---|
-| Non-test lines | 52734 | 55371 |
-| Test lines | 7517 | 7892 |
+| Non-test lines | 60677 | 63711 |
+| Test lines | 7898 | 8293 |
 
 Non-test:
 
@@ -140,14 +140,11 @@ Test:
 
 0
 
-Paused 2026-12-24 at 48eb665: a real candidate exists (the December data port) but the exceeded ceilings block every task; see the first open question. Not counted as empty.
-
 Resumed 2026-11-14 after 78 commits by others since 28d3c00. Previously converged at 28d3c00 on 2026-09-27 (resumed 2026-09-27 after fc7cf5a and cfa2ebe; previously converged at ae5e6ad on 2026-09-26 and 8befaf6 on 2026-09-22).
 
 ## Open questions
 
-- **Line ceilings are already exceeded, so the loop cannot finish any task.** At 48eb665 (2026-12-24) non-test lines are 60,677 against a ceiling of 55,371, and test lines are 7,898 against 7,892. The growth is the human's own work after the ceilings were set on 2026-11-14 (the Rust command line, `decode-compact`, the Parquet/JSON/dict speedups, the API benchmark). Options: (A) re-baseline to 63,711 / 8,293, which is today's counts + 5% — recommended, since the growth was deliberate; (B) keep the ceilings, and the loop stays blocked until about 5,300 non-test lines are deleted.
-- **The December 2026 NHTSA data (PR #137) must not merge until the decoder gains one more step.** NHTSA fixed the order of two lines in `vpic/procs/spvindecode.sql`, so its lookup of 69 VIN prefixes with a fixed model year (table `vindescriptor`) now works; before, it never matched. ultravin skips that lookup (`crates/ultravin/src/lib.rs:1941`, "permanently dead") and does not ship the table. Affected: 1,284 of 11,926,226 New York registrations. On a hit NHTSA uses the table's year alone and reports the VIN prefix as the year's source, so every such VIN's output changes; for 4 of the 69 prefixes (three Kia `KNDJ…*85`, one Hyundai `KMHGC4DH*BU`) the year itself moves by one. Neither the monthly answer key (0 of 1,821,719 November VINs hit the table) nor the 500-VIN sweep would catch it. The automatic fix job runs only when a refresh gate fails, and all passed, so nothing is working on it. The port has to land together with the December data: on November data the lookup must stay off. Options: (A) port it on top of the PR's data, with table-hitting VINs added to the frozen parity corpus — recommended, but it adds lines, so it needs the ceiling raised first; (B) stay on November data.
+- **The December 2026 NHTSA data (PR #137) must not merge until the decoder gains one more step.** NHTSA fixed the order of two lines in `vpic/procs/spvindecode.sql`, so its lookup of 69 VIN prefixes with a fixed model year (table `vindescriptor`) now works; before, it never matched. ultravin skips that lookup (`crates/ultravin/src/lib.rs:1941`, "permanently dead") and does not ship the table. Affected: 1,284 of 11,926,226 New York registrations. On a hit NHTSA uses the table's year alone and reports the VIN prefix as the year's source, so every such VIN's output changes; for 4 of the 69 prefixes (three Kia `KNDJ…*85`, one Hyundai `KMHGC4DH*BU`) the year itself moves by one. Neither the monthly answer key (0 of 1,821,719 November VINs hit the table) nor the 500-VIN sweep would catch it. The automatic fix job runs only when a refresh gate fails, and all passed, so nothing is working on it. The port has to land together with the December data: on November data the lookup must stay off. Options: (A) port it on top of the PR's data, with table-hitting VINs added to the frozen parity corpus — recommended; (B) stay on November data.
 - **The same PR's `answerkey` check is red for an unrelated, harmless reason.** `10RL66F68TAAA0000` and `1VRG000A8MFAA0000` differ from the oracle; the December key build labelled both "clean-decode, cache-caused, NOT registered": NHTSA's cached table of valid characters is stale and ultravin follows the pattern rows. Options: (A) register both as `deviation` entries in `scripts/known_problems.json` and rebuild the December key, as for earlier VINs of this kind — recommended; (B) reproduce the stale cache, which contradicts `docs/KNOWN_DEVIATIONS.md`.
 - The Arrow/Parquet path (`decode_stream`, `decode-parquet`) silently keeps only the first note of each multi-valued free-text field (the names in `ultravin.MULTI_VALUED`, e.g. "Other Trailer Info"), while `decode()` returns all of them as `list[str]`. About 5% of corpus VINs (391 of 7,162) lose notes this way. It is deliberate (`crates/ultravin/src/ids.rs:321` "the first note wins", pinned by `tests/test_parquet.py`), but nothing user-facing says so, and the vision asks for full-field spVinDecode parity. Options: (A) add one README sentence under "Columns and layout" saying columnar output keeps the first note and `decode()` returns all — recommended, cheap and honest, no schema change; (B) emit those fields as `List<Utf8>` columns — faithful, but changes the output schema for existing users; (C) leave it undocumented.
 - Nothing guards the vision line "Decode individual VINs in under one millisecond": `crates/ultravin/benches/decode.rs` asserts nothing, no workflow runs a bench, and no test has a timing assertion, so a 10x single-VIN regression would merge green. Today it holds with room (warm median 118 us, p99 226 us, cold first decode 16 ms, measured through Python on the debug dev build). Options: (A) add a nightly CI step that runs a release-build single-VIN timing and fails above a generous budget such as 1 ms median — recommended, catches real regressions without flaking `make check`; (B) add a wall-clock assertion to the unit tests — simple but flaky on loaded machines; (C) leave it to the manual benchmark docs.
