@@ -32,8 +32,8 @@ begin
 			ItemPriority integer, ItemTobeQCed boolean, ReturnCode varchar(100)
 	    ) on commit drop;
 
-	var_descriptor = vpic.fVinDescriptor(vin);
 	vin = upper(trim(v));
+    var_descriptor = vpic.fVinDescriptor(vin);
 	select vd.ModelYear into dmy from vpic.VinDescriptor vd where vd.Descriptor = var_descriptor;
 
 	if dmy between 1980 and v_limit then
@@ -47,8 +47,8 @@ begin
 
 		insert into DecItem (ItemDecodingId, ItemCreatedOn, ItemPatternId, ItemKeys, ItemVinSchemaId, ItemWmiId, ItemElementId, ItemAttributeId, ItemValue, ItemSource, ItemPriority, ItemTobeQCed, ReturnCode)
 		select CoreDecodingId, CoreCreatedOn, CorePatternId, CoreKeys, CoreVinSchemaId, CoreWmiId, CoreElementId, CoreAttributeId, CoreValue, CoreSource, CorePriority, CoreTobeQCed, CoreReturnCode
-		from vpic.spvindecode_core(1, dmy, vin, descriptor, conclusive, e12, includeAll, includePrivate, includeNotPublicilyAvailable);
-
+		from vpic.spvindecode_core(1, dmy, vin, var_descriptor, conclusive, e12, includeAll, includePrivate, includeNotPublicilyAvailable);
+		
 		select di.ReturnCode into ReturnCode from DecItem di order by ItemDecodingId desc limit 1;
 	else
 		rmy = vpic.fVinModelYear2(upper(vin));
