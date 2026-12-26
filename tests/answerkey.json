@@ -2,8 +2,8 @@
   "_about": "Pointer to the frozen oracle answer key. `make answerkey-verify` fetches and checks it.",
   "month": "2026_12",
   "dump_sha256": "53ddb895add3fa4224db580c34dc7163197b44ccadaefc7d22cd539d74ddb2ef",
-  "artifact_blake3": "2a48987e73d2a04d2f752ab776fc2888efed334e4f95ad77d7745a7c7e7e5808",
-  "asset": "answerkey-2026_12-6159fc88b49b.jsonl.zst",
-  "sha256": "6159fc88b49bb7ac1d74be973fe0a7f6a77b193f471f3c053362578854840002",
-  "count": 1828511
+  "artifact_blake3": "830306b16936f179bcce24d0d13283ad549fdd92b2d84d6d4b119018bb2c0a11",
+  "asset": "answerkey-2026_12-3d495e11a786.jsonl.zst",
+  "sha256": "3d495e11a7860c7c06cd7ec4adcfe4a975938c532d146529277685a2dabae44c",
+  "count": 1828580
 }
