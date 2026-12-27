@@ -36,6 +36,7 @@ pub mod parquet_io;
 pub mod predictor;
 mod resolve;
 mod result_cache;
+mod simd;
 #[cfg(feature = "stage-trace")]
 #[doc(hidden)]
 pub mod stage_trace;
@@ -1376,6 +1377,12 @@ fn sanitize(input: &str) -> String {
 
 fn sanitize_into(input: &str, mut output: String) -> String {
     output.clear();
+    if let Ok(arr) = <&[u8; 17]>::try_from(input.as_bytes()) {
+        if crate::simd::is_clean_vin_ascii_17(arr) {
+            output.push_str(input);
+            return output;
+        }
+    }
     if input.is_ascii() {
         output.push_str(input.trim());
         output.make_ascii_uppercase();

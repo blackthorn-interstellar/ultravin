@@ -29,14 +29,122 @@ pub(crate) struct PatternIndex {
 }
 
 struct KeyGroup {
-    key: u32,
-    matcher: Option<Matcher>,
-    rows: Vec<u32>,
+    matcher: GroupMatcher,
+    rows: Box<[u32]>,
+}
+
+const _: () = assert!(std::mem::size_of::<KeyGroup>() <= 64);
+
+struct Bracket16Data {
+    pat: [u8; 16],
+    mask: [u8; 16],
+    any_mask: u16,
+    min_len: u8,
+    classes: Box<[(u8, ByteSet)]>,
+}
+
+enum GroupMatcher {
+    Plain16 {
+        pat: [u8; 16],
+        mask: [u8; 16],
+        min_len: u8,
+    },
+    PlainLong(u32),
+    Bracket16(Box<Bracket16Data>),
+    Sets(Box<[ByteSet]>),
+    Fallback(Option<Regex>),
+}
+
+impl GroupMatcher {
+    fn compile_plain(key: u32, bytes: &[u8]) -> Self {
+        if bytes.len() <= 16 {
+            let mut pat = [0u8; 16];
+            let mut mask = [0u8; 16];
+            for (i, &b) in bytes.iter().enumerate() {
+                if !matches!(b, b'*' | b'_') {
+                    pat[i] = b;
+                    mask[i] = 0xFF;
+                }
+            }
+            Self::Plain16 {
+                pat,
+                mask,
+                min_len: bytes.len() as u8,
+            }
+        } else {
+            Self::PlainLong(key)
+        }
+    }
+
+    fn compile_bracket(regex: &str) -> Self {
+        match parse_tokens(regex) {
+            Some(tokens) if tokens.len() <= 16 => {
+                let mut pat = [0u8; 16];
+                let mut mask = [0u8; 16];
+                let mut any_mask = 0u16;
+                let mut classes = Vec::new();
+                for (pos, token) in tokens.iter().enumerate() {
+                    match token {
+                        Token::Any => any_mask |= 1 << pos,
+                        Token::Lit(c) => {
+                            pat[pos] = *c;
+                            mask[pos] = 0xFF;
+                        }
+                        Token::Class(_) => {
+                            let set = token.byte_set();
+                            if set.iter().map(|w| w.count_ones()).sum::<u32>() == 1 {
+                                let word = set.iter().position(|&w| w != 0).unwrap();
+                                pat[pos] = (word * 64 + set[word].trailing_zeros() as usize) as u8;
+                                mask[pos] = 0xFF;
+                            } else {
+                                classes.push((pos as u8, set));
+                            }
+                        }
+                    }
+                }
+                Self::Bracket16(Box::new(Bracket16Data {
+                    pat,
+                    mask,
+                    any_mask,
+                    min_len: tokens.len() as u8,
+                    classes: classes.into_boxed_slice(),
+                }))
+            }
+            Some(tokens) => Self::Sets(tokens.iter().map(Token::byte_set).collect()),
+            None => Self::Fallback(Regex::new(regex).ok()),
+        }
+    }
+
+    #[inline]
+    fn is_match(&self, db: &Db, keys: &str, key_bytes: &[u8], key_vec: u128, nl_mask: u16) -> bool {
+        match self {
+            Self::Plain16 { pat, mask, min_len } => {
+                key_bytes.len() >= usize::from(*min_len)
+                    && ((key_vec ^ u128::from_ne_bytes(*pat)) & u128::from_ne_bytes(*mask)) == 0
+            }
+            Self::PlainLong(key) => like_match(key_bytes, db.s(*key).as_bytes()),
+            Self::Bracket16(b) => {
+                key_bytes.len() >= usize::from(b.min_len)
+                    && ((key_vec ^ u128::from_ne_bytes(b.pat)) & u128::from_ne_bytes(b.mask)) == 0
+                    && (nl_mask & b.any_mask) == 0
+                    && b.classes
+                        .iter()
+                        .all(|(pos, set)| set_contains(set, key_bytes[usize::from(*pos)]))
+            }
+            Self::Sets(sets) => {
+                if key_bytes.len() < sets.len() {
+                    return false;
+                }
+                sets.iter().zip(key_bytes).all(|(s, &c)| set_contains(s, c))
+            }
+            Self::Fallback(re) => re.as_ref().is_some_and(|r| r.is_match(keys)),
+        }
+    }
 }
 
 impl PatternIndex {
     pub(crate) fn build(db: &Db, start: u32, patterns: &[ArchivedPattern]) -> Self {
-        let mut groups: Vec<KeyGroup> = Vec::new();
+        let mut groups: Vec<(GroupMatcher, Vec<u32>)> = Vec::new();
         let mut by_key: IntMap<u64, usize> = IntMap::default();
         let eligible = db.pattern_element_ok();
         let mut formula_rows = Vec::new();
@@ -59,21 +167,43 @@ impl PatternIndex {
             let identity = u64::from(key) * 2 + u64::from(p.has_bracket);
             let group = *by_key.entry(identity).or_insert_with(|| {
                 let index = groups.len();
-                groups.push(KeyGroup {
-                    key,
-                    matcher: p.has_bracket.then(|| Matcher::compile(db.s(key))),
-                    rows: Vec::new(),
-                });
+                let matcher = if p.has_bracket {
+                    GroupMatcher::compile_bracket(db.s(key))
+                } else {
+                    GroupMatcher::compile_plain(key, db.s(key).as_bytes())
+                };
+                groups.push((matcher, Vec::new()));
                 index
             });
-            groups[group].rows.push(start + i as u32);
+            groups[group].1.push(start + i as u32);
         }
+        let groups: Vec<KeyGroup> = groups
+            .into_iter()
+            .map(|(matcher, rows)| KeyGroup {
+                matcher,
+                rows: rows.into_boxed_slice(),
+            })
+            .collect();
         let mut literals: IntMap<u32, Vec<u32>> = IntMap::default();
         let mut positions = Vec::new();
         let mut fallback = Vec::new();
         for (i, group) in groups.iter().enumerate() {
             let required: Vec<_> = match &group.matcher {
-                Some(Matcher::Sets(sets)) => sets
+                GroupMatcher::Plain16 { pat, mask, .. } => (0..14)
+                    .filter(|&pos| mask[pos] == 0xFF)
+                    .map(|pos| (pos, pat[pos]))
+                    .collect(),
+                GroupMatcher::PlainLong(key) => db
+                    .s(*key)
+                    .bytes()
+                    .enumerate()
+                    .filter(|(pos, b)| *pos < 14 && !matches!(b, b'*' | b'_'))
+                    .collect(),
+                GroupMatcher::Bracket16(b) => (0..14)
+                    .filter(|&pos| b.mask[pos] == 0xFF)
+                    .map(|pos| (pos, b.pat[pos]))
+                    .collect(),
+                GroupMatcher::Sets(sets) => sets
                     .iter()
                     .enumerate()
                     .filter_map(|(pos, set)| {
@@ -85,13 +215,7 @@ impl PatternIndex {
                     })
                     .filter(|(pos, _)| *pos < 14)
                     .collect(),
-                Some(Matcher::Fallback(_)) => Vec::new(),
-                None => db
-                    .s(group.key)
-                    .bytes()
-                    .enumerate()
-                    .filter(|(pos, b)| *pos < 14 && !matches!(b, b'*' | b'_'))
-                    .collect(),
+                GroupMatcher::Fallback(_) => Vec::new(),
             };
             // Two required bytes reject entire candidate buckets before matching.
             // A single-literal key repeats its position; other patterns fall back.
@@ -118,23 +242,28 @@ impl PatternIndex {
 
     pub(crate) fn hits_into(&self, db: &Db, keys: &str, hits: &mut Vec<u32>) {
         hits.clear();
+        let key_bytes = keys.as_bytes();
+        let copy_len = key_bytes.len().min(16);
+        let mut padded = [0u8; 16];
+        padded[..copy_len].copy_from_slice(&key_bytes[..copy_len]);
+        let key_vec = u128::from_ne_bytes(padded);
+        let nl_mask = crate::simd::newline_mask_16(&padded);
         let candidates = self
             .positions
             .iter()
             .filter_map(|&(first, last)| {
-                let a = *keys.as_bytes().get(first)?;
-                let b = *keys.as_bytes().get(last)?;
+                let a = *key_bytes.get(first)?;
+                let b = *key_bytes.get(last)?;
                 Some(self.literals.get(literal_pair(first, last, a, b)))
             })
             .flatten()
             .chain(&self.fallback);
         for &i in candidates {
             let group = &self.groups[i as usize];
-            let matched = match &group.matcher {
-                Some(matcher) => matcher.is_match(keys),
-                None => like_match(keys.as_bytes(), db.s(group.key).as_bytes()),
-            };
-            if matched {
+            if group
+                .matcher
+                .is_match(db, keys, key_bytes, key_vec, nl_mask)
+            {
                 hits.extend_from_slice(&group.rows);
             }
         }
@@ -146,7 +275,34 @@ impl PatternIndex {
         let mut positions = Vec::new();
         for group in &self.groups {
             match &group.matcher {
-                Some(Matcher::Sets(sets)) => {
+                GroupMatcher::Plain16 { mask, .. } => {
+                    for (pos, &m) in mask.iter().enumerate() {
+                        if m == 0xFF {
+                            positions.push(pos);
+                        }
+                    }
+                }
+                GroupMatcher::PlainLong(key) => {
+                    positions.extend(db.s(*key).bytes().enumerate().filter_map(
+                        |(position, byte)| (!matches!(byte, b'*' | b'_')).then_some(position),
+                    ));
+                }
+                GroupMatcher::Bracket16(b) => {
+                    for (pos, &m) in b.mask.iter().enumerate() {
+                        if m == 0xFF {
+                            positions.push(pos);
+                        }
+                    }
+                    for (pos, set) in &*b.classes {
+                        let accepts_every_corpus_byte = (0..=u8::MAX)
+                            .filter(|&byte| byte != b'\n')
+                            .all(|byte| set_contains(set, byte));
+                        if !accepts_every_corpus_byte {
+                            positions.push(usize::from(*pos));
+                        }
+                    }
+                }
+                GroupMatcher::Sets(sets) => {
                     for (position, set) in sets.iter().enumerate() {
                         let accepts_every_corpus_byte = (0..=u8::MAX)
                             .filter(|&byte| byte != b'\n')
@@ -156,10 +312,7 @@ impl PatternIndex {
                         }
                     }
                 }
-                Some(Matcher::Fallback(_)) => full = true,
-                None => positions.extend(db.s(group.key).bytes().enumerate().filter_map(
-                    |(position, byte)| (!matches!(byte, b'*' | b'_')).then_some(position),
-                )),
+                GroupMatcher::Fallback(_) => full = true,
             }
         }
         positions.sort_unstable();
@@ -315,12 +468,14 @@ fn set_contains(set: &ByteSet, b: u8) -> bool {
 /// A compiled bracket matcher: the fast fixed-length-prefix token path, or the
 /// real `regex` engine for anything the parser doesn't fully recognise (`None`
 /// preserves the old "compile error => never match" behaviour).
+#[cfg(test)]
 enum Matcher {
     /// One allowed-byte set per key position, in one contiguous allocation.
     Sets(Box<[ByteSet]>),
     Fallback(Option<Regex>),
 }
 
+#[cfg(test)]
 impl Matcher {
     fn compile(regex: &str) -> Matcher {
         match parse_tokens(regex) {

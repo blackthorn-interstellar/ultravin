@@ -130,6 +130,16 @@ fn check_digit_kernel(vin: &str, rule: PosRule) -> Option<char> {
     if pos3 != b'9' && (!b[13].is_ascii_digit() || numeric13 && !b[12].is_ascii_digit()) {
         return Some('?');
     }
+    if let Ok(b_arr) = <&[u8; 17]>::try_from(b) {
+        if let Some(sum) = crate::simd::vin_weighted_sum_17(b_arr) {
+            let r = sum % 11;
+            return Some(if r == 10 {
+                'X'
+            } else {
+                (b'0' + r as u8) as char
+            });
+        }
+    }
     let sum: i16 = b
         .iter()
         .enumerate()

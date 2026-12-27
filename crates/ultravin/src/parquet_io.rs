@@ -1379,6 +1379,20 @@ impl TextLines {
         let mut count = 0usize;
         while count < rows {
             let rest = &self.buf[self.pos..];
+            if rest.len() >= 18 && rest[17] == b'\n' {
+                let line = <&[u8; 17]>::try_from(&rest[..17]).expect("17 bytes");
+                if crate::simd::is_clean_text_line_17(line) {
+                    values.extend_from_slice(line);
+                    let next_off = i32::try_from(values.len()).map_err(|_| {
+                        ParquetError::Io("a text chunk exceeded 2 GiB of VIN bytes".to_string())
+                    })?;
+                    offsets.push(next_off);
+                    count += 1;
+                    self.line += 1;
+                    self.pos += 18;
+                    continue;
+                }
+            }
             let end = match memchr::memchr(b'\n', rest) {
                 Some(end) => end,
                 None if self.eof && rest.is_empty() => break,

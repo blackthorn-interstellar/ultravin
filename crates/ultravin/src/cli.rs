@@ -475,9 +475,7 @@ impl<'a> Rows<'a> {
                         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
                         // Only take the fast path for non-empty plain VIN lines
                         // (printable ASCII, no whitespace, no comma, no lone `\r`).
-                        if line.is_empty()
-                            || line.iter().any(|&b| b <= 0x20 || b >= 0x7F || b == b',')
-                        {
+                        if !crate::simd::is_plain_cli_vin(line) {
                             break;
                         }
                         // SAFETY: every byte in `line` is in `0x21..=0x7E` (valid ASCII UTF-8).

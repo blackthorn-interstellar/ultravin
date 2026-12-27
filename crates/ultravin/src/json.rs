@@ -85,26 +85,13 @@ fn write_i32_slice(out: &mut Vec<u8>, values: &[i32]) {
 /// eight bytes at a time, then copy ordinary UTF-8 strings directly. The general
 /// serializer remains responsible for escaping whenever one of those bytes occurs.
 fn string(out: &mut Vec<u8>, text: &str) {
-    let (words, tail) = text.as_bytes().as_chunks::<8>();
-    let escape = words
-        .iter()
-        .any(|word| needs_escape(u64::from_ne_bytes(*word)))
-        || tail.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\');
-    if escape {
+    if crate::simd::needs_json_escape(text.as_bytes()) {
         value(out, text);
     } else {
         out.push(b'"');
         out.extend_from_slice(text.as_bytes());
         out.push(b'"');
     }
-}
-
-fn needs_escape(word: u64) -> bool {
-    let zero =
-        |word: u64| word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 != 0;
-    zero(word & 0xe0e0_e0e0_e0e0_e0e0)
-        || zero(word ^ 0x2222_2222_2222_2222)
-        || zero(word ^ 0x5c5c_5c5c_5c5c_5c5c)
 }
 
 impl ElementJson {
@@ -416,16 +403,7 @@ enum Vin {
 impl Vin {
     fn new(vin: &str) -> Self {
         let bytes = vin.as_bytes();
-        let (words, tail) = bytes.as_chunks::<8>();
-        let clean = bytes.len() <= 27
-            && !words.iter().any(|w| {
-                let word = u64::from_ne_bytes(*w);
-                (word & 0x8080_8080_8080_8080) != 0 || needs_escape(word)
-            })
-            && !tail
-                .iter()
-                .any(|&b| !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\');
-        if clean {
+        if bytes.len() <= 27 && crate::simd::is_clean_json_ascii(bytes) {
             let mut short = [0u8; 36];
             short[..7].copy_from_slice(VIN_KEY);
             short[7] = b'"';
@@ -814,27 +792,7 @@ pub enum JsonEncoding {
 /// Classify a valid UTF-8 byte slice: `0` = ASCII (`<= 0x7F`), `1` = Latin-1
 /// (`<= 0xFF`), `2` = contains code points `> 0xFF`.
 pub(crate) fn classify_utf8(bytes: &[u8]) -> u8 {
-    let mut kind = 0u8;
-    let (words, tail) = bytes.as_chunks::<8>();
-    for w in words {
-        if (u64::from_ne_bytes(*w) & 0x8080_8080_8080_8080) != 0 {
-            for &b in w {
-                if b >= 0xC4 {
-                    return 2;
-                }
-            }
-            kind = 1;
-        }
-    }
-    for &b in tail {
-        if b >= 0xC4 {
-            return 2;
-        }
-        if b >= 0x80 {
-            kind = 1;
-        }
-    }
-    kind
+    crate::simd::classify_utf8(bytes)
 }
 
 /// Transcode valid UTF-8 whose code points are all `<= 0xFF` into Latin-1 bytes
@@ -903,17 +861,7 @@ fn transcode_latin1_slice(bytes: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
     let mut run_start = 0;
     while i < bytes.len() {
-        // Fast-skip 8 ASCII bytes at a time.
-        while i + 8 <= bytes.len() {
-            let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-            if (word & 0x8080_8080_8080_8080) != 0 {
-                break;
-            }
-            i += 8;
-        }
-        while i < bytes.len() && bytes[i] < 0x80 {
-            i += 1;
-        }
+        i += crate::simd::first_non_ascii(&bytes[i..]);
         if i > run_start {
             out.extend_from_slice(&bytes[run_start..i]);
         }
@@ -1099,7 +1047,7 @@ mod tests {
             word ^= word >> 7;
             word ^= word << 17;
             assert_eq!(
-                needs_escape(word),
+                crate::simd::needs_escape_word(word),
                 word.to_ne_bytes()
                     .iter()
                     .any(|&b| b < 0x20 || b == b'"' || b == b'\\')

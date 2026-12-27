@@ -689,14 +689,15 @@ impl<'v> BatchKeys<'v> {
     fn key(&mut self, row: usize) -> Option<crate::result_cache::Key> {
         let raw = self.vins[row];
         let year = crate::year_at(self.years, row);
-        // Fast path: 17-byte printable non-lowercase ASCII needs no sanitization copy.
-        if raw.len() == 17
-            && raw
-                .bytes()
-                .all(|b| b > 0x20 && b < 0x7F && !b.is_ascii_lowercase())
-        {
-            let key = self.keys.key(self.db, raw, year)?;
-            return (!self.db.vinexception_checkdigit(raw)).then_some(key);
+        if let Ok(raw_arr) = <&[u8; 17]>::try_from(raw.as_bytes()) {
+            // `Keys::key` accepts only uppercase valid VIN ASCII, for which
+            // `sanitize_into` is a no-op.
+            if let Some(key) = self.keys.key(self.db, raw, year) {
+                return (!self.db.vinexception_checkdigit(raw)).then_some(key);
+            }
+            if crate::simd::is_clean_vin_ascii_17(raw_arr) {
+                return None;
+            }
         }
         self.vin = crate::sanitize_into(raw, std::mem::take(&mut self.vin));
         let key = self.keys.key(self.db, &self.vin, year)?;
@@ -1040,10 +1041,7 @@ impl Runs {
                 let vlen = hi - lo;
                 let count = n as usize;
                 if vlen == 0 {
-                    let end = v_pos as i32;
-                    for i in 0..count {
-                        *e_base.add(e_pos + i) = end;
-                    }
+                    crate::simd::fill_linear_i32(e_base.add(e_pos), v_pos as i32, 0, count);
                     e_pos += count;
                     continue;
                 }
@@ -1056,23 +1054,13 @@ impl Runs {
                 } else {
                     let dst = v_base.add(v_pos);
                     let full = vlen * count;
-                    if vlen == 1 {
-                        std::ptr::write_bytes(dst, *src, count);
-                    } else {
-                        std::ptr::copy_nonoverlapping(src, dst, vlen);
-                        let mut copied = vlen;
-                        while copied < full {
-                            let chunk = copied.min(full - copied);
-                            std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
-                            copied += chunk;
-                        }
-                    }
-                    let mut end = v_pos as i32;
-                    let step = vlen as i32;
-                    for i in 0..count {
-                        end += step;
-                        *e_base.add(e_pos + i) = end;
-                    }
+                    crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
+                    crate::simd::fill_linear_i32(
+                        e_base.add(e_pos),
+                        v_pos as i32,
+                        vlen as i32,
+                        count,
+                    );
                     v_pos += full;
                     e_pos += count;
                 }
@@ -1117,8 +1105,8 @@ fn set_bits(buf: &mut [u8], mut bit: usize, mut count: usize) {
     }
 }
 
-/// Append `count` copies of `value` to `values` via doubling copies into the
-/// pre-reserved spare capacity.
+/// Append `count` copies of `value` to `values` using SIMD tiling for short
+/// values and doubling copies for large fills.
 #[inline]
 fn fill_repeated_bytes(values: &mut Vec<u8>, value: &[u8], count: usize) {
     let vlen = value.len();
@@ -1129,21 +1117,10 @@ fn fill_repeated_bytes(values: &mut Vec<u8>, value: &[u8], count: usize) {
     values.reserve(full);
     let old_len = values.len();
     // SAFETY: `reserve(full)` guarantees `old_len + full <= values.capacity()`,
-    // and each doubling copy uses non-overlapping ranges `[base, base+chunk)`
-    // and `[base+copied, base+copied+chunk)` since `chunk <= copied`.
+    // `vlen > 0`, `count > 0`, and `value` does not overlap `values`.
     unsafe {
         let base = values.as_mut_ptr().add(old_len);
-        if vlen == 1 {
-            std::ptr::write_bytes(base, value[0], count);
-        } else {
-            std::ptr::copy_nonoverlapping(value.as_ptr(), base, vlen);
-            let mut copied = vlen;
-            while copied < full {
-                let chunk = copied.min(full - copied);
-                std::ptr::copy_nonoverlapping(base, base.add(copied), chunk);
-                copied += chunk;
-            }
-        }
+        crate::simd::fill_repeated_bytes_raw(base, value.as_ptr(), vlen, count);
         values.set_len(old_len + full);
     }
 }
@@ -1154,14 +1131,11 @@ fn fill_repeated_bytes(values: &mut Vec<u8>, value: &[u8], count: usize) {
 fn fill_linear_offsets(ends: &mut Vec<i32>, start: i32, step: i32, count: usize) {
     let old_len = ends.len();
     debug_assert!(ends.capacity() - old_len >= count);
-    let spare = &mut ends.spare_capacity_mut()[..count];
-    let mut end = start;
-    for slot in spare {
-        end += step;
-        slot.write(end);
+    // SAFETY: caller reserved at least `count` elements past `old_len`.
+    unsafe {
+        crate::simd::fill_linear_i32(ends.as_mut_ptr().add(old_len), start, step, count);
+        ends.set_len(old_len + count);
     }
-    // SAFETY: all `count` slots in `spare` were just initialized.
-    unsafe { ends.set_len(old_len + count) };
 }
 
 /// Shared zero buffers for all-null columns of one gathered batch.
