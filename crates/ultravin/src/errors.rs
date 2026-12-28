@@ -133,6 +133,22 @@ fn class_my(c: u8) -> bool {
     is_my_char(c)
 }
 
+const VALIDCHARS: &str = "ABCDEFGHJKLMNPRSTUVWXYZ0123456789";
+
+const fn ascii_mask(chars: &str) -> u128 {
+    let bytes = chars.as_bytes();
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < bytes.len() {
+        mask |= 1u128 << bytes[i];
+        i += 1;
+    }
+    mask
+}
+
+const VALIDCHARS_MASK: u128 = ascii_mask(VALIDCHARS);
+const DIGITS_MASK: u128 = ascii_mask("0123456789");
+
 /// Port of `vpic.fValidCharsInRegEx`: the set of `validchars` that match a
 /// bracket pattern. No `-`/`^` means a literal char list (brackets stripped).
 fn valid_chars_in_regex(s: &str) -> String {
@@ -140,7 +156,15 @@ fn valid_chars_in_regex(s: &str) -> String {
     if !up.contains('-') && !up.contains('^') {
         return up.replace([']', '['], "");
     }
-    const VALIDCHARS: &str = "ABCDEFGHJKLMNPRSTUVWXYZ0123456789";
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'[') && bytes.last() == Some(&b']') && bytes.len() >= 2 {
+        if let Some(mask) = range_class_mask(&bytes[1..bytes.len() - 1]) {
+            return VALIDCHARS
+                .chars()
+                .filter(|&c| ((mask >> (c as u32)) & 1) != 0)
+                .collect();
+        }
+    }
     let pattern = format!("^{up}$");
     match regex::Regex::new(&pattern) {
         Ok(re) => VALIDCHARS
@@ -348,6 +372,82 @@ pub fn recompute_valid_chars(db: &Db, wmi: &str, year: i32) -> BTreeMap<i32, BTr
     map
 }
 
+/// Fold one pattern key directly into `map` without allocating per-key strings
+/// or compiling regexes for standard alphanumeric bracket ranges.
+fn add_key_to_charset(key: &str, map: &mut [ValidChars; 11], any: &mut bool) {
+    if !key.is_ascii() {
+        for (kpos, c) in valid_chars_in_key(key) {
+            *any = true;
+            if let Some(chars) = map.get_mut((kpos - 1) as usize) {
+                chars.insert(c);
+            }
+        }
+        return;
+    }
+    let bytes = key.as_bytes();
+    let mut i = 0usize;
+    let mut ind = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let Some(rel) = memchr::memchr(b']', &bytes[i + 1..]) else {
+                break;
+            };
+            let open = i;
+            let close = i + 1 + rel;
+            let body = &bytes[open + 1..close];
+            ind += 1;
+            i = close + 1;
+            if !body.contains(&b'-') && !body.contains(&b'^') {
+                for &b in body {
+                    let u = b.to_ascii_uppercase();
+                    if !matches!(u, b'[' | b']' | b'*' | b'|') {
+                        *any = true;
+                        if ind <= 11 {
+                            map[ind - 1].ascii |= 1u128 << u;
+                        }
+                    }
+                }
+            } else if let Some(mask) = range_class_mask(body) {
+                let m = mask & VALIDCHARS_MASK;
+                if m != 0 {
+                    *any = true;
+                    if ind <= 11 {
+                        map[ind - 1].ascii |= m;
+                    }
+                }
+            } else {
+                for c in valid_chars_in_regex(&key[open..=close]).chars() {
+                    if c != '*' && c != '|' {
+                        *any = true;
+                        if ind <= 11 {
+                            map[ind - 1].insert(c);
+                        }
+                    }
+                }
+            }
+        } else {
+            let b = bytes[i];
+            i += 1;
+            ind += 1;
+            match b {
+                b'#' => {
+                    *any = true;
+                    if ind <= 11 {
+                        map[ind - 1].ascii |= DIGITS_MASK;
+                    }
+                }
+                b'*' => {}
+                _ => {
+                    *any = true;
+                    if ind <= 11 {
+                        map[ind - 1].ascii |= 1u128 << b;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Port of `vpic.fExtractValidCharsPerWmiYear`, byte-equal to that function:
 /// VIN-position -> allowed chars, where the VIN position is the key index + 3.
 /// Empty when `model_year` is `None`. The stored proc prefers the derived
@@ -357,11 +457,22 @@ pub fn recompute_valid_chars(db: &Db, wmi: &str, year: i32) -> BTreeMap<i32, BTr
 fn build_charset(db: &Db, wmi: &str, year: i32) -> Option<Charset> {
     let mut map: [ValidChars; 11] = std::array::from_fn(|_| ValidChars::default());
     let mut any = false;
-    for key in &charset_keys(db, wmi, year) {
-        for (kpos, c) in valid_chars_in_key(key) {
-            any = true;
-            if let Some(chars) = map.get_mut((kpos - 1) as usize) {
-                chars.insert(c);
+    let mut seen_schemas = crate::hash::IntSet::default();
+    let mut seen_keys = crate::hash::IntSet::default();
+    for wmiid in db.wmi_ids_for_str(wmi) {
+        for wvs in db.wmi_vinschema_for(wmiid) {
+            if year < wvs.yearfrom.to_native() || year > wvs.yearto_or(2999) {
+                continue;
+            }
+            let sid = wvs.vinschemaid.to_native();
+            if !seen_schemas.insert(sid) {
+                continue;
+            }
+            for p in db.patterns_for(sid) {
+                let key_id = p.keys.to_native();
+                if seen_keys.insert(key_id) {
+                    add_key_to_charset(db.s(key_id), &mut map, &mut any);
+                }
             }
         }
     }
@@ -662,8 +773,8 @@ fn class_allows(body: &str, c: char) -> bool {
 /// The `-` classes the archive holds: single alphanumerics or ascending `X-Y`
 /// ranges. `None` for any other shape (a `^`, a stray `-`, punctuation), which
 /// keeps the regex.
-fn range_class_allows(mut items: &[u8], c: u8) -> Option<bool> {
-    let mut hit = false;
+fn range_class_mask(mut items: &[u8]) -> Option<u128> {
+    let mut mask = 0u128;
     while let [lo, rest @ ..] = items {
         let (hi, rest) = match rest {
             [b'-', hi, rest @ ..] => (hi, rest),
@@ -673,10 +784,14 @@ fn range_class_allows(mut items: &[u8], c: u8) -> Option<bool> {
         if !lo.is_ascii_alphanumeric() || !hi.is_ascii_alphanumeric() || lo > hi {
             return None;
         }
-        hit |= (lo..=hi).contains(&c);
+        mask |= ((1u128 << (hi - lo + 1)) - 1) << lo;
         items = rest;
     }
-    Some(hit)
+    Some(mask)
+}
+
+fn range_class_allows(items: &[u8], c: u8) -> Option<bool> {
+    range_class_mask(items).map(|mask| (mask >> c) & 1 != 0)
 }
 
 /// The VIN positions E6 reports as unused, in report order.
@@ -1465,6 +1580,90 @@ mod malformed_class_tests {
 
     /// A well-formed class from the same WMI's other schema (28060) is unaffected
     /// — this deviation is one malformed datum, not a change of rule.
+    #[test]
+    fn valid_chars_in_regex_fast_path_matches_regex_over_archive_and_edge_cases() {
+        fn reference(s: &str) -> String {
+            let up = s.to_ascii_uppercase();
+            if !up.contains('-') && !up.contains('^') {
+                return up.replace([']', '['], "");
+            }
+            let pattern = format!("^{up}$");
+            match regex::Regex::new(&pattern) {
+                Ok(re) => VALIDCHARS
+                    .chars()
+                    .filter(|c| re.is_match(&c.to_string()))
+                    .collect(),
+                Err(_) => String::new(),
+            }
+        }
+
+        let mut classes: BTreeSet<String> = [
+            "[1-A-JT]", "[^A-C]", "[C-A]", "[a-c]", "[0-Z]", "[-A]", "[A-]", "[^]", "[]", "[AA]",
+            "[é]", "[*|#]",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        if let Some(db) = Db::try_embedded() {
+            for p in db.patterns() {
+                let key = db.s(p.keys.to_native());
+                let mut rest = key;
+                while let Some(open) = rest.find('[') {
+                    let after = &rest[open..];
+                    let Some(end) = after.find(']') else { break };
+                    classes.insert(after[..=end].to_owned());
+                    rest = &after[end + 1..];
+                }
+            }
+        }
+        for cls in classes {
+            assert_eq!(valid_chars_in_regex(&cls), reference(&cls), "{cls:?}");
+        }
+    }
+
+    #[test]
+    fn build_charset_matches_reference_across_real_wmis() {
+        let Some(db) = Db::try_embedded() else { return };
+        let reference = |wmi: &str, year: i32| -> Option<Charset> {
+            let mut map: [ValidChars; 11] = std::array::from_fn(|_| ValidChars::default());
+            let mut any = false;
+            for key in &charset_keys(db, wmi, year) {
+                for (kpos, c) in valid_chars_in_key(key) {
+                    any = true;
+                    if let Some(chars) = map.get_mut((kpos - 1) as usize) {
+                        chars.insert(c);
+                    }
+                }
+            }
+            any.then(|| Charset::freeze(map))
+        };
+        let mut wmis: Vec<String> = ["1HG", "1FT", "5UX", "WBA", "KMH", "7T0"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        wmis.extend(
+            db.wmis()
+                .iter()
+                .map(|r| db.s(r.wmi.to_native()))
+                .filter(|w| w.len() == 6)
+                .take(5)
+                .map(String::from),
+        );
+        for wmi in wmis {
+            for year in [1995, 2003, 2015, 2024] {
+                let actual = build_charset(db, &wmi, year);
+                let expected = reference(&wmi, year);
+                assert_eq!(actual.is_some(), expected.is_some(), "{wmi} {year}");
+                if let (Some(a), Some(e)) = (actual, expected) {
+                    for i in 0..11 {
+                        assert_eq!(a.is_empty(i), e.is_empty(i), "{wmi} {year} {i}");
+                        assert_eq!(a.rendered(i), e.rendered(i), "{wmi} {year} {i}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_well_formed_class_is_unchanged() {
         let got = valid_chars_in_key("*[ZAGR1]");
