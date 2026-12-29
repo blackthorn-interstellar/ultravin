@@ -1,16 +1,20 @@
 # ultravin benchmarks
 
-The README uses the [November 29 disk-to-disk
-headline](#headline-disk-to-disk-november-29-2026):
-**8,352,664 VIN/s on eight workers**, **5,964,441 on four** and **2,228,699 on
-one** over New York's sorted registrations, and 1,245,910, 820,746 and 231,148
+The README uses the [December 28 disk-to-disk
+headline](#headline-disk-to-disk-december-28-2026):
+**10,771,473 VIN/s on eight workers**, **7,911,694 on four** and **3,020,351 on
+one** over New York's sorted registrations, and 1,389,142, 907,828 and 251,617
 over twenty million random synthetic VINs. Unlike the earliest headlines, these
 time a whole job a customer can run, file in to file out; the earlier ones timed
 the Rust batch call and discarded its results. [By
-output](#by-output-november-29-2026) compares every output path
+output](#by-output-december-28-2026) compares every output path
 the same way.
 
-The previous headline was the [September 25 benchmark at commit
+The previous headline was the [November 29 disk-to-disk
+benchmark](#headline-disk-to-disk-november-29-2026):
+8,352,664 VIN/s on eight workers, 5,964,441 on four, and 2,228,699 on one over
+New York's sorted registrations, and 1,245,910, 820,746, and 231,148 over twenty
+million random synthetic VINs. Before that was the [September 25 benchmark at commit
 `56cf2e9`](#headline-throughput-september-25-2026-commit-56cf2e9):
 **1,439,568 VIN/s on twelve workers**, **891,536 VIN/s on four**, and
 **226,265 VIN/s on one**, all with automatic batching over twenty million unique
@@ -52,6 +56,74 @@ The [shipped predictor](BATCH_PREDICTOR.md) adds worker-count and single-core
 calibration, batch-size and memory heatmaps, and a separate validation of the
 current automatic defaults at 4, 8, and 12 workers.
 The comparison tables below preserve their dated measurement sessions.
+
+## Headline: disk to disk (December 28, 2026)
+
+`ultravin decode-compact SRC DST_DIR` from a release wheel built at commit
+`052668c`: read a Parquet file of VINs, write `vins.parquet` and
+`vehicles.parquet`. Each figure is rows divided by the wall time of a fresh CLI
+process, startup included, over the full corpus (Apple M2 Max, eight
+performance + four efficiency cores). The ratio is against NHTSA MSSQL
+`spVinDecode` at 22.5 VIN/s.
+
+| corpus | workers | VIN/s | vs NHTSA MSSQL | timed s | peak RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| sorted New York, 11,926,226 | 1 | 3,020,351 | 134,238× | 3.95 | 542 |
+| sorted New York, 11,926,226 | 4 | 7,911,694 | 351,631× | 1.51 | 617 |
+| sorted New York, 11,926,226 | 8 | 10,771,473 | 478,732× | 1.11 | 691 |
+| sorted New York, 11,926,226 | 12 | 10,690,778 | 475,146× | 1.12 | 826 |
+| random synthetic, 20,000,000 | 1 | 251,617 | 11,183× | 79.49 | 714 |
+| random synthetic, 20,000,000 | 4 | 907,828 | 40,348× | 22.03 | 815 |
+| random synthetic, 20,000,000 | 8 | 1,389,142 | 61,740× | 14.40 | 935 |
+| random synthetic, 20,000,000 | 12 | 1,351,212 | 60,054× | 14.80 | 1,100 |
+
+Raw records are in
+[`scripts/bench/headline_2026_12_28.json`](../scripts/bench/headline_2026_12_28.json)
+(and summary figures in [`scripts/bench/results.json`](../scripts/bench/results.json)).
+
+## By output (December 28, 2026)
+
+Every public output path over the full 11,926,226 sorted New York VINs
+(`target/bench/ny/ny-corpus-sorted.txt`), each cell in a fresh process, one
+untimed warm-up chunk then a single timed pass stopping between chunks once
+60 seconds have elapsed or when the corpus runs out. Fast paths finish all
+11,926,226 VINs well inside 60 seconds; slower paths stop after 60 seconds. Raw
+records are in
+[`scripts/bench/api_compare_2026_12_28.json`](../scripts/bench/api_compare_2026_12_28.json),
+which also holds the stream with its results discarded (3,526,423, 8,602,606
+and 13,116,447 VIN/s at 1, 4 and 8 cores), `Rust decode_batch_jsonl_at`
+(2,344,866, 5,886,838 and 7,950,252 VIN/s), and `Rust decode_parquet_to_file`
+(744,336, 2,282,532 and 3,505,323 VIN/s).
+
+| output | 1 core | 4 cores | 8 cores | rows (8c) | timed s (8c) | peak RSS (8c) |
+|---|---:|---:|---:|---:|---:|---:|
+| Rust `ArrowDecoder::decode_batch` — all columns in memory | 2,898,005 | 8,247,756 | 11,808,893 | 11,926,226 | 1.01 | 1.7 GB |
+| `ultravin decode-compact` — `vins.parquet` + `vehicles.parquet` on disk | 2,912,154 | 7,990,278 | 10,464,987 | 11,926,226 | 1.14 | 0.7 GB |
+| Rust `decode_batch_json_at`, flat — one JSON string | 2,326,271 | 5,709,452 | 8,021,031 | 11,926,226 | 1.49 | 2.4 GB |
+| Python `decode_stream` — Arrow batches into pyarrow | 2,876,617 | 4,943,922 | 5,652,715 | 11,926,226 | 2.11 | 0.4 GB |
+| `ultravin decode-parquet` — one wide Parquet file on disk | 702,575 | 1,966,651 | 2,730,486 | 11,926,226 | 4.37 | 0.4 GB |
+| Python `decode_batch_json` — one JSON string | 954,178 | 1,623,294 | 1,799,929 | 11,926,226 | 6.63 | 11.8 GB |
+| Rust `decode_batch_json_at`, full — one JSON string | 498,784 | 1,163,330 | 1,518,360 | 11,926,226 | 7.85 | 7.3 GB |
+| Python `decode_batch` — a dict per VIN | 844,342 | 976,412 | 982,021 | 11,926,226 | 12.14 | 1.5 GB |
+| Rust `decode_batch_flat_at` — flat results, every field read | 489,976 | 837,775 | 951,206 | 11,926,226 | 12.54 | 2.0 GB |
+| `ultravin decode-batch --jsonl` — JSON lines on disk | 326,071 | 548,664 | 799,525 | 11,926,226 | 14.92 | 0.4 GB |
+| Rust `decode_batch_stream_at` — full results, every field read on the calling thread | 687,345 | 747,697 | 755,374 | 11,926,226 | 15.79 | 1.2 GB |
+| Rust `decode_batch_at` — full results, every field read | 592,148 | 671,717 | 695,026 | 11,926,226 | 17.16 | 2.0 GB |
+| Python `decode_batch(full=True)` — a dict per VIN with every element | 102,262 | 103,009 | 102,180 | 6,140,000 | 60.09 | 2.1 GB |
+
+Notes on memory and measurement:
+
+- `py-stream-arrow` and `py-json-flat` (1, 4, and 8 cores) were re-run in an
+  isolated wave after the 12 GB `py-json-flat` run triggered transient memory
+  reclaim pressure on the immediately following `py-stream-arrow` 8-core cell;
+  checksums matched across runs.
+- `cli-decode-batch --jsonl` writes 28.2 GB to disk and is SSD write-bandwidth
+  bound (~1.9 GB/s in this session vs ~2.8 GB/s SLC-cached on November 29); the
+  in-memory `Rust decode_batch_jsonl_at` encoder improved +31.7% (6.03M → 7.95M
+  VIN/s at 8 cores).
+- In-memory driver cells preload the full 11.9M-VIN input file before timing
+  (~0.5 GB in Rust `Vec<String>`, ~1.1 GB as a Python `list[str]`), which adds to
+  reported `peak RSS`. Streaming Parquet and CLI paths stay at 0.4–0.7 GB.
 
 ## Headline: disk to disk (November 29, 2026)
 

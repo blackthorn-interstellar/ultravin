@@ -33,6 +33,7 @@ identified as such.
 - [November 15: the JSONL writer writes each vehicle once per batch](#november-15-the-jsonl-writer-writes-each-vehicle-once-per-batch)
 - [November 28: by-output sweep across Arrow, Parquet, JSON, CLI, and Python](#november-28-by-output-sweep-across-arrow-parquet-json-cli-and-python)
 - [November 29: eliminate pattern-lookup contention, lazy Arrow builders, parallel concat, and async Parquet writes](#november-29-eliminate-pattern-lookup-contention-lazy-arrow-builders-parallel-concat-and-async-parquet-writes)
+- [December 27–28: SIMD kernels, regex-free error charsets, Arrow/JSON/cache-key/matcher/projection optimizations](#december-2728-simd-kernels-regex-free-error-charsets-arrowjsoncache-keymatcherprojection-optimizations)
 - [Experiments we rejected or replaced](#experiments-we-rejected-or-replaced)
 - [SQL oracle and development resources](#sql-oracle-and-development-resources)
 - [Correctness and measurement rules](#correctness-and-measurement-rules)
@@ -2055,6 +2056,59 @@ paired this build with the previous decoder: 1.12–1.30× fewer cycles per VIN.
   | `cli-decode-compact` | 8,159k → 7,656k (8.25M warm) | 2,196k → **2,237k** (+2%) | 964k → **1,034k** (+7%) |
   | `py-json-flat` | 1,745k → 1,524k (1.72M warm) | 1,024k → 1,027k | 592k → **661k** (+12%) |
   | `rust-native-discard` | 8,792k → **9,070k** (+3%) | 2,512k → **2,575k** (+3%) | 1,616k → 1,617k |
+
+## December 27–28: SIMD kernels, regex-free error charsets, Arrow/JSON/cache-key/matcher/projection optimizations
+
+Four rounds stacked on `a268886`, each validated with `make check`,
+`make coverage`, `make answerkey-verify` (1,821,719 frozen answers), and
+interleaved ABBAAB paired benchmarks (3 pairs per cell on 11.9M `ny-sorted` and
+2M `synthetic`):
+
+1. **`b927965` — cross-platform pure-Rust SIMD kernels** (`crates/ultravin/src/simd.rs`):
+   NEON / SSE2+SSSE3+AVX2 / scalar kernels for VIN check-digit validation,
+   matcher newline masks, JSON escaping/ASCII classification, and Arrow gather
+   byte tiling & linear offset fills. All 12 ABBAAB cells improved (+0.5% to +6.0%).
+2. **`72c5b90` — regex-free error charset parsing** (`crates/ultravin/src/errors.rs`):
+   replaced runtime `regex::Regex::new` compilation and `BTreeSet<String>`
+   allocation in `build_charset` / `valid_chars_in_regex` with direct bracket
+   range bitmask parsing. Eliminated `regex_automata` from hot profiles (+3.3%
+   to +33.7% across cells).
+3. **`2d5f268` — Arrow defaults, in-place scrubbing, shared drop, ASCII error path**:
+   reused chunk-local `DecodeWorkspace` and read prebuilt `default_records()`
+   directly in `ids.rs::decode_chunks_at` (skipping `materialize_defaults()` and
+   double scrubbing), added `SharedElements` fast drop on cache eviction, added
+   `#[cold] scrub_owned` + `scrub_value_in_place`, and added an ASCII fast path
+   in `VinChars::new` (+5.3% to +22.9% on Arrow, 12/12 ABBAAB cells positive).
+4. **`052668c` — Arrow gather, cache keys, matcher, flat JSON, and projection**:
+   - Inline `simd::copy_short_nonoverlapping` (<= 32 bytes), `RawStringColumn`
+     (pre-sized bytes, lazy zeroed null bitmap, `fill_linear_offsets` for gaps),
+     and fused validity-bitmap writes in `Runs::strings`.
+   - `Db::wmi_has_vinexception_17` 3-byte prefix `IntSet` packed into bit `0x80`
+     of `result_cache::Keys::depths`, 1-slot `last_wmi` memo, and branchless
+     8-byte SWAR serial masking directly into `Key([w0, w1, w2])`.
+   - Compact `PatternIndex::positions` (`Box<[(u8, u8)]>`) and
+     `LiteralTable::slots` (`Box<[(u32, u16, u16)]>`), inline `<= 4` hit pushes,
+     and conditional `matched_patterns` sorting.
+   - Pre-escaped `ElementJson::flat_not_applicable`, single-reserve `json::string`,
+     and move-instead-of-clone in `json::Rows::of` when slack is low.
+   - SoA `DefaultGroup` and stack rank-bitmap iteration directly inside
+     `project_into` (skipping `ProjectionOrderScratch` TLS on non-repeating VINs).
+   - 12/12 ABBAAB cells improved over `2d5f268` (+1.1% to +15.1%); cumulative
+     throughput vs `a268886` rose **+15.9% to +56.2%**.
+
+- **Rejected after ABBAAB benchmarking (reverted):**
+  - `result_cache::Worker::last` (`Arc<Entry>` cache): **-11.2%** on 8-core
+    `ny-11.9m native-discard` due to `Arc` refcount cache-line bouncing across
+    8 cores (breaking `arc_swap`'s zero-shared-write hit path).
+  - `impl Drop for Elements`, `ElementIndex` `[u16; 256]`, `simd::has_line_control`
+    `<16B` branch, `PatternScan` extra `raw_hits` copy, element-196 `.rev().find`,
+    and `project_into` `reserve`: **-1.1% to -3.1%** on cache-hit/short-string paths.
+- **Full suite (`headline_2026_12_28.json`, `api_compare_2026_12_28.json`):**
+  disk-to-disk `cli-decode-compact` reached **10,771,473 VIN/s** sorted (8c,
+  +29.0% vs Nov 29) and **1,389,142 VIN/s** random (8c, +11.5%); `rust-arrow`
+  8c jumped to **11,808,893 VIN/s** (+62.5%); `rust-json-flat` 8c reached
+  **8,021,031 VIN/s** (+42.9%); `rust-native-discard` 8c reached
+  **13,116,447 VIN/s** (+45.2%).
 
 ## Experiments we rejected or replaced
 
