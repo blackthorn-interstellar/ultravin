@@ -273,6 +273,7 @@ def decode_stream(
     year_column: str | None = None,
     columns: Sequence[int | str] | None = None,
     column_names: Literal["variable", "id"] = "variable",
+    dictionary: bool = False,
     batch_size: int | Literal["auto"] = "auto",
     batch_memory_mb: int = 64,
     sample_rows: int = 100,
@@ -310,6 +311,11 @@ def decode_stream(
     what a long-lived table should be pinned to. Passthrough columns keep their own
     names either way. Anything else raises ``ValueError``.
 
+    ``dictionary=True`` emits projected text columns as
+    ``Dictionary(Int32, Utf8)`` instead of flat ``Utf8`` (passthrough ``vin``
+    stays ``Utf8``), cutting memory roughly in half and accelerating repeated
+    datasets.
+
     Whichever mode is used, every projected field carries **both** keys as Arrow
     field metadata — ``{"element_id": "26", "variable": "Make"}`` — and they
     survive a parquet round-trip, so the label you did not pick is still readable
@@ -338,6 +344,7 @@ def decode_compact(
     year_column: str | None = None,
     columns: Sequence[int | str] | None = None,
     column_names: Literal["variable", "id"] = "variable",
+    compression: Literal["snappy", "lz4", "none"] = "snappy",
     sample_rows: int = 100,
     now: datetime | None = None,
 ) -> tuple[int, int]:
@@ -382,12 +389,31 @@ class DecodeStream:
     def __arrow_c_schema__(self) -> object:
         """The output schema capsule, known before a row is decoded."""
 
-    def to_parquet(self, dst: str | Path) -> int:
+    def to_parquet(
+        self,
+        dst: str | Path,
+        *,
+        compression: Literal["snappy", "lz4", "none"] = "snappy",
+    ) -> int:
         """Decode straight to a parquet file, returning the rows written.
 
-        Snappy-compressed, one row group per chunk. The whole job stays in Rust
-        with the GIL released — no row is ever a Python object. Refuses a ``dst``
-        that is (or is inside) the parquet source being read.
+        Compressed with ``"snappy"`` (default), ``"lz4"``, or ``"none"``, one
+        row group per chunk. The whole job stays in Rust with the GIL released
+        — no row is ever a Python object. Refuses a ``dst`` that is (or is
+        inside) the parquet source being read.
+        """
+
+    def to_ipc(
+        self,
+        dst: str | Path,
+        *,
+        compression: Literal["lz4", "none"] = "lz4",
+    ) -> int:
+        """Decode straight to an Arrow IPC stream file, returning the rows written.
+
+        Readable with ``pyarrow.ipc.open_stream`` or ``polars.read_ipc_stream``.
+        Compressed with ``"lz4"`` (default) or ``"none"``. Combine with
+        ``decode_stream(..., dictionary=True)`` for the fastest wide output.
         """
 
     def to_pandas(self) -> Any:

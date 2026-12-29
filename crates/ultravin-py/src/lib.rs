@@ -26,8 +26,8 @@ use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDateTime, PyDict, PyList, PyStri
 
 use ultravin::adaptive::{BatchFeedback, BatchRebatcher};
 use ultravin::parquet_io::{
-    check_dst_outside_src, decode_compact_at, open_chunks_at, open_chunks_auto_at,
-    ParquetChunkIter, ParquetOpts, ParquetSink,
+    check_dst_outside_src, decode_compact_at, open_chunks_at, open_chunks_auto_at, IpcCompression,
+    IpcSink, ParquetChunkIter, ParquetCompression, ParquetOpts, ParquetSink,
 };
 use ultravin::predictor::{predict_batch, BatchFormat, BatchPrediction};
 use ultravin::{
@@ -2204,7 +2204,9 @@ impl DecodeStream {
     ///
     /// The whole job stays in Rust with the GIL released — no row is ever a
     /// Python object — and peak memory is one chunk.
-    fn to_parquet(&self, py: Python<'_>, dst: PathBuf) -> PyResult<usize> {
+    #[pyo3(signature = (dst, *, compression = "snappy"))]
+    fn to_parquet(&self, py: Python<'_>, dst: PathBuf, compression: &str) -> PyResult<usize> {
+        let compression = parquet_compression_from(compression)?;
         // Refused before the reader is taken, so a rejected destination leaves
         // the stream usable — and, more to the point, leaves the source intact.
         // The sink is opened before the reader is taken too, so an unwritable
@@ -2214,8 +2216,35 @@ impl DecodeStream {
         }
         let schema = self.schema.clone();
         let sink = match &self.feedback {
-            Some(feedback) => ParquetSink::create_adaptive(schema, &dst, feedback.clone()),
-            None => ParquetSink::create(schema, &dst, self.row_group),
+            Some(feedback) => ParquetSink::create_adaptive_with_compression(
+                schema,
+                &dst,
+                feedback.clone(),
+                compression,
+            ),
+            None => ParquetSink::create_with_compression(schema, &dst, self.row_group, compression),
+        }
+        .map_err(arrow_err)?;
+        let reader = self.take()?;
+        py.detach(|| sink.write_all(reader.map(|r| r.map_err(ArrowError::from))))
+            .map_err(arrow_err)
+    }
+
+    /// Decode straight to an Arrow IPC stream file, returning the rows written.
+    ///
+    /// Readable with `pyarrow.ipc.open_stream` or `polars.read_ipc_stream`.
+    /// Defaults to LZ4 compression; combine with `decode_stream(..., dictionary=True)`
+    /// for fastest wide output.
+    #[pyo3(signature = (dst, *, compression = "lz4"))]
+    fn to_ipc(&self, py: Python<'_>, dst: PathBuf, compression: &str) -> PyResult<usize> {
+        let compression = ipc_compression_from(compression)?;
+        if let Some(src) = &self.src {
+            check_dst_outside_src(src, &dst).map_err(arrow_err)?;
+        }
+        let schema = self.schema.clone();
+        let sink = match &self.feedback {
+            Some(feedback) => IpcSink::create_adaptive(schema, &dst, compression, feedback.clone()),
+            None => IpcSink::create(schema, &dst, compression),
         }
         .map_err(arrow_err)?;
         let reader = self.take()?;
@@ -2400,6 +2429,27 @@ fn predict_batch_size<'py>(
     prediction_dict(py, &prediction)
 }
 
+fn parquet_compression_from(value: &str) -> PyResult<ParquetCompression> {
+    match value {
+        "snappy" => Ok(ParquetCompression::Snappy),
+        "lz4" => Ok(ParquetCompression::Lz4),
+        "none" => Ok(ParquetCompression::Uncompressed),
+        _ => Err(PyValueError::new_err(format!(
+            "compression must be 'snappy', 'lz4', or 'none', got {value:?}"
+        ))),
+    }
+}
+
+fn ipc_compression_from(value: &str) -> PyResult<IpcCompression> {
+    match value {
+        "lz4" => Ok(IpcCompression::Lz4),
+        "none" => Ok(IpcCompression::Uncompressed),
+        _ => Err(PyValueError::new_err(format!(
+            "compression must be 'lz4' or 'none', got {value:?}"
+        ))),
+    }
+}
+
 /// Decode a dataset into a stream of Arrow batches.
 ///
 /// `source` is a parquet file, a directory of them, or any object exposing the
@@ -2410,9 +2460,9 @@ fn predict_batch_size<'py>(
 /// variable name, `"id"` uses `attr_<element_id>`, which does not move when NHTSA
 /// renames a variable. Either way both keys ride along as field metadata.
 #[pyfunction]
-#[pyo3(signature = (source, *, vin_column = None, year_column = None, columns = None, column_names = "variable", batch_size = PyBatchSize::Mode("auto".to_owned()), batch_memory_mb = 64, sample_rows = 100, now = None))]
+#[pyo3(signature = (source, *, vin_column = None, year_column = None, columns = None, column_names = "variable", dictionary = false, batch_size = PyBatchSize::Mode("auto".to_owned()), batch_memory_mb = 64, sample_rows = 100, now = None))]
 #[pyo3(
-    text_signature = "(source, *, vin_column=None, year_column=None, columns=None, column_names='variable', batch_size='auto', batch_memory_mb=64, sample_rows=100, now=None)"
+    text_signature = "(source, *, vin_column=None, year_column=None, columns=None, column_names='variable', dictionary=False, batch_size='auto', batch_memory_mb=64, sample_rows=100, now=None)"
 )]
 // One parameter per documented keyword; collapsing them into a struct would only
 // move the argument list into Python.
@@ -2424,6 +2474,7 @@ fn decode_stream(
     year_column: Option<String>,
     columns: Option<Vec<Bound<'_, PyAny>>>,
     column_names: &str,
+    dictionary: bool,
     batch_size: PyBatchSize,
     batch_memory_mb: usize,
     sample_rows: usize,
@@ -2457,7 +2508,7 @@ fn decode_stream(
             year: year_column,
             columns: specs,
             names,
-            dictionary: false,
+            dictionary,
         };
         let decoder =
             ArrowDecoder::new_at(&input.schema(), &opts, now_micros).map_err(arrow_err)?;
@@ -2523,6 +2574,8 @@ fn decode_stream(
         names,
         batch_size: batch_size.unwrap_or(8_192),
         sample_rows,
+        compression: ParquetCompression::Snappy,
+        dictionary,
     };
     let iter = py
         .detach(|| match batch_size {
@@ -2555,9 +2608,9 @@ fn decode_stream(
 /// `vehicle_id` instead of repeating its columns; joining the two files on
 /// `vehicle_id` gives `decode_stream(source).to_parquet(...)`'s table.
 #[pyfunction]
-#[pyo3(signature = (source, dst_dir, *, vin_column = None, year_column = None, columns = None, column_names = "variable", sample_rows = 100, now = None))]
+#[pyo3(signature = (source, dst_dir, *, vin_column = None, year_column = None, columns = None, column_names = "variable", compression = "snappy", sample_rows = 100, now = None))]
 #[pyo3(
-    text_signature = "(source, dst_dir, *, vin_column=None, year_column=None, columns=None, column_names='variable', sample_rows=100, now=None)"
+    text_signature = "(source, dst_dir, *, vin_column=None, year_column=None, columns=None, column_names='variable', compression='snappy', sample_rows=100, now=None)"
 )]
 // One parameter per documented keyword, as `decode_stream` has.
 #[allow(clippy::too_many_arguments)]
@@ -2569,6 +2622,7 @@ fn decode_compact(
     year_column: Option<String>,
     columns: Option<Vec<Bound<'_, PyAny>>>,
     column_names: &str,
+    compression: &str,
     sample_rows: usize,
     now: Option<Bound<'_, PyDateTime>>,
 ) -> PyResult<(usize, usize)> {
@@ -2579,6 +2633,7 @@ fn decode_compact(
         columns: column_specs(columns)?,
         names: column_names_from(column_names)?,
         sample_rows,
+        compression: parquet_compression_from(compression)?,
         ..ParquetOpts::default()
     };
     let rows = py

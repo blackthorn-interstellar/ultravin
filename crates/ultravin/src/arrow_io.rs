@@ -234,6 +234,21 @@ impl ArrowDecoder {
         )
     }
 
+    #[cfg(feature = "parquet")]
+    pub(crate) fn with_columns_dict_at(
+        in_schema: &SchemaRef,
+        vin_idx: usize,
+        year_idx: Option<usize>,
+        metas: Vec<IdMeta>,
+        names: ColumnNames,
+        now_micros: i64,
+        dictionary: bool,
+    ) -> Result<ArrowDecoder, ArrowError> {
+        ArrowDecoder::with_columns_impl(
+            in_schema, vin_idx, year_idx, metas, names, now_micros, dictionary,
+        )
+    }
+
     fn with_columns_impl(
         in_schema: &SchemaRef,
         vin_idx: usize,

@@ -358,3 +358,84 @@ fn version_and_info_print_the_release_identity() {
     );
     assert_eq!(info, expected);
 }
+
+#[test]
+fn format_and_compression_flags_work_and_reject_invalid_values() {
+    if !loaded() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ultravin-cli-fmt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_txt = dir.join("vins.txt");
+    std::fs::write(&src_txt, format!("{HONDA}\n{HONDA}\n")).unwrap();
+
+    // Compact with LZ4
+    let compact_dir = dir.join("compact");
+    let ran = cli(
+        &[
+            "decode-compact",
+            src_txt.to_str().unwrap(),
+            compact_dir.to_str().unwrap(),
+            "--columns",
+            "Make",
+            "--compression",
+            "lz4",
+        ],
+        b"",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    assert!(compact_dir.join("vins.parquet").is_file());
+    assert!(compact_dir.join("vehicles.parquet").is_file());
+
+    let src_pq = compact_dir.join("vins.parquet");
+    // Parquet with LZ4 + dictionary
+    let out_pq = dir.join("wide.parquet");
+    let ran = cli(
+        &[
+            "decode-parquet",
+            src_pq.to_str().unwrap(),
+            out_pq.to_str().unwrap(),
+            "--columns",
+            "Make",
+            "--compression",
+            "lz4",
+            "--dictionary",
+        ],
+        b"",
+    );
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    assert!(out_pq.is_file());
+
+    // IPC default (lz4 + dictionary) and uncompressed flat
+    for (name, extra) in [
+        ("out-lz4.arrow", vec![]),
+        (
+            "out-flat.arrow",
+            vec!["--compression", "none", "--no-dictionary"],
+        ),
+    ] {
+        let out_ipc = dir.join(name);
+        let mut args = vec![
+            "decode-ipc",
+            src_pq.to_str().unwrap(),
+            out_ipc.to_str().unwrap(),
+            "--columns",
+            "Make",
+        ];
+        args.extend(extra);
+        let ran = cli(&args, b"");
+        assert_eq!(ran.code, 0, "{}", ran.err);
+        assert!(out_ipc.is_file());
+    }
+
+    // Invalid compression values exit 2
+    for args in [
+        &["decode-parquet", "in", "out", "--compression", "bogus"][..],
+        &["decode-compact", "in", "out", "--compression", "bogus"][..],
+        &["decode-ipc", "in", "out", "--compression", "snappy"][..],
+    ] {
+        assert_eq!(cli(args, b"").code, 2, "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

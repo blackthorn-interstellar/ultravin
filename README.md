@@ -128,8 +128,11 @@ bounded chunks and emits complete JSON objects in input order, ready for shell
 pipelines. By default it decodes on the native stream, result cache included,
 and writes each worker batch as it finishes, under an 8 MiB working-buffer
 target; pass `--batch-size N` to pin a measured size or `--batch-memory-mb N`
-to change the automatic target. If a later input line is malformed, the command
-exits with an error; already-emitted lines remain valid results.
+to change the automatic target. For large files, piping `--jsonl` through
+`zstd -1 -T0` is ~10× faster disk-to-disk and ~190× smaller than uncompressed
+JSONL (e.g. 131 MB vs ~25 GB on 11.9M New York VINs). If a later input line is
+malformed, the command exits with an error; already-emitted lines remain valid
+results.
 
 ### Reproducible results
 
@@ -293,7 +296,18 @@ From the command line:
 ultravin decode-parquet registrations.parquet decoded.parquet --columns Make,Model
 ultravin decode-parquet parts/ decoded.parquet --columns 26,28 --vin-column chassis_no
 ultravin decode-parquet registrations.parquet decoded.parquet --column-names id
+ultravin decode-parquet registrations.parquet decoded.parquet --compression lz4 --dictionary
+ultravin decode-ipc registrations.parquet decoded.arrow  # Arrow IPC stream (LZ4 + dictionary)
 ```
+
+For repeated fleets, pass `dictionary=True` to `decode_stream` to emit projected
+text columns as `Dictionary(Int32, Utf8)` (halving memory and speeding up Arrow
+output by ~16–20% on New York registrations). Both `to_parquet` / `decode_compact`
+and their CLI commands accept `compression="snappy"|"lz4"|"none"` (default
+`"snappy"`). For the fastest wide single-file output, write an Arrow IPC stream
+with `decode_stream(..., dictionary=True).to_ipc("decoded.arrow", compression="lz4")`
+or `ultravin decode-ipc` and read it back with `pyarrow.ipc.open_stream` or
+`polars.read_ipc_stream`.
 
 ### Compact output
 

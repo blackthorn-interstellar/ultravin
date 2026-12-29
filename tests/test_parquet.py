@@ -1019,3 +1019,74 @@ def test_released_arrow_capsules_raise_value_error_instead_of_crashing() -> None
 
     with pytest.raises(ValueError, match="already released"):
         uv.decode_stream(MixedCapsules(), columns=[MAKE])
+
+
+def test_dictionary_stream_matches_flat_on_parquet_and_arrow(tmp_path: Path) -> None:
+    vins = [HONDA, HONDA, FORD, None, "nope"]
+    tbl = pa.table({"vin": pa.array(vins, pa.string())})
+    src = tmp_path / "in.parquet"
+    pq.write_table(tbl, src)
+
+    for source in [src, tbl]:
+        flat = pa.table(uv.decode_stream(source, columns=[MAKE, CYLINDERS]))
+        dct = pa.table(uv.decode_stream(source, columns=[MAKE, CYLINDERS], dictionary=True))
+        assert dct.schema.field("vin").type == pa.string()
+        assert dct.schema.field("Make").type == pa.dictionary(pa.int32(), pa.string())
+        assert dct.column("Make").cast(pa.string()) == flat.column("Make")
+        assert dct.column("Engine Number of Cylinders") == flat.column("Engine Number of Cylinders")
+
+
+@pytest.mark.parametrize("compression", ["snappy", "lz4", "none"])
+def test_to_parquet_and_decode_compact_compression(
+    tmp_path: Path, compression: Literal["snappy", "lz4", "none"]
+) -> None:
+    src = tmp_path / "in.parquet"
+    pq.write_table(pa.table({"vin": pa.array([HONDA, FORD, HONDA], pa.string())}), src)
+    dst = tmp_path / f"out-{compression}.parquet"
+    assert uv.decode_stream(src, columns=[MAKE], batch_size=2).to_parquet(dst, compression=compression) == 3
+    assert pq.read_table(dst).column("Make").to_pylist() == ["HONDA", "FORD", "HONDA"]
+
+    compact_dir = tmp_path / f"compact-{compression}"
+    n_vins, n_veh = uv.decode_compact(src, compact_dir, columns=[MAKE], compression=compression)
+    assert n_vins == 3
+    assert n_veh >= 2
+
+
+def test_invalid_compression_raises_value_error(tmp_path: Path) -> None:
+    src = tmp_path / "in.parquet"
+    pq.write_table(pa.table({"vin": pa.array([HONDA], pa.string())}), src)
+    with pytest.raises(ValueError, match="snappy"):
+        uv.decode_stream(src, columns=[MAKE]).to_parquet(tmp_path / "a.parquet", compression="bogus")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="snappy"):
+        uv.decode_compact(src, tmp_path / "c", columns=[MAKE], compression="bogus")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="lz4"):
+        uv.decode_stream(src, columns=[MAKE]).to_ipc(tmp_path / "a.arrow", compression="snappy")  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.parametrize("compression", ["lz4", "none"])
+@pytest.mark.parametrize("dictionary", [True, False])
+def test_to_ipc_stream_round_trips_and_guards_source(
+    tmp_path: Path, compression: Literal["lz4", "none"], dictionary: bool
+) -> None:
+    src = tmp_path / "in.parquet"
+    pq.write_table(pa.table({"vin": pa.array([HONDA, HONDA, FORD, None, "nope"], pa.string())}), src)
+    dst = tmp_path / f"out-{compression}-{dictionary}.arrow"
+    stream = uv.decode_stream(src, columns=[MAKE, CYLINDERS], dictionary=dictionary, batch_size=2)
+    assert stream.to_ipc(dst, compression=compression) == 5
+
+    # Single-use stream rejects a second exit.
+    with pytest.raises(RuntimeError, match="already been consumed"):
+        stream.to_ipc(tmp_path / "again.arrow")
+
+    # Refuse overwriting the source file.
+    with pytest.raises(ValueError, match="source being decoded"):
+        uv.decode_stream(src, columns=[MAKE]).to_ipc(src)
+
+    with pa.ipc.open_stream(dst) as reader:
+        out = reader.read_all()
+    if dictionary:
+        assert out.schema.field("Make").type == pa.dictionary(pa.int32(), pa.string())
+        assert out.column("Make").cast(pa.string()).to_pylist() == ["HONDA", "HONDA", "FORD", None, None]
+    else:
+        assert out.schema.field("Make").type == pa.string()
+        assert out.column("Make").to_pylist() == ["HONDA", "HONDA", "FORD", None, None]

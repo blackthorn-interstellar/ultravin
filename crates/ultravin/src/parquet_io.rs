@@ -26,7 +26,7 @@
 use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -59,6 +59,33 @@ use crate::NativeBatch;
 /// column mistake reads the same whether it came off disk or out of a stream.
 pub use crate::arrow_io::ArrowError as ParquetError;
 
+/// Compression codec for Parquet output files. All variants are pure Rust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetCompression {
+    #[default]
+    Snappy,
+    Lz4,
+    Uncompressed,
+}
+
+impl ParquetCompression {
+    fn to_parquet(self) -> Compression {
+        match self {
+            ParquetCompression::Snappy => Compression::SNAPPY,
+            ParquetCompression::Lz4 => Compression::LZ4_RAW,
+            ParquetCompression::Uncompressed => Compression::UNCOMPRESSED,
+        }
+    }
+}
+
+/// Compression codec for Arrow IPC stream output files. All variants are pure Rust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IpcCompression {
+    #[default]
+    Lz4,
+    Uncompressed,
+}
+
 /// Caller-tunable knobs for a dataset job.
 #[derive(Debug, Clone)]
 pub struct ParquetOpts {
@@ -77,6 +104,12 @@ pub struct ParquetOpts {
     /// least 1, as `batch_size` is — sniffing zero rows would report every column
     /// as unrecognizable rather than as unsampled.
     pub sample_rows: usize,
+    /// Compression codec for Parquet output files (`decode_parquet_to_file`,
+    /// `decode_compact`). Defaults to `Snappy`.
+    pub compression: ParquetCompression,
+    /// Emit projected text columns as `Dictionary(Int32, Utf8)` instead of flat
+    /// `Utf8`. Passthrough `vin` stays `Utf8`. Defaults to `false`.
+    pub dictionary: bool,
 }
 
 impl Default for ParquetOpts {
@@ -88,6 +121,8 @@ impl Default for ParquetOpts {
             names: ColumnNames::default(),
             batch_size: 65_536,
             sample_rows: 100,
+            compression: ParquetCompression::default(),
+            dictionary: false,
         }
     }
 }
@@ -293,13 +328,14 @@ impl FileState {
         // Validation (a non-text VIN column, one column claimed twice, a name
         // collision in the output) lives with the decoder, so `vin=` naming a
         // number column fails here exactly as it does for any other source.
-        let decoder = ArrowDecoder::with_columns_at(
+        let decoder = ArrowDecoder::with_columns_dict_at(
             &reader.schema(),
             projected(vin_idx),
             year_idx.map(projected),
             metas.to_vec(),
             opts.names,
             now_micros,
+            opts.dictionary,
         )?;
 
         Ok(FileState {
@@ -629,12 +665,30 @@ pub fn decode_parquet_to_file(
 ) -> Result<usize, ParquetError> {
     check_dst_outside_src(src, dst)?;
     let row_group = opts.batch_size.max(1);
+    let compression = opts.compression;
     let iter = open_chunks(src, opts)?;
     let schema = iter
         .out_schema
         .clone()
         .ok_or_else(|| ParquetError::Config("source expanded to no files".to_string()))?;
-    write_parquet(iter, schema, dst, row_group)
+    ParquetSink::create_with_compression(schema, dst, row_group, compression)?.write_all(iter)
+}
+
+/// Decode a whole source into `dst` as an Arrow IPC stream (readable with
+/// `pyarrow.ipc.open_stream` / `polars.read_ipc_stream`), returning the rows written.
+pub fn decode_ipc_to_file(
+    src: &Path,
+    dst: &Path,
+    opts: ParquetOpts,
+    compression: IpcCompression,
+) -> Result<usize, ParquetError> {
+    check_dst_outside_src(src, dst)?;
+    let iter = open_chunks(src, opts)?;
+    let schema = iter
+        .out_schema
+        .clone()
+        .ok_or_else(|| ParquetError::Config("source expanded to no files".to_string()))?;
+    IpcSink::create(schema, dst, compression)?.write_all(iter)
 }
 
 /// Write every batch a reader yields to `dst` as Snappy parquet, one row group
@@ -672,10 +726,171 @@ pub struct ParquetSink {
     feedback: Option<BatchFeedback>,
 }
 
+fn reserve_temp_file(
+    dst: &Path,
+) -> Result<(TempOutput, File, Option<std::fs::Permissions>), ParquetError> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    let destination_permissions = std::fs::metadata(dst)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.permissions());
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let (tmp, out) = (0..100)
+        .find_map(|_| {
+            let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let token = RandomState::new().hash_one(nonce);
+            let tmp = parent.join(format!(".ultravin-{}-{token:016x}.tmp", std::process::id()));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if let Some(perms) = &destination_permissions {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                // Restrict the temp file at open time to match the file it
+                // replaces so restricted (e.g. 0o600) outputs are never
+                // world-readable during writes; keep owner rw until close.
+                opts.mode((perms.mode() & 0o777) | 0o600);
+            }
+            match opts.open(&tmp) {
+                Ok(file) => Some(Ok((tmp, file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(ParquetError::Io(format!("{}: {e}", tmp.display())))),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(ParquetError::Io(format!(
+                "could not reserve a temporary file next to {}",
+                dst.display()
+            )))
+        })?;
+    Ok((TempOutput(tmp), out, destination_permissions))
+}
+
+/// An Arrow IPC stream destination that atomically replaces `dst` only after
+/// every batch and the EOS marker have been written.
+///
+/// Uses the IPC Stream format (rather than File) so dictionary-encoded text
+/// columns can replace dictionaries per batch in O(batch) memory; both
+/// `pyarrow.ipc.open_stream` and `polars.read_ipc_stream` read it directly.
+pub struct IpcSink {
+    writer: arrow_ipc::writer::StreamWriter<BufWriter<File>>,
+    tmp: TempOutput,
+    dst: PathBuf,
+    destination_permissions: Option<std::fs::Permissions>,
+    feedback: Option<BatchFeedback>,
+}
+
+impl IpcSink {
+    pub fn create(
+        schema: SchemaRef,
+        dst: &Path,
+        compression: IpcCompression,
+    ) -> Result<Self, ParquetError> {
+        Self::open(schema, dst, compression, None)
+    }
+
+    pub fn create_adaptive(
+        schema: SchemaRef,
+        dst: &Path,
+        compression: IpcCompression,
+        feedback: BatchFeedback,
+    ) -> Result<Self, ParquetError> {
+        Self::open(schema, dst, compression, Some(feedback))
+    }
+
+    fn open(
+        schema: SchemaRef,
+        dst: &Path,
+        compression: IpcCompression,
+        feedback: Option<BatchFeedback>,
+    ) -> Result<Self, ParquetError> {
+        let write_opts = match compression {
+            IpcCompression::Lz4 => arrow_ipc::writer::IpcWriteOptions::default()
+                .try_with_compression(Some(arrow_ipc::CompressionType::LZ4_FRAME))
+                .map_err(ParquetError::from)?,
+            IpcCompression::Uncompressed => arrow_ipc::writer::IpcWriteOptions::default(),
+        };
+        let (tmp, out, destination_permissions) = reserve_temp_file(dst)?;
+        let writer = arrow_ipc::writer::StreamWriter::try_new_with_options(
+            BufWriter::with_capacity(1 << 20, out),
+            schema.as_ref(),
+            write_opts,
+        )
+        .map_err(|e| ParquetError::Io(format!("{}: {e}", tmp.0.display())))?;
+        Ok(Self {
+            writer,
+            tmp,
+            dst: dst.to_path_buf(),
+            destination_permissions,
+            feedback,
+        })
+    }
+
+    /// Write every batch on a scoped background thread (overlapping decode with
+    /// compression and disk I/O), then install the finished file at `dst`.
+    pub fn write_all(
+        self,
+        batches: impl Iterator<Item = Result<RecordBatch, ParquetError>>,
+    ) -> Result<usize, ParquetError> {
+        let mut writer = self.writer;
+        let tmp_path = &self.tmp.0;
+        let rows = std::thread::scope(|scope| -> Result<usize, ParquetError> {
+            let (tx, rx) = mpsc::sync_channel::<RecordBatch>(1);
+            let writer_thread = scope.spawn(move || -> Result<(), arrow_schema::ArrowError> {
+                for batch in rx {
+                    writer.write(&batch)?;
+                }
+                writer.finish()?;
+                writer.into_inner()?.flush().map_err(Into::into)
+            });
+            let mut rows = 0usize;
+            let mut iter_res: Result<(), ParquetError> = Ok(());
+            for batch in batches {
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(e) => {
+                        iter_res = Err(e);
+                        break;
+                    }
+                };
+                rows += batch.num_rows();
+                let started = Instant::now();
+                let sent = tx.send(batch);
+                if let Some(feedback) = &self.feedback {
+                    feedback.add_output_time(started.elapsed());
+                }
+                if sent.is_err() {
+                    break;
+                }
+            }
+            drop(tx);
+            let write_res = writer_thread
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            iter_res?;
+            write_res
+                .map_err(|e| ParquetError::Io(format!("finalizing {}: {e}", tmp_path.display())))?;
+            Ok(rows)
+        })?;
+        Written::new(self.tmp, self.dst, self.destination_permissions)?.install()?;
+        Ok(rows)
+    }
+}
+
 impl ParquetSink {
-    /// One row group per `row_group` rows, as [`write_parquet`] writes.
+    /// One row group per `row_group` rows, Snappy-compressed, as [`write_parquet`] writes.
     pub fn create(schema: SchemaRef, dst: &Path, row_group: usize) -> Result<Self, ParquetError> {
-        Self::open(schema, dst, row_group, None)
+        Self::open(schema, dst, row_group, ParquetCompression::Snappy, None)
+    }
+
+    /// One row group per `row_group` rows with the requested compression codec.
+    pub fn create_with_compression(
+        schema: SchemaRef,
+        dst: &Path,
+        row_group: usize,
+        compression: ParquetCompression,
+    ) -> Result<Self, ParquetError> {
+        Self::open(schema, dst, row_group, compression, None)
     }
 
     /// As [`write_parquet_adaptive`] writes, timing each flush into `feedback`.
@@ -684,17 +899,34 @@ impl ParquetSink {
         dst: &Path,
         feedback: BatchFeedback,
     ) -> Result<Self, ParquetError> {
-        Self::open(schema, dst, 65_536, Some(feedback))
+        Self::open(
+            schema,
+            dst,
+            65_536,
+            ParquetCompression::Snappy,
+            Some(feedback),
+        )
+    }
+
+    /// As [`Self::create_adaptive`] writes, with the requested compression codec.
+    pub fn create_adaptive_with_compression(
+        schema: SchemaRef,
+        dst: &Path,
+        feedback: BatchFeedback,
+        compression: ParquetCompression,
+    ) -> Result<Self, ParquetError> {
+        Self::open(schema, dst, 65_536, compression, Some(feedback))
     }
 
     fn open(
         schema: SchemaRef,
         dst: &Path,
         row_group: usize,
+        compression: ParquetCompression,
         feedback: Option<BatchFeedback>,
     ) -> Result<Self, ParquetError> {
         let mut builder = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
+            .set_compression(compression.to_parquet())
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_max_row_group_row_count(Some(row_group.max(1)));
         // The first column is the passthrough VIN column: VINs are almost all
@@ -716,41 +948,7 @@ impl ParquetSink {
         props: WriterProperties,
         feedback: Option<BatchFeedback>,
     ) -> Result<Self, ParquetError> {
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-        let destination_permissions = std::fs::metadata(dst)
-            .ok()
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.permissions());
-        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-        let (tmp, out) = (0..100)
-            .find_map(|_| {
-                let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-                let token = RandomState::new().hash_one(nonce);
-                let tmp = parent.join(format!(".ultravin-{}-{token:016x}.tmp", std::process::id()));
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                if let Some(perms) = &destination_permissions {
-                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                    // Restrict the temp file at open time to match the file it
-                    // replaces so restricted (e.g. 0o600) outputs are never
-                    // world-readable during writes; keep owner rw until close.
-                    opts.mode((perms.mode() & 0o777) | 0o600);
-                }
-                match opts.open(&tmp) {
-                    Ok(file) => Some(Ok((tmp, file))),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(e) => Some(Err(ParquetError::Io(format!("{}: {e}", tmp.display())))),
-                }
-            })
-            .unwrap_or_else(|| {
-                Err(ParquetError::Io(format!(
-                    "could not reserve a temporary file next to {}",
-                    dst.display()
-                )))
-            })?;
-        let tmp = TempOutput(tmp);
+        let (tmp, out, destination_permissions) = reserve_temp_file(dst)?;
         let writer = ArrowWriter::try_new(out, schema, Some(props))
             .map_err(|e| ParquetError::Io(format!("{}: {e}", tmp.0.display())))?;
         Ok(Self {
@@ -1271,6 +1469,7 @@ impl CompactInput {
         if is_parquet(src)? {
             let opts = ParquetOpts {
                 batch_size: chunk_rows,
+                dictionary: false,
                 ..opts
             };
             let iter = open_chunks_impl(src, opts, now_micros, None)?;
@@ -1548,6 +1747,7 @@ fn compact(
     chunk_rows: usize,
 ) -> Result<CompactRows, ParquetError> {
     let metas = resolve_columns(Db::embedded(), &opts.columns).map_err(ParquetError::Config)?;
+    let compression = opts.compression.to_parquet();
     let (mut input, wide) = CompactInput::open(src, opts, &metas, now_micros, chunk_rows)?;
     if let Some(field) = wide.fields().iter().find(|f| f.name() == VEHICLE_ID) {
         return Err(ParquetError::Config(format!(
@@ -1575,7 +1775,7 @@ fn compact(
     check_dst_outside_src(src, &vehicles_dst)?;
     let props = |row_group: usize| {
         WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
+            .set_compression(compression)
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_max_row_group_row_count(Some(row_group))
     };
@@ -3207,5 +3407,162 @@ mod tests {
             .unwrap();
         let read_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(read_rows, 2_000);
+    }
+
+    #[test]
+    fn parquet_compression_and_dictionary_round_trip() {
+        if !loaded() {
+            return;
+        }
+        let dir = Scratch::new();
+        let src = dir.join("in.parquet");
+        write(
+            &src,
+            &batch(vec![
+                utf8("vin", &[Some(HONDA), Some(FORD), None, Some(MISS)]),
+                i32s("year", &[Some(2013), None, None, None]),
+            ]),
+        );
+        let want_dst = dir.join("want.parquet");
+        decode_parquet_to_file(&src, &want_dst, opts(&[MAKE, CYLINDERS, DISPLACEMENT_L])).unwrap();
+        let want = read(&want_dst);
+
+        for compression in [ParquetCompression::Lz4, ParquetCompression::Uncompressed] {
+            for dictionary in [false, true] {
+                let dst = dir.join(&format!("out-{compression:?}-{dictionary}.parquet"));
+                let o = ParquetOpts {
+                    compression,
+                    dictionary,
+                    ..opts(&[MAKE, CYLINDERS, DISPLACEMENT_L])
+                };
+                assert_eq!(decode_parquet_to_file(&src, &dst, o).unwrap(), 4);
+                let got = read(&dst);
+                assert_eq!(got.num_rows(), want.num_rows());
+                for ci in 0..want.num_columns() {
+                    let ga = got.column(ci);
+                    let wa = want.column(ci);
+                    if ga.data_type() != wa.data_type() {
+                        let cast_ga = cast(ga, wa.data_type()).expect("cast to want type");
+                        assert_eq!(cast_ga.as_ref(), wa.as_ref());
+                    } else {
+                        assert_eq!(ga.as_ref(), wa.as_ref());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_supports_lz4_and_uncompressed() {
+        if !loaded() {
+            return;
+        }
+        let dir = Scratch::new();
+        let src = dir.join("in.parquet");
+        write(
+            &src,
+            &batch(vec![utf8("vin", &[Some(HONDA), Some(FORD), Some(HONDA)])]),
+        );
+        for compression in [ParquetCompression::Lz4, ParquetCompression::Uncompressed] {
+            let out_dir = dir.join(&format!("compact-{compression:?}"));
+            let o = ParquetOpts {
+                compression,
+                ..opts(&[MAKE, CYLINDERS])
+            };
+            let rows = decode_compact_at(&src, &out_dir, o, NOW).unwrap();
+            assert_eq!(rows.vins, 3);
+            assert!(rows.vehicles >= 2);
+            assert_eq!(read(&out_dir.join(COMPACT_VINS)).num_rows(), 3);
+            assert_eq!(
+                read(&out_dir.join(COMPACT_VEHICLES)).num_rows(),
+                rows.vehicles
+            );
+        }
+    }
+
+    #[test]
+    fn ipc_stream_round_trips_multi_batch_dict_flat_and_empty() {
+        if !loaded() {
+            return;
+        }
+        let dir = Scratch::new();
+        let src = dir.join("in.parquet");
+        write(
+            &src,
+            &batch(vec![
+                utf8(
+                    "vin",
+                    &[Some(HONDA), Some(HONDA), Some(FORD), None, Some(MISS)],
+                ),
+                i32s("year", &[None, None, None, None, None]),
+            ]),
+        );
+        let empty_src = dir.join("empty.parquet");
+        write(&empty_src, &batch(vec![utf8("vin", &[])]));
+
+        // Flat baseline
+        let flat_dst = dir.join("flat.parquet");
+        decode_parquet_to_file(&src, &flat_dst, opts(&[MAKE, CYLINDERS, DISPLACEMENT_L])).unwrap();
+        let want = read(&flat_dst);
+
+        for compression in [IpcCompression::Lz4, IpcCompression::Uncompressed] {
+            for dictionary in [true, false] {
+                let dst = dir.join(&format!("out-{compression:?}-{dictionary}.arrow"));
+                // batch_size=2 forces multiple batches with different dictionaries.
+                let o = ParquetOpts {
+                    batch_size: 2,
+                    dictionary,
+                    ..opts(&[MAKE, CYLINDERS, DISPLACEMENT_L])
+                };
+                assert_eq!(decode_ipc_to_file(&src, &dst, o, compression).unwrap(), 5);
+                let reader =
+                    arrow_ipc::reader::StreamReader::try_new(File::open(&dst).unwrap(), None)
+                        .expect("open IPC stream");
+                let schema = reader.schema();
+                let make_dt = schema.field_with_name("Make").unwrap().data_type();
+                if dictionary {
+                    assert!(
+                        matches!(make_dt, DataType::Dictionary(k, v) if **k == DataType::Int32 && **v == DataType::Utf8)
+                    );
+                } else {
+                    assert_eq!(make_dt, &DataType::Utf8);
+                }
+                let batches: Vec<RecordBatch> = reader.map(|b| b.expect("ipc batch")).collect();
+                assert_eq!(batches.len(), 3);
+                let mut rows = 0usize;
+                for b in &batches {
+                    let n = b.num_rows();
+                    let want_slice = want.slice(rows, n);
+                    for ci in 0..want.num_columns() {
+                        let ga = b.column(ci);
+                        let wa = want_slice.column(ci);
+                        if dictionary && matches!(ga.data_type(), DataType::Dictionary(..)) {
+                            assert_eq!(cast(ga, &DataType::Utf8).unwrap().as_ref(), wa.as_ref());
+                        } else {
+                            assert_eq!(ga.as_ref(), wa.as_ref());
+                        }
+                    }
+                    rows += n;
+                }
+                assert_eq!(rows, 5);
+            }
+
+            // Zero-row input writes a valid empty stream.
+            let empty_dst = dir.join(&format!("empty-{compression:?}.arrow"));
+            assert_eq!(
+                decode_ipc_to_file(&empty_src, &empty_dst, opts(&[MAKE]), compression).unwrap(),
+                0
+            );
+            let reader =
+                arrow_ipc::reader::StreamReader::try_new(File::open(&empty_dst).unwrap(), None)
+                    .expect("open empty IPC stream");
+            assert_eq!(reader.count(), 0);
+        }
+
+        // Refuse destination equal to source.
+        match decode_ipc_to_file(&src, &src, opts(&[MAKE]), IpcCompression::Lz4) {
+            Err(ParquetError::Config(m)) => assert!(m.contains("source being decoded"), "{m}"),
+            other => panic!("expected dst==src refusal, got {other:?}"),
+        }
     }
 }

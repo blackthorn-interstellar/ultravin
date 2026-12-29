@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::parquet_io::{
-    check_dst_outside_src, decode_compact_at, open_chunks_at, open_chunks_auto_at, ParquetError,
-    ParquetOpts, ParquetSink,
+    check_dst_outside_src, decode_compact_at, open_chunks_at, open_chunks_auto_at, IpcCompression,
+    IpcSink, ParquetCompression, ParquetError, ParquetOpts, ParquetSink,
 };
 use crate::{ColumnNames, ColumnSpec, Db, WriteJsonlError};
 
@@ -53,8 +53,9 @@ enum Command {
     /// A line may be `VIN,year` to supply a caller model year for that VIN —
     /// the same per-line format the vPIC batch API accepts. The default output
     /// is one JSON array; `--jsonl` bounds memory and emits each result as it
-    /// decodes. One clock is captured before reading input and used for the
-    /// whole job.
+    /// decodes. For large files, piping `--jsonl` through `zstd -1 -T0` is ~10x
+    /// faster disk-to-disk and ~190x smaller than uncompressed JSONL. One clock
+    /// is captured before reading input and used for the whole job.
     DecodeBatch {
         file: PathBuf,
         #[arg(long, help = FULL_HELP)]
@@ -84,6 +85,34 @@ enum Command {
         /// Working-buffer target in MiB for automatic batches.
         #[arg(long, default_value_t = 64, value_parser = at_least_one)]
         batch_memory_mb: usize,
+        /// Parquet compression codec.
+        #[arg(long, value_enum, default_value = "snappy")]
+        compression: CompressionArg,
+        /// Emit projected text columns as Dictionary(Int32, Utf8).
+        #[arg(long)]
+        dictionary: bool,
+    },
+    /// Decode SRC (a parquet file or directory of them) into an Arrow IPC stream at DST.
+    ///
+    /// Readable with `pyarrow.ipc.open_stream` or `polars.read_ipc_stream`.
+    /// Defaults to LZ4 compression and dictionary-encoded text columns.
+    DecodeIpc {
+        src: PathBuf,
+        dst: PathBuf,
+        #[command(flatten)]
+        dataset: Dataset,
+        /// Rows per chunk: 'auto' or a positive integer.
+        #[arg(long, default_value = "auto", value_parser = batch_size, allow_hyphen_values = true)]
+        batch_size: BatchSize,
+        /// Working-buffer target in MiB for automatic batches.
+        #[arg(long, default_value_t = 64, value_parser = at_least_one)]
+        batch_memory_mb: usize,
+        /// Arrow IPC compression codec.
+        #[arg(long, value_enum, default_value = "lz4")]
+        compression: IpcCompressionArg,
+        /// Emit projected text columns as flat Utf8 instead of Dictionary(Int32, Utf8).
+        #[arg(long)]
+        no_dictionary: bool,
     },
     /// Decode SRC (parquet, or text with one VIN per line) into vins.parquet
     /// and vehicles.parquet in DST_DIR.
@@ -96,6 +125,9 @@ enum Command {
         dst_dir: PathBuf,
         #[command(flatten)]
         dataset: Dataset,
+        /// Parquet compression codec.
+        #[arg(long, value_enum, default_value = "snappy")]
+        compression: CompressionArg,
     },
     /// Print the ultravin version.
     Version,
@@ -122,7 +154,12 @@ struct Dataset {
 }
 
 impl Dataset {
-    fn opts(self, batch_size: usize) -> ParquetOpts {
+    fn opts(
+        self,
+        batch_size: usize,
+        compression: ParquetCompression,
+        dictionary: bool,
+    ) -> ParquetOpts {
         ParquetOpts {
             vin: self.vin_column,
             year: self.year_column,
@@ -133,6 +170,40 @@ impl Dataset {
             },
             batch_size,
             sample_rows: self.sample_rows,
+            compression,
+            dictionary,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CompressionArg {
+    Snappy,
+    Lz4,
+    None,
+}
+
+impl From<CompressionArg> for ParquetCompression {
+    fn from(arg: CompressionArg) -> Self {
+        match arg {
+            CompressionArg::Snappy => ParquetCompression::Snappy,
+            CompressionArg::Lz4 => ParquetCompression::Lz4,
+            CompressionArg::None => ParquetCompression::Uncompressed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IpcCompressionArg {
+    Lz4,
+    None,
+}
+
+impl From<IpcCompressionArg> for IpcCompression {
+    fn from(arg: IpcCompressionArg) -> Self {
+        match arg {
+            IpcCompressionArg::Lz4 => IpcCompression::Lz4,
+            IpcCompressionArg::None => IpcCompression::Uncompressed,
         }
     }
 }
@@ -311,13 +382,23 @@ fn execute(
             dataset,
             batch_size,
             batch_memory_mb,
+            compression,
+            dictionary,
         } => {
+            let compression = ParquetCompression::from(compression);
             let memory_bytes = memory_bytes(batch_memory_mb)?;
             let chunks = match batch_size {
-                BatchSize::Rows(rows) => open_chunks_at(&src, dataset.opts(rows), now_micros),
-                BatchSize::Auto => {
-                    open_chunks_auto_at(&src, dataset.opts(8_192), memory_bytes, now_micros)
-                }
+                BatchSize::Rows(rows) => open_chunks_at(
+                    &src,
+                    dataset.opts(rows, compression, dictionary),
+                    now_micros,
+                ),
+                BatchSize::Auto => open_chunks_auto_at(
+                    &src,
+                    dataset.opts(8_192, compression, dictionary),
+                    memory_bytes,
+                    now_micros,
+                ),
             }?;
             let schema = chunks.out_schema.clone();
             let schema = schema.ok_or_else(|| input("source expanded to no parquet files"))?;
@@ -325,9 +406,53 @@ fn execute(
             // destination leaves the source intact.
             check_dst_outside_src(&src, &dst)?;
             let sink = match (chunks.feedback(), batch_size) {
-                (Some(feedback), _) => ParquetSink::create_adaptive(schema, &dst, feedback),
-                (None, BatchSize::Rows(rows)) => ParquetSink::create(schema, &dst, rows),
-                (None, BatchSize::Auto) => ParquetSink::create(schema, &dst, 65_536),
+                (Some(feedback), _) => ParquetSink::create_adaptive_with_compression(
+                    schema,
+                    &dst,
+                    feedback,
+                    compression,
+                ),
+                (None, BatchSize::Rows(rows)) => {
+                    ParquetSink::create_with_compression(schema, &dst, rows, compression)
+                }
+                (None, BatchSize::Auto) => {
+                    ParquetSink::create_with_compression(schema, &dst, 65_536, compression)
+                }
+            }?;
+            let rows = sink.write_all(chunks)?;
+            writeln!(err, "wrote {rows} rows to {}", dst.display())?;
+        }
+        Command::DecodeIpc {
+            src,
+            dst,
+            dataset,
+            batch_size,
+            batch_memory_mb,
+            compression,
+            no_dictionary,
+        } => {
+            let compression = IpcCompression::from(compression);
+            let dictionary = !no_dictionary;
+            let memory_bytes = memory_bytes(batch_memory_mb)?;
+            let chunks = match batch_size {
+                BatchSize::Rows(rows) => open_chunks_at(
+                    &src,
+                    dataset.opts(rows, ParquetCompression::Snappy, dictionary),
+                    now_micros,
+                ),
+                BatchSize::Auto => open_chunks_auto_at(
+                    &src,
+                    dataset.opts(8_192, ParquetCompression::Snappy, dictionary),
+                    memory_bytes,
+                    now_micros,
+                ),
+            }?;
+            let schema = chunks.out_schema.clone();
+            let schema = schema.ok_or_else(|| input("source expanded to no parquet files"))?;
+            check_dst_outside_src(&src, &dst)?;
+            let sink = match chunks.feedback() {
+                Some(feedback) => IpcSink::create_adaptive(schema, &dst, compression, feedback),
+                None => IpcSink::create(schema, &dst, compression),
             }?;
             let rows = sink.write_all(chunks)?;
             writeln!(err, "wrote {rows} rows to {}", dst.display())?;
@@ -336,8 +461,9 @@ fn execute(
             src,
             dst_dir,
             dataset,
+            compression,
         } => {
-            let opts = dataset.opts(8_192);
+            let opts = dataset.opts(8_192, ParquetCompression::from(compression), false);
             let rows = decode_compact_at(&src, &dst_dir, opts, now_micros)?;
             let (vins, vehicles) = (rows.vins, rows.vehicles);
             let dst_dir = dst_dir.display();
