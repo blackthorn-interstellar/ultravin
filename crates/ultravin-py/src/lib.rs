@@ -2457,6 +2457,7 @@ fn decode_stream(
             year: year_column,
             columns: specs,
             names,
+            dictionary: false,
         };
         let decoder =
             ArrowDecoder::new_at(&input.schema(), &opts, now_micros).map_err(arrow_err)?;

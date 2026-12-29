@@ -264,7 +264,7 @@ fn main() {
         lines(input)
     };
     let schema = Arc::new(Schema::new(vec![Field::new("vin", DataType::Utf8, true)]));
-    let (batches, decoder) = if cell == "arrow" {
+    let (batches, decoder) = if cell == "arrow" || cell == "arrow-dict" {
         let batches = vins
             .chunks(ARROW_ROWS)
             .map(|c| {
@@ -274,6 +274,7 @@ fn main() {
             .collect();
         let opts = ultravin::ArrowOpts {
             columns: all_columns(),
+            dictionary: cell == "arrow-dict",
             ..Default::default()
         };
         (
@@ -309,6 +310,7 @@ fn main() {
             ultravin::decode_batch_jsonl_at(c, None, now, false)
         }),
         "arrow" => arrow(&batches, decoder.as_ref().expect("arrow decoder"), secs),
+        "arrow-dict" => arrow(&batches, decoder.as_ref().expect("arrow decoder"), secs),
         "parquet" => parquet(Path::new(input), out.expect("parquet needs OUT")),
         other => panic!("unknown cell {other}"),
     };

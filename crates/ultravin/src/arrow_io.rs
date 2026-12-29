@@ -162,6 +162,9 @@ pub struct ArrowOpts {
     pub columns: Vec<ColumnSpec>,
     /// How to label the projected columns; defaults to the variable name.
     pub names: ColumnNames,
+    /// Emit projected text columns as `Dictionary(Int32, Utf8)` instead of
+    /// flat `Utf8`. Passthrough `vin` stays `Utf8`. Defaults to `false`.
+    pub dictionary: bool,
 }
 
 /// A decoder bound to one input schema: `RecordBatch` in, `RecordBatch` out.
@@ -178,6 +181,7 @@ pub struct ArrowDecoder {
     metas: Vec<IdMeta>,
     out_schema: SchemaRef,
     now_micros: i64,
+    dictionary: bool,
 }
 
 impl ArrowDecoder {
@@ -203,7 +207,15 @@ impl ArrowDecoder {
             )
         })?;
         let year_idx = year_by_name(in_schema, opts.year.as_deref())?;
-        ArrowDecoder::with_columns_at(in_schema, vin_idx, year_idx, metas, opts.names, now_micros)
+        ArrowDecoder::with_columns_impl(
+            in_schema,
+            vin_idx,
+            year_idx,
+            metas,
+            opts.names,
+            now_micros,
+            opts.dictionary,
+        )
     }
 
     /// Bind a decoder to `in_schema` with the columns already resolved — for a
@@ -216,6 +228,20 @@ impl ArrowDecoder {
         metas: Vec<IdMeta>,
         names: ColumnNames,
         now_micros: i64,
+    ) -> Result<ArrowDecoder, ArrowError> {
+        ArrowDecoder::with_columns_impl(
+            in_schema, vin_idx, year_idx, metas, names, now_micros, false,
+        )
+    }
+
+    fn with_columns_impl(
+        in_schema: &SchemaRef,
+        vin_idx: usize,
+        year_idx: Option<usize>,
+        metas: Vec<IdMeta>,
+        names: ColumnNames,
+        now_micros: i64,
+        dictionary: bool,
     ) -> Result<ArrowDecoder, ArrowError> {
         if vin_idx >= in_schema.fields().len() {
             return Err(ArrowError::Config(format!(
@@ -264,7 +290,7 @@ impl ArrowDecoder {
                 )));
             }
         }
-        let base = build_out_schema(in_schema, vin_idx, year_idx, &metas, names)?;
+        let base = build_out_schema(in_schema, vin_idx, year_idx, &metas, names, dictionary)?;
         let provenance = crate::provenance();
         let mut metadata = base.metadata().clone();
         metadata.insert("ultravin.data_month".into(), provenance.data_month.into());
@@ -284,6 +310,7 @@ impl ArrowDecoder {
             metas,
             out_schema,
             now_micros,
+            dictionary,
         })
     }
 
@@ -316,18 +343,7 @@ impl ArrowDecoder {
         let mut seen = crate::hash::IntSet::<usize>::default();
         let mut owned = 0usize;
         for column in output.columns().iter().skip(passthrough) {
-            let data = column.to_data();
-            for buf in data.buffers() {
-                if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
-                    owned += buf.len();
-                }
-            }
-            if let Some(nulls) = data.nulls() {
-                let buf = nulls.buffer();
-                if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
-                    owned += buf.len();
-                }
-            }
+            owned += unique_array_bytes(column.as_ref(), &mut seen);
         }
         let vin = output.column(0).as_string::<i32>();
         let offsets = vin.value_offsets();
@@ -386,8 +402,13 @@ impl ArrowDecoder {
                 .collect()
         });
 
-        let (model_year, decoded) =
-            decode_arrays(&vins, years.as_deref(), &self.metas, self.now_micros)?;
+        let (model_year, decoded) = decode_arrays(
+            &vins,
+            years.as_deref(),
+            &self.metas,
+            self.now_micros,
+            self.dictionary,
+        )?;
 
         let mut cols: Vec<ArrayRef> = Vec::with_capacity(self.metas.len() + 3);
         cols.push(vin_arr);
@@ -751,15 +772,50 @@ pub(crate) use results::{ResultColumns, ResultProjection};
 /// The decoded model year and one array per projected column, a row per VIN.
 type Decoded = (Vec<Option<i32>>, Vec<ArrayRef>);
 
+fn unique_array_bytes(array: &dyn Array, seen: &mut crate::hash::IntSet<usize>) -> usize {
+    let data = array.to_data();
+    let mut owned = 0usize;
+    for buf in data.buffers() {
+        if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
+            owned += buf.len();
+        }
+    }
+    if let Some(nulls) = data.nulls() {
+        let buf = nulls.buffer();
+        if !buf.is_empty() && seen.insert(buf.as_ptr() as usize) {
+            owned += buf.len();
+        }
+    }
+    if let Some(dict) = array
+        .as_any()
+        .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::Int32Type>>()
+    {
+        owned += unique_array_bytes(dict.values().as_ref(), seen);
+    }
+    owned
+}
+
+fn projected_data_type(dtype: IdsDType, dictionary: bool) -> DataType {
+    match dtype {
+        IdsDType::Str if dictionary => {
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+        }
+        IdsDType::Str => DataType::Utf8,
+        IdsDType::Int => DataType::Int64,
+        IdsDType::Float => DataType::Float64,
+    }
+}
+
 fn decode_arrays(
     vins: &[&str],
     years: Option<&[Option<i32>]>,
     metas: &[IdMeta],
     now_micros: i64,
+    dictionary: bool,
 ) -> Result<Decoded, ArrowError> {
     match Repeats::find(vins, years) {
-        Some(repeats) => repeats.decode(vins, years, metas, now_micros),
-        None => decode_rows(vins, years, metas, now_micros).map(|(decoded, _)| decoded),
+        Some(repeats) => repeats.decode(vins, years, metas, now_micros, dictionary),
+        None => decode_rows(vins, years, metas, now_micros, dictionary).map(|(decoded, _)| decoded),
     }
 }
 
@@ -897,6 +953,7 @@ impl Repeats {
         years: Option<&[Option<i32>]>,
         metas: &[IdMeta],
         now_micros: i64,
+        dictionary: bool,
     ) -> Result<Decoded, ArrowError> {
         let pick = |rows: &[u32]| {
             let vins: Vec<&str> = rows.iter().map(|&r| vins[r as usize]).collect();
@@ -911,8 +968,13 @@ impl Repeats {
             .filter(|&row| self.first[row as usize] == row)
             .collect();
         let (first_vins, first_years) = pick(&firsts);
-        let ((mut model_year, mut columns), clean) =
-            decode_rows(&first_vins, first_years.as_deref(), metas, now_micros)?;
+        let ((mut model_year, mut columns), clean) = decode_rows(
+            &first_vins,
+            first_years.as_deref(),
+            metas,
+            now_micros,
+            false,
+        )?;
         // Where each row's columns are: an index into the decoded rows.
         let mut slot = vec![u32::MAX; self.first.len()];
         for (at, &row) in firsts.iter().enumerate() {
@@ -927,7 +989,7 @@ impl Repeats {
         if !rest.is_empty() {
             let (rest_vins, rest_years) = pick(&rest);
             let ((rest_year, rest_columns), _) =
-                decode_rows(&rest_vins, rest_years.as_deref(), metas, now_micros)?;
+                decode_rows(&rest_vins, rest_years.as_deref(), metas, now_micros, false)?;
             for (at, &row) in rest.iter().enumerate() {
                 slot[row as usize] = (firsts.len() + at) as u32;
             }
@@ -945,7 +1007,7 @@ impl Repeats {
             }
         }
         let model_year = slot.iter().map(|&s| model_year[s as usize]).collect();
-        Ok((model_year, Runs::of(&slot).gather(&columns)))
+        Ok((model_year, Runs::of(&slot).gather(&columns, dictionary)))
     }
 }
 
@@ -979,22 +1041,28 @@ impl Runs {
     /// decoder pool: allocating them on pool threads and freeing them on the
     /// caller's left each pool thread's allocator holding its own share of old
     /// batches (+25% peak RSS at 8 workers).
-    fn gather(&self, columns: &[ArrayRef]) -> Vec<ArrayRef> {
+    fn gather(&self, columns: &[ArrayRef], dictionary: bool) -> Vec<ArrayRef> {
         use rayon::prelude::*;
         let decoded_rows = columns.first().map_or(0, |c| c.len());
         let mut counts = vec![0u32; decoded_rows];
         for &(s, n) in &self.runs {
             counts[s as usize] += n;
         }
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let mut null_templates: Option<NullTemplates> = None;
         let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
         let mut active: Vec<(usize, Space)> = Vec::with_capacity(columns.len());
         for (ci, column) in columns.iter().enumerate() {
             if column.null_count() == column.len() {
                 let templates = null_templates.get_or_insert_with(|| NullTemplates::new(self.rows));
-                out[ci] = Some(templates.array(column.data_type()));
+                let dt = if dictionary && column.data_type() == &DataType::Utf8 {
+                    &dict_dt
+                } else {
+                    column.data_type()
+                };
+                out[ci] = Some(templates.array(dt));
             } else {
-                active.push((ci, self.space(column, &counts)));
+                active.push((ci, self.space(column, &counts, dictionary)));
             }
         }
         if !active.is_empty() {
@@ -1016,9 +1084,10 @@ impl Runs {
             .collect()
     }
 
-    fn space(&self, column: &ArrayRef, counts: &[u32]) -> Space {
+    fn space(&self, column: &ArrayRef, counts: &[u32], dictionary: bool) -> Space {
         let nulls = (column.null_count() > 0).then(|| vec![0u8; self.rows.div_ceil(8)]);
         let values = match column.data_type() {
+            DataType::Utf8 if dictionary => Values::Dict(Vec::with_capacity(self.rows)),
             DataType::Utf8 => {
                 let offsets = column.as_string::<i32>().value_offsets();
                 let bytes: usize = offsets
@@ -1042,8 +1111,19 @@ impl Runs {
 
     fn fill(&self, column: &ArrayRef, space: Space) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
-        if let Values::Str(values, ends) = space.values {
-            return Arc::new(self.strings(column.as_string::<i32>(), values, ends, space.nulls));
+        match space.values {
+            Values::Str(values, ends) => {
+                return Arc::new(self.strings(
+                    column.as_string::<i32>(),
+                    values,
+                    ends,
+                    space.nulls,
+                ));
+            }
+            Values::Dict(keys) => {
+                return Arc::new(self.dict_strings(column.as_string::<i32>(), keys, space.nulls));
+            }
+            _ => {}
         }
         let nulls = space.nulls.map(|mut bits| {
             let source = column
@@ -1064,13 +1144,105 @@ impl Runs {
             ))
         });
         match space.values {
-            Values::Str(..) => unreachable!("handled above"),
+            Values::Str(..) | Values::Dict(..) => unreachable!("handled above"),
             Values::Int(values) => {
                 Arc::new(self.primitives(column.as_primitive::<Int64Type>(), values, nulls))
             }
             Values::Float(values) => {
                 Arc::new(self.primitives(column.as_primitive::<Float64Type>(), values, nulls))
             }
+        }
+    }
+
+    fn dict_strings(
+        &self,
+        column: &arrow_array::StringArray,
+        mut keys: Vec<i32>,
+        mut dst_nulls: Option<Vec<u8>>,
+    ) -> arrow_array::DictionaryArray<arrow_array::types::Int32Type> {
+        let mut dict = HashMap::<&str, i32, crate::hash::FxBuildHasher>::with_capacity_and_hasher(
+            column.len().min(64),
+            Default::default(),
+        );
+        let mut dict_values = Vec::<u8>::new();
+        let mut dict_offsets = Vec::<i32>::with_capacity(column.len().min(64) + 1);
+        dict_offsets.push(0);
+        let mut remap = Vec::<i32>::with_capacity(column.len());
+        let src_nulls = dst_nulls.as_ref().map(|_| {
+            column
+                .nulls()
+                .expect("space for nulls only when there are some")
+        });
+        for s in 0..column.len() {
+            if src_nulls.is_some_and(|n| !n.is_valid(s)) {
+                remap.push(0);
+                continue;
+            }
+            let val = column.value(s);
+            let key = match dict.get(val) {
+                Some(&k) => k,
+                None => {
+                    let k = i32::try_from(dict.len())
+                        .expect("a decoded dictionary column exceeds i32::MAX unique values");
+                    dict_values.extend_from_slice(val.as_bytes());
+                    let next_off = i32::try_from(dict_values.len())
+                        .expect("a decoded dictionary column holds over 2 GiB of unique text");
+                    dict_offsets.push(next_off);
+                    dict.insert(val, k);
+                    k
+                }
+            };
+            remap.push(key);
+        }
+        // SAFETY: `dict_offsets` starts at 0 and grows monotonically by valid
+        // UTF-8 byte lengths from `column`.
+        let values: ArrayRef = Arc::new(unsafe {
+            arrow_array::StringArray::new_unchecked(
+                arrow_buffer::OffsetBuffer::new_unchecked(dict_offsets.into()),
+                dict_values.into(),
+                None,
+            )
+        });
+        if dst_nulls.is_none() && values.len() == 1 {
+            keys.resize(self.rows, 0);
+            let key_arr = Int32Array::new(keys.into(), None);
+            // SAFETY: every key is 0 and `values` has length 1.
+            return unsafe { arrow_array::DictionaryArray::new_unchecked(key_arr, values) };
+        }
+        debug_assert!(keys.capacity() >= self.rows);
+        // SAFETY: `Runs::space` reserved `self.rows` slots in `keys` and
+        // `self.rows.div_ceil(8)` bytes in `dst_nulls`. Every non-null run
+        // writes a key strictly in `0..values.len()`.
+        unsafe {
+            let k_base = keys.as_mut_ptr();
+            let mut pos = 0usize;
+            for &(s, n) in &self.runs {
+                let s = s as usize;
+                let count = n as usize;
+                if let (Some(bits), Some(src_nulls)) = (&mut dst_nulls, src_nulls) {
+                    if src_nulls.is_valid(s) {
+                        set_bits(bits, pos, count);
+                    }
+                }
+                let key = remap[s];
+                if count == 1 {
+                    *k_base.add(pos) = key;
+                } else {
+                    crate::simd::fill_linear_i32(k_base.add(pos), key, 0, count);
+                }
+                pos += count;
+            }
+            debug_assert_eq!(pos, self.rows);
+            keys.set_len(pos);
+            let nulls = dst_nulls.map(|bits| {
+                arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
+                    arrow_buffer::Buffer::from_vec(bits),
+                    0,
+                    self.rows,
+                ))
+            });
+            let key_arr = Int32Array::new(keys.into(), nulls);
+            arrow_array::DictionaryArray::new_unchecked(key_arr, values)
         }
     }
 
@@ -1269,6 +1441,8 @@ struct NullTemplates {
     str_offsets: Option<arrow_buffer::OffsetBuffer<i32>>,
     empty_bytes: arrow_buffer::Buffer,
     zero_words: Option<arrow_buffer::Buffer>,
+    zero_i32: Option<arrow_buffer::Buffer>,
+    empty_utf8: Option<ArrayRef>,
 }
 
 impl NullTemplates {
@@ -1281,6 +1455,8 @@ impl NullTemplates {
             str_offsets: None,
             empty_bytes: arrow_buffer::Buffer::from_vec(Vec::<u8>::new()),
             zero_words: None,
+            zero_i32: None,
+            empty_utf8: None,
         }
     }
 
@@ -1301,6 +1477,26 @@ impl NullTemplates {
                         offsets,
                         self.empty_bytes.clone(),
                         Some(self.nulls.clone()),
+                    )
+                })
+            }
+            DataType::Dictionary(k, v) if **k == DataType::Int32 && **v == DataType::Utf8 => {
+                let buf = self
+                    .zero_i32
+                    .get_or_insert_with(|| arrow_buffer::Buffer::from_vec(vec![0i32; self.rows]))
+                    .clone();
+                let keys = Int32Array::new(
+                    arrow_buffer::ScalarBuffer::<i32>::new(buf, 0, self.rows),
+                    Some(self.nulls.clone()),
+                );
+                let values = self
+                    .empty_utf8
+                    .get_or_insert_with(|| new_empty_array(&DataType::Utf8))
+                    .clone();
+                // SAFETY: every key in `keys` is null, so an empty dictionary is valid.
+                Arc::new(unsafe {
+                    arrow_array::DictionaryArray::<arrow_array::types::Int32Type>::new_unchecked(
+                        keys, values,
                     )
                 })
             }
@@ -1341,6 +1537,7 @@ impl Space {
     fn work_bytes(&self) -> usize {
         match &self.values {
             Values::Str(bytes, ends) => bytes.capacity() + ends.capacity() * 4,
+            Values::Dict(keys) => keys.capacity() * 4,
             Values::Int(v) => v.capacity() * 8,
             Values::Float(v) => v.capacity() * 8,
         }
@@ -1350,8 +1547,75 @@ impl Space {
 enum Values {
     /// Value bytes and offsets.
     Str(Vec<u8>, Vec<i32>),
+    Dict(Vec<i32>),
     Int(Vec<i64>),
     Float(Vec<f64>),
+}
+
+/// Encode chunk `StringArray`s directly into one deduplicated
+/// `DictionaryArray<Int32Type>` without concatenating flat strings first.
+fn chunks_to_dict(
+    parts: &[ArrayRef],
+    total_rows: usize,
+) -> arrow_array::DictionaryArray<arrow_array::types::Int32Type> {
+    let any_nulls = parts.iter().any(|p| p.null_count() > 0);
+    let mut dict = HashMap::<&str, i32, crate::hash::FxBuildHasher>::with_capacity_and_hasher(
+        total_rows.min(64),
+        Default::default(),
+    );
+    let mut dict_values = Vec::<u8>::new();
+    let mut dict_offsets = Vec::<i32>::with_capacity(total_rows.min(64) + 1);
+    dict_offsets.push(0);
+    let mut keys = Vec::<i32>::with_capacity(total_rows);
+    let mut dst_nulls = any_nulls.then(|| vec![0u8; total_rows.div_ceil(8)]);
+    let mut row = 0usize;
+    for part in parts {
+        let arr = part.as_string::<i32>();
+        let part_nulls = arr.nulls();
+        for i in 0..arr.len() {
+            if part_nulls.is_some_and(|n| !n.is_valid(i)) {
+                keys.push(0);
+                row += 1;
+                continue;
+            }
+            if let Some(bits) = &mut dst_nulls {
+                bits[row >> 3] |= 1 << (row & 7);
+            }
+            let val = arr.value(i);
+            let key = match dict.get(val) {
+                Some(&k) => k,
+                None => {
+                    let k = i32::try_from(dict.len())
+                        .expect("a decoded dictionary column exceeds i32::MAX unique values");
+                    dict_values.extend_from_slice(val.as_bytes());
+                    let next_off = i32::try_from(dict_values.len())
+                        .expect("a decoded dictionary column holds over 2 GiB of unique text");
+                    dict_offsets.push(next_off);
+                    dict.insert(val, k);
+                    k
+                }
+            };
+            keys.push(key);
+            row += 1;
+        }
+    }
+    // SAFETY: `dict_offsets` starts at 0 and grows monotonically by valid UTF-8
+    // byte lengths from `parts`, and every non-null key is in `0..dict.len()`.
+    unsafe {
+        let values: ArrayRef = Arc::new(arrow_array::StringArray::new_unchecked(
+            arrow_buffer::OffsetBuffer::new_unchecked(dict_offsets.into()),
+            dict_values.into(),
+            None,
+        ));
+        let nulls = dst_nulls.map(|bits| {
+            arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
+                arrow_buffer::Buffer::from_vec(bits),
+                0,
+                total_rows,
+            ))
+        });
+        arrow_array::DictionaryArray::new_unchecked(Int32Array::new(keys.into(), nulls), values)
+    }
 }
 
 /// Decode every row; also says which rows decoded clean.
@@ -1360,6 +1624,7 @@ fn decode_rows(
     years: Option<&[Option<i32>]>,
     metas: &[IdMeta],
     now_micros: i64,
+    dictionary: bool,
 ) -> Result<(Decoded, Vec<bool>), ArrowError> {
     use rayon::prelude::*;
     let mut chunks = decode_chunks_at(vins, years, metas, ArrowColumn::new, now_micros);
@@ -1373,13 +1638,7 @@ fn decode_rows(
     if chunks.is_empty() {
         let columns = metas
             .iter()
-            .map(|meta| {
-                new_empty_array(&match meta.dtype {
-                    IdsDType::Str => DataType::Utf8,
-                    IdsDType::Int => DataType::Int64,
-                    IdsDType::Float => DataType::Float64,
-                })
-            })
+            .map(|meta| new_empty_array(&projected_data_type(meta.dtype, dictionary)))
             .collect();
         return Ok(((model_year, columns), clean));
     }
@@ -1388,11 +1647,7 @@ fn decode_rows(
     let mut active_cols: Vec<(usize, &IdMeta)> = Vec::new();
     for (ci, meta) in metas.iter().enumerate() {
         if chunks.iter().all(|c| c.columns[ci].is_all_null()) {
-            let dt = match meta.dtype {
-                IdsDType::Str => DataType::Utf8,
-                IdsDType::Int => DataType::Int64,
-                IdsDType::Float => DataType::Float64,
-            };
+            let dt = projected_data_type(meta.dtype, dictionary);
             let templates = null_templates.get_or_insert_with(|| NullTemplates::new(total_rows));
             out[ci] = Some(templates.array(&dt));
         } else {
@@ -1416,7 +1671,9 @@ fn decode_rows(
                 .map(|(ci, meta, mut col_chunks)| {
                     let parts: Vec<ArrayRef> =
                         col_chunks.iter_mut().map(ArrowColumn::finish).collect();
-                    let arr = if parts.len() == 1 {
+                    let arr = if dictionary && meta.dtype == IdsDType::Str {
+                        Arc::new(chunks_to_dict(&parts, total_rows)) as ArrayRef
+                    } else if parts.len() == 1 {
                         parts.into_iter().next().unwrap()
                     } else {
                         let refs: Vec<&dyn Array> = parts.iter().map(Arc::as_ref).collect();
@@ -1610,6 +1867,7 @@ fn build_out_schema(
     year_idx: Option<usize>,
     metas: &[IdMeta],
     names: ColumnNames,
+    dictionary: bool,
 ) -> Result<SchemaRef, ArrowError> {
     let mut fields: Vec<Field> = Vec::with_capacity(metas.len() + 3);
     fields.push(Field::new(
@@ -1631,11 +1889,7 @@ fn build_out_schema(
     taken.push(DECODED_YEAR.to_string());
     fields.push(Field::new(DECODED_YEAR, DataType::Int32, true));
     for m in metas {
-        let dt = match m.dtype {
-            IdsDType::Str => DataType::Utf8,
-            IdsDType::Int => DataType::Int64,
-            IdsDType::Float => DataType::Float64,
-        };
+        let dt = projected_data_type(m.dtype, dictionary);
         // The label depends on the naming mode, so the collision check has to be
         // on the label — an input column called `attr_26` collides under `Id`
         // naming exactly as one called `Make` does under `Variable`.
@@ -2176,10 +2430,11 @@ mod tests {
             for years in [None, Some(&years[range.clone()])] {
                 let vins = &vins[range.clone()];
                 let ((model_year, columns), clean) =
-                    decode_rows(vins, years, &metas, NOW).expect("direct");
+                    decode_rows(vins, years, &metas, NOW, false).expect("direct");
                 let repeats = Repeats::group(vins, years);
-                let (reused_year, reused) =
-                    repeats.decode(vins, years, &metas, NOW).expect("reused");
+                let (reused_year, reused) = repeats
+                    .decode(vins, years, &metas, NOW, false)
+                    .expect("reused");
                 assert_eq!(reused_year, model_year, "rows {range:?}");
                 assert_eq!(reused.len(), columns.len());
                 for ((got, want), meta) in reused.iter().zip(&columns).zip(&metas) {
@@ -2232,7 +2487,7 @@ mod tests {
                 let part_vins: Vec<&str> = vin.iter().map(|v| v.unwrap_or("")).collect();
                 let part_years = &years[start..start + part.num_rows()];
                 let ((model_year, columns), _) =
-                    decode_rows(&part_vins, Some(part_years), decoder.columns(), NOW)
+                    decode_rows(&part_vins, Some(part_years), decoder.columns(), NOW, false)
                         .expect("direct");
                 assert_eq!(got.column(2).as_ref(), &Int32Array::from(model_year));
                 for (got, want) in got.columns()[3..].iter().zip(&columns) {
@@ -2321,5 +2576,148 @@ mod tests {
         assert_eq!(arr.value(5), "hello");
         assert_eq!(arr.value(6), "");
         assert_eq!(arr.value(11), "past-capacity");
+    }
+
+    #[test]
+    fn dictionary_output_matches_utf8_on_small_empty_and_all_null_batches() {
+        if !loaded() {
+            return;
+        }
+        let specs = all_columns()
+            .into_iter()
+            .map(|m| ColumnSpec::Id(m.id))
+            .collect::<Vec<_>>();
+        let dict_opts = ArrowOpts {
+            columns: specs.clone(),
+            dictionary: true,
+            ..Default::default()
+        };
+        let flat_opts = opts(specs);
+
+        for input in [
+            batch(vec![utf8("vin", &[])]),
+            batch(vec![
+                utf8(
+                    "vin",
+                    &[Some(HONDA), Some(FORD), None, Some("nope"), Some("")],
+                ),
+                i32s("year", &[None, None, Some(2010), None, None]),
+            ]),
+        ] {
+            let flat_dec = ArrowDecoder::new_at(&input.schema(), &flat_opts, NOW).expect("flat");
+            let dict_dec = ArrowDecoder::new_at(&input.schema(), &dict_opts, NOW).expect("dict");
+            let flat = flat_dec.decode_batch(&input).expect("flat decode");
+            let dict = dict_dec.decode_batch(&input).expect("dict decode");
+            assert_eq!(dict.num_rows(), flat.num_rows());
+            assert_eq!(dict.schema().fields().len(), flat.schema().fields().len());
+            assert_eq!(dict.column(0).data_type(), &DataType::Utf8);
+            let mut saw_dict = false;
+            let mut saw_all_null_dict = false;
+            for (ci, (df, ff)) in dict
+                .schema()
+                .fields()
+                .iter()
+                .zip(flat.schema().fields())
+                .enumerate()
+            {
+                assert_eq!(df.name(), ff.name());
+                assert_eq!(df.metadata(), ff.metadata());
+                let da = dict.column(ci);
+                let fa = flat.column(ci);
+                da.to_data().validate_full().expect("valid array");
+                if matches!(df.data_type(), DataType::Dictionary(k, v) if **k == DataType::Int32 && **v == DataType::Utf8)
+                {
+                    saw_dict = true;
+                    if da.null_count() == da.len() {
+                        saw_all_null_dict = true;
+                    }
+                    let back = cast(da, &DataType::Utf8).expect("cast dict to utf8");
+                    assert_eq!(back.as_ref(), fa.as_ref(), "column {}", df.name());
+                } else {
+                    assert_eq!(df.data_type(), ff.data_type());
+                    assert_eq!(da.as_ref(), fa.as_ref(), "column {}", df.name());
+                }
+            }
+            assert!(saw_dict);
+            assert!(saw_all_null_dict);
+        }
+    }
+
+    #[test]
+    fn dictionary_output_matches_utf8_across_repeating_and_non_repeating_batches() {
+        if !loaded() {
+            return;
+        }
+        let (vins, years, distinct) = mixed_input();
+        let input = batch(vec![
+            utf8(
+                "vin",
+                &vins.iter().map(|v| Some(v.as_str())).collect::<Vec<_>>(),
+            ),
+            i32s("year", &years),
+        ]);
+        let specs: Vec<ColumnSpec> = all_columns().iter().map(|m| ColumnSpec::Id(m.id)).collect();
+        let flat_dec =
+            ArrowDecoder::new_at(&input.schema(), &opts(specs.clone()), NOW).expect("flat");
+        let dict_dec = ArrowDecoder::new_at(
+            &input.schema(),
+            &ArrowOpts {
+                columns: specs,
+                dictionary: true,
+                ..Default::default()
+            },
+            NOW,
+        )
+        .expect("dict");
+        // Exercise both the repeating `Runs::dict_strings` path and the
+        // non-repeating `chunks_to_dict` path.
+        for slice in [
+            input.slice(0, 4_096),
+            input.slice(distinct.start, distinct.len()),
+        ] {
+            let flat = flat_dec.decode_batch(&slice).expect("flat decode");
+            let dict = dict_dec.decode_batch(&slice).expect("dict decode");
+            for (ci, (df, _ff)) in dict
+                .schema()
+                .fields()
+                .iter()
+                .zip(flat.schema().fields())
+                .enumerate()
+            {
+                let da = dict.column(ci);
+                let fa = flat.column(ci);
+                da.to_data().validate_full().expect("valid array");
+                if matches!(df.data_type(), DataType::Dictionary(k, v) if **k == DataType::Int32 && **v == DataType::Utf8)
+                {
+                    let back = cast(da, &DataType::Utf8).expect("cast dict to utf8");
+                    assert_eq!(back.as_ref(), fa.as_ref(), "column {}", df.name());
+                } else {
+                    assert_eq!(da.as_ref(), fa.as_ref(), "column {}", df.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn working_bytes_counts_dictionary_buffers() {
+        if !loaded() {
+            return;
+        }
+        let vins = vec![Some(HONDA); 4_096];
+        let input = batch(vec![utf8("vin", &vins)]);
+        let d = ArrowDecoder::new_at(
+            &input.schema(),
+            &ArrowOpts {
+                columns: ids(&[MAKE]),
+                dictionary: true,
+                ..Default::default()
+            },
+            NOW,
+        )
+        .expect("dict decoder");
+        let out = d.decode_batch(&input).expect("decode");
+        // Keys buffer alone is 4,096 * 4 = 16,384 bytes plus decoded_model_year
+        // (16,384 bytes) plus dictionary values and passthrough VIN bytes.
+        assert!(d.batch_working_bytes(&out) > 32_768);
     }
 }
