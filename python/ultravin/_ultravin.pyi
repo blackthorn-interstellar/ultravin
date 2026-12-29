@@ -64,6 +64,7 @@ def decode(vin: str, *, year: int | None = None, full: bool = False, now: dateti
     in the best-pass scoring — so a plausible hint can win and set
     ``model_year``. In or out of that window, a year that contradicts the
     decoded model year adds error code 12, exactly as the vPIC procedure does.
+    A few VIN prefixes have their year pinned by NHTSA; no hint overrides those.
 
     Returns a dict with keys: ``vin``, ``wmi``, ``descriptor``, ``model_year``
     (int | None), ``error_codes`` (list[int]), ``check_digit_valid`` (bool),

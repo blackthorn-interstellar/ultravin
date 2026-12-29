@@ -422,7 +422,8 @@ pub fn current_year_at(now_micros: i64) -> i32 {
 /// candidates it gets its own decode pass, which competes in the best-pass
 /// scoring (with the +10000 bonus for a pass whose decoded year matches it).
 /// In or out of that window, a caller year that contradicts a pass's decoded
-/// year flags error 12 on that pass.
+/// year flags error 12 on that pass. A VIN whose year NHTSA pins by descriptor
+/// (`vpic.VinDescriptor`) keeps that year whatever the caller passes.
 pub fn decode(input: &str, year: Option<i32>) -> DecodeResult<'static> {
     Db::embedded().decode(input, year)
 }
@@ -1938,15 +1939,37 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
     let v_limit = current_year + 2;
     let plan = year::resolve_years_with_wmi(&vin, db, context.any_wmi, current_year);
 
-    // Pass 1 (descriptor/dmy) is permanently dead in the proc — skipped here.
     let mut passes = workspace.take_passes();
     // Shared by every pass of this decode: the key scan does not vary with year.
     let mut scan = decode::PatternScan::default();
     let mut model_year_source = std::borrow::Cow::Borrowed(decode::DEFAULT_MODEL_YEAR_SOURCE);
     let mut do3and4 = true;
 
+    // Pass 1: a year pinned to the descriptor replaces every other pass.
+    let dmy = db.descriptor_years().get(&descriptor).copied();
+    let dmy = dmy.filter(|y| (1980..=v_limit).contains(y));
+    if let Some(dmy) = dmy {
+        do3and4 = false;
+        passes.extend(run_pass(
+            db,
+            &vin,
+            &var_wmi,
+            var_keys.as_str(),
+            &descriptor,
+            1,
+            Some(dmy),
+            &descriptor,
+            true,
+            caller_year.is_some_and(|yc| yc != dmy),
+            &mut scan,
+            i32::MIN,
+            &context,
+            workspace,
+        ));
+    }
+
     // Pass 2: caller year, only when in [1980, v_limit] and not already a candidate.
-    if let Some(yc) = caller_year {
+    if let Some(yc) = caller_year.filter(|_| dmy.is_none()) {
         if (1980..=v_limit).contains(&yc) {
             if Some(yc) == plan.rmy || Some(yc) == plan.omy {
                 // SQL sets @do3and4 = 1 here; it is already 1, so this arm is a

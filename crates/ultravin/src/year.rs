@@ -62,8 +62,8 @@ pub struct YearPlan {
 }
 
 /// Port of the wrapper's year computation: `rmy`/`omy`/`conclusive`, including
-/// the `altMY` ±30 schema-count swap (only when conclusive). The dead descriptor
-/// pass is skipped (it never runs in the proc — see vpic/procs/spvindecode.sql).
+/// the `altMY` ±30 schema-count swap (only when conclusive). A year
+/// pinned to the VIN descriptor (pass 1) overrides all of it.
 #[cfg(test)]
 pub(crate) fn resolve_years(vin: &str, var_wmi: &str, db: &Db, current_year: i32) -> YearPlan {
     resolve_years_with_wmi(vin, db, db.wmi_any(var_wmi), current_year)

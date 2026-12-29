@@ -260,7 +260,7 @@ result — so the list is always this month's dump; the full report rides out as
 run's `data-refresh-report` artifact. A month-over-month change in the list is the
 expected signal, not a failure — it self-documents in the refresh PR diff.
 
-Four cells worked through, the ones five still-registered `clean-decode` VINs
+Six cells worked through, the ones seven still-registered `clean-decode` VINs
 land on. (Dump 2026_09 rebuilt the Honda `MLH`/`JH2` cache cells that this
 section originally walked through; dump 2026_10 rebuilt the Kawasaki
 `JKA`/`JKB` cells — the 23 restrictive and omitted-row members now match the
@@ -320,12 +320,12 @@ at, and the registry records it as each entry's `scope`:
    observation names no VIN position, so the cell list cannot excuse it; those
    VINs are registered individually (see §4).
 
-3. **The whole decode** (`clean-decode`, 5 VINs still registered individually
+3. **The whole decode** (`clean-decode`, 7 VINs still registered individually
    after 2026_09 healed 160 Honda/Yamaha/JYA members and 2026_10 healed 23
-   Kawasaki `JKA`/`JKB` members; the five worked through here are
+   Kawasaki `JKA`/`JKB` members; the seven worked through here are
    `10TAK8H20RSAA0000`, `10T2CE2A?LPY1111S`, `10TAFZ9F?TS1691BA`,
-   `10TAA68Y6J1111111`, and
-   `10TAA68L0J1111111`). Same cells, but these
+   `10TAA68Y6J1111111`, `10TAA68L0J1111111`,
+   `10RL66F68TAAA0000` and `1VRG000A8MFAA0000`). Same cells, but these
    VINs have an *inconclusive* model year — `fVinModelYear2` cannot choose
    between the two halves of position 10's 30-year cycle, so both years get a
    decode pass and the best-of scoring picks one. Running the oracle's own
@@ -446,6 +446,22 @@ at, and the registry records it as each entry's `scope`:
 
    Deleting the cell's 91 rows → oracle MY=1988 codes=`3,14` parity_now=True
    on both VINs.
+
+   `10RL66F68TAAA0000` and `1VRG000A8MFAA0000` joined in 2026_12, both with an
+   inconclusive year and a cell the cache left short. `(10R, 2026)` lacks `6` at
+   positions 5 and 8, which schema 29597 keys `*6` and `****[6S]` contribute;
+   `(1VR, 2021)` lacks `G` at position 4, which schema 10056 key `G***1`
+   contributes. The oracle penalizes its own 2026 and 2021 passes and falls back
+   to 1996 and 1991; ultravin keeps the later year. Emptying each cell in a
+   rolled-back transaction made the oracle answer as ultravin does:
+
+   ```
+    cell        | position | cache         | extract
+   -------------+----------+---------------+----------------
+    (10R, 2026) |        5 | 459AEH        | 45679AEH
+    (10R, 2026) |        8 | 245HLW        | 2456HLRSW
+    (1VR, 2021) |        4 | 24679ABCNTVYZ | 24679ABCGNTVYZ
+   ```
 
    The 2026-11-18 backlog drain found a live **permissive** member of the same
    mechanism. The probe VIN has an inconclusive position-10 year (`T`), so

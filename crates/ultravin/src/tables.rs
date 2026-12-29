@@ -156,6 +156,8 @@ pub const LOOKUP_TABLES: &[&str] = &[
     "fueltankmaterial",
     "combinedbrakingsystem",
     "wheeliemitigation",
+    // Not an element lookup: `id` is the model year, `name` the VIN descriptor.
+    VIN_DESCRIPTOR,
 ];
 
 /// The lookup source table backing a given element id (port of the
@@ -238,6 +240,9 @@ pub fn lookup_table_for_element(element_id: i32) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// `vpic.VinDescriptor`: VIN prefixes NHTSA pins to one model year.
+pub const VIN_DESCRIPTOR: &str = "vindescriptor";
 
 /// The `tag` for a lookup table name, or `None` if it is not a lookup source.
 pub fn tag_of_table(name: &str) -> Option<u16> {

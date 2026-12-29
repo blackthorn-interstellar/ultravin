@@ -147,6 +147,9 @@ pub struct Db {
     /// a hash set, so crafted VINs can at worst saturate it (every lookup then
     /// takes the exact search), never build probe chains.
     vinexception_filter: OnceLock<Box<[u64]>>,
+    /// `vpic.VinDescriptor`: descriptor -> model year. Randomly seeded, like
+    /// `engine_name_index`.
+    descriptor_years: OnceLock<std::collections::HashMap<String, i32>>,
     /// Make id -> its decimal text and uppercase name, filled on first use,
     /// over the Make table's id span: every Make item needs both.
     make_texts: OnceLock<Option<MakeTexts>>,
@@ -258,6 +261,7 @@ impl Db {
             valid_charset_cache: OnceLock::new(),
             default_templates: OnceLock::new(),
             vinexception_filter: OnceLock::new(),
+            descriptor_years: OnceLock::new(),
             make_texts: OnceLock::new(),
             conversion_sources: OnceLock::new(),
             wmi_key_depths: OnceLock::new(),
@@ -1000,6 +1004,17 @@ impl Db {
             }
             None => (Cow::Owned(makeid.to_string()), name()),
         }
+    }
+
+    /// Every VIN descriptor `vpic.VinDescriptor` pins, with its model year.
+    pub(crate) fn descriptor_years(&self) -> &std::collections::HashMap<String, i32> {
+        self.descriptor_years.get_or_init(|| {
+            let tag = crate::tables::tag_of_table(crate::tables::VIN_DESCRIPTOR);
+            let rows = self.a().lookups.iter();
+            rows.filter(|r| Some(r.tag.to_native()) == tag)
+                .map(|r| (self.s(r.name.to_native()).to_string(), r.id.to_native()))
+                .collect()
+        })
     }
 
     /// `true` if `vin` has a check-digit exception.

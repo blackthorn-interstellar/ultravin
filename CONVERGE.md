@@ -4,12 +4,12 @@ State for the `/converge` loop. `VISION.md` is the fixed reference. Only the hum
 
 ## Ceilings
 
-Measured over tracked files at e4ca6cf (2026-11-14), each set at count + 5%. Raised by the human on 2026-11-14 from 52,304 / 7,326 (set at 3614bce, 2026-09-20).
+Measured over tracked files at 48eb665 (2026-12-24), each set at count + 5%. Raised by the human on 2026-12-24 from 55,371 / 7,892 (set at e4ca6cf, 2026-11-14).
 
 | What | Count at measurement | Ceiling |
 |---|---|---|
-| Non-test lines | 52734 | 55371 |
-| Test lines | 7517 | 7892 |
+| Non-test lines | 60677 | 63711 |
+| Test lines | 7898 | 8293 |
 
 Non-test:
 
@@ -98,6 +98,7 @@ Test:
 - 2026-09-27 simplify: `decode.rs` `cmp_keys_no_brackets` hand-rolled lexicographic comparison of its two filtered byte iterators; it is now `ai.cmp(bi)` (-10 lines; std's `Iterator::cmp` has the same first-difference / proper-prefix-is-Less semantics and short-circuits identically). Found by a Codex scout; skeptic (Codex) accepted.
 - 2026-11-14 delete: the grok-agent action's `execution_file` output (`.github/actions/grok-agent/action.yml`, -8 lines): nothing read it — every caller uploads the literal `grok-transcript.jsonl` path because a failed composite step's outputs may not propagate; the three workflow comments naming it now say "not an action output". Found by a scout; skeptic (Codex) accepted.
 - 2026-11-14 docs: `crates/ultravin/README.md` said every batch call of 8,192 VINs or more runs on the native stream; `lib.rs` `FLAT_STREAM_MIN_ROWS = 65_536` governs `decode_batch_flat`, `decode_batch_json_flat` and flat JSON lines (32538ef), so the sentence now gives both thresholds. Found by a Codex scout; skeptic (Codex) accepted.
+- 2026-12-24 missing capability (parity): from the 2026_12 dump `spvindecode` looks up `vpic.VinDescriptor` (69 prefixes pinned to a model year) and, on a hit, decodes that year alone. ultravin now ships the table through the `lookups` array and runs that pass; `seeded()` and the cover each gained VINs for it. 1,974 VIN/year pairs match a live oracle, and all 1,828,511 December answers match. Two stale-cache VINs registered. Skeptic (Codex) rejected the first draft; fixed: cover blind to the pass, misplaced deviation text, a generator panic on oversized descriptors.
 
 ## Rejected
 
@@ -144,6 +145,7 @@ Resumed 2026-11-14 after 78 commits by others since 28d3c00. Previously converge
 
 ## Open questions
 
+- **Three tests in `tests/test_campaign.py` fail on a heavily loaded machine**, on master too (3 of 3 runs at load 217): `_run_covfuzz` gives the fuzzer a one-second wall-clock budget that includes its start-up, so a busy machine yields nothing. Options: (A) replace the clock with a fixed VIN count in the tests — recommended; (B) leave it, since CI runners are idle.
 - The Arrow/Parquet path (`decode_stream`, `decode-parquet`) silently keeps only the first note of each multi-valued free-text field (the names in `ultravin.MULTI_VALUED`, e.g. "Other Trailer Info"), while `decode()` returns all of them as `list[str]`. About 5% of corpus VINs (391 of 7,162) lose notes this way. It is deliberate (`crates/ultravin/src/ids.rs:321` "the first note wins", pinned by `tests/test_parquet.py`), but nothing user-facing says so, and the vision asks for full-field spVinDecode parity. Options: (A) add one README sentence under "Columns and layout" saying columnar output keeps the first note and `decode()` returns all — recommended, cheap and honest, no schema change; (B) emit those fields as `List<Utf8>` columns — faithful, but changes the output schema for existing users; (C) leave it undocumented.
 - Nothing guards the vision line "Decode individual VINs in under one millisecond": `crates/ultravin/benches/decode.rs` asserts nothing, no workflow runs a bench, and no test has a timing assertion, so a 10x single-VIN regression would merge green. Today it holds with room (warm median 118 us, p99 226 us, cold first decode 16 ms, measured through Python on the debug dev build). Options: (A) add a nightly CI step that runs a release-build single-VIN timing and fails above a generous budget such as 1 ms median — recommended, catches real regressions without flaking `make check`; (B) add a wall-clock assertion to the unit tests — simple but flaky on loaded machines; (C) leave it to the manual benchmark docs.
 - The local "systematic" parity campaign is finished (5.46M VINs, 48 model years; `campaign/DONE-systematic` exists) and nothing in the repo runs it any more: nightly CI only runs `scripts/parity/campaign.py run --engine covfuzz`. Its launch machinery — Makefile targets `campaign-start`/`campaign-status`/`campaign-stop`, `scripts/spawn_campaign.py`, `scripts/campaign-supervisor.sh`, and the systematic engine inside `campaign.py` (~140 lines) — would also leave the `oracle-pool-up/load/down` targets without a caller. `scripts/parity/brutal.py`'s `run`/`dedupe`/`check` CLI (~200 lines; `docs/CORPUS.md:268` still describes it) is in the same state: nightly imports only `_seed_corpus`, `VIN_ALPHABET` and `ultravin_coverage` from it. Options: (A) keep it as the way to re-seed `tests/parity_backlog.jsonl` after a big data refresh — recommended if you ever expect to re-run an exhaustive local sweep; (B) delete it and rely on nightly covfuzz for parity discovery — less code, but re-running an exhaustive sweep later means restoring from git history.
