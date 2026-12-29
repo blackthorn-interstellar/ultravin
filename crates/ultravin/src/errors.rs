@@ -507,6 +507,17 @@ enum VinChars {
 
 impl VinChars {
     fn new(vin: &str) -> Self {
+        let bytes = vin.as_bytes();
+        if bytes.len() <= 17 && vin.is_ascii() {
+            let mut chars = ['\0'; 17];
+            for (dst, &b) in chars.iter_mut().zip(bytes) {
+                *dst = char::from(b);
+            }
+            return Self::Stack {
+                chars,
+                len: bytes.len(),
+            };
+        }
         let mut input = vin.chars();
         let mut chars = ['\0'; 17];
         let mut len = 0;
@@ -614,7 +625,12 @@ fn errorcode<'a>(
     let mut error_bytes = String::new();
     let mut unused_positions: Option<u8> = None;
 
-    if var_wmi.chars().count() < 3 {
+    let wmi_len = if var_wmi.is_ascii() {
+        var_wmi.len()
+    } else {
+        var_wmi.chars().count()
+    };
+    if wmi_len < 3 {
         // 2026_09: spvindecode_errorcode appends code 6 and returns, skipping
         // the charset scan and the unused-position walk.
         codes.push(6);
@@ -628,7 +644,7 @@ fn errorcode<'a>(
 
     // E1/E2: scan positions 4..min(n,len) against the correction charset.
     let charset = valid_charset(db, var_wmi, model_year);
-    let n: i32 = if var_wmi.chars().count() == 6 { 11 } else { 14 };
+    let n: i32 = if wmi_len == 6 { 11 } else { 14 };
     let mut corrected = CorrectedChars::new();
     let mut replacements = String::new();
     let mut cnt_errors = 0;
@@ -664,7 +680,6 @@ fn errorcode<'a>(
     // and single-candidate corrections need no WMI/tail reconstruction.
     let compose_corrected = || {
         let mut out = String::with_capacity(17);
-        let wmi_len = var_wmi.chars().count();
         if wmi_len == 3 {
             out.push_str(var_wmi);
             out.extend(corrected.iter());

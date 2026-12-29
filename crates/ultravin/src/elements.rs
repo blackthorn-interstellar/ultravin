@@ -15,9 +15,18 @@ use crate::DecodedElement;
 pub struct Elements<'a>(Repr<'a>);
 
 #[derive(Clone)]
+struct SharedElements<'a>(Vec<DecodedElement<'a>>);
+
+impl Drop for SharedElements<'_> {
+    fn drop(&mut self) {
+        crate::clear_elements(&mut self.0);
+    }
+}
+
+#[derive(Clone)]
 enum Repr<'a> {
     Owned(Vec<DecodedElement<'a>>),
-    Shared(Arc<Vec<DecodedElement<'a>>>),
+    Shared(Arc<SharedElements<'a>>),
 }
 
 impl Default for Repr<'_> {
@@ -30,7 +39,7 @@ impl<'a> Elements<'a> {
     /// The list, copied first if another result shares it.
     pub fn to_mut(&mut self) -> &mut Vec<DecodedElement<'a>> {
         if let Repr::Shared(shared) = &self.0 {
-            self.0 = Repr::Owned(shared.to_vec());
+            self.0 = Repr::Owned(shared.0.clone());
         }
         match &mut self.0 {
             Repr::Owned(elements) => elements,
@@ -42,7 +51,10 @@ impl<'a> Elements<'a> {
     pub fn into_vec(self) -> Vec<DecodedElement<'a>> {
         match self.0 {
             Repr::Owned(elements) => elements,
-            Repr::Shared(shared) => Arc::unwrap_or_clone(shared),
+            Repr::Shared(shared) => match Arc::try_unwrap(shared) {
+                Ok(mut inner) => std::mem::take(&mut inner.0),
+                Err(shared) => shared.0.clone(),
+            },
         }
     }
 
@@ -50,7 +62,7 @@ impl<'a> Elements<'a> {
     pub fn capacity(&self) -> usize {
         match &self.0 {
             Repr::Owned(elements) => elements.capacity(),
-            Repr::Shared(shared) => shared.capacity(),
+            Repr::Shared(shared) => shared.0.capacity(),
         }
     }
 
@@ -66,7 +78,7 @@ impl<'a> Elements<'a> {
     /// Share the list without copying it, and return another handle to it.
     pub(crate) fn share(&mut self) -> Self {
         if let Repr::Owned(elements) = &mut self.0 {
-            self.0 = Repr::Shared(Arc::new(std::mem::take(elements)));
+            self.0 = Repr::Shared(Arc::new(SharedElements(std::mem::take(elements))));
         }
         self.clone()
     }
@@ -75,7 +87,10 @@ impl<'a> Elements<'a> {
     pub(crate) fn into_buffer(self) -> Option<Vec<DecodedElement<'a>>> {
         let mut elements = match self.0 {
             Repr::Owned(elements) => elements,
-            Repr::Shared(shared) => Arc::into_inner(shared)?,
+            Repr::Shared(shared) => {
+                let mut inner = Arc::into_inner(shared)?;
+                std::mem::take(&mut inner.0)
+            }
         };
         crate::clear_elements(&mut elements);
         Some(elements)
@@ -94,7 +109,7 @@ impl<'a> std::ops::Deref for Elements<'a> {
     fn deref(&self) -> &Self::Target {
         match &self.0 {
             Repr::Owned(elements) => elements,
-            Repr::Shared(shared) => shared,
+            Repr::Shared(shared) => &shared.0,
         }
     }
 }

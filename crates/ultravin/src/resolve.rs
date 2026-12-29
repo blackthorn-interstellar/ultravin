@@ -33,10 +33,10 @@ pub fn felement_attribute_value<'a>(
 /// values are lookup names, whose tables already know which need scrubbing.
 pub fn resolve_xxx<'a>(db: &'a Db, items: &mut [DecodingItem<'a>]) {
     for it in items.iter_mut() {
-        it.value = if it.value == "XXX" {
-            felement_attribute_value(db, it.element_id, it.attribute_id.clone())
+        if it.value == "XXX" {
+            it.value = felement_attribute_value(db, it.element_id, it.attribute_id.clone());
         } else {
-            crate::scrub_value(std::mem::take(&mut it.value))
-        };
+            crate::scrub_value_in_place(&mut it.value);
+        }
     }
 }

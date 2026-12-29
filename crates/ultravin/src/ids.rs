@@ -9,7 +9,7 @@
 
 use crate::db::Db;
 use crate::hash::{ElementIndex, ElementSet, IntSet};
-use crate::{decode_items, public_decode};
+use crate::public_decode;
 
 /// Value type of a projected column, taken from the element's vPIC `data_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,20 +312,22 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                     .collect();
                 let mut model_year = Vec::with_capacity(vins.len());
                 let mut clean = Vec::with_capacity(vins.len());
+                let mut workspace = crate::DecodeWorkspace::default();
                 for (row, vin) in vins.iter().enumerate() {
                     let input_index = chunk_index * chunk_rows + row;
-                    let mut r = decode_items(
+                    let mut r = crate::decode_items_with_workspace(
                         db,
                         vin.as_ref(),
                         now_micros,
                         current_year,
                         crate::year_at(years, input_index),
+                        &mut workspace,
                     );
-                    r.materialize_defaults();
+                    let defaults = r.default_records();
                     model_year.push(r.model_year);
                     clean.push(r.error_codes == [0] && r.corrected_vin.is_empty());
                     let mut seen = ElementSet::default();
-                    for it in r.items {
+                    for it in &mut r.items {
                         let Some(&ci) = index.get(&it.element_id) else {
                             continue;
                         };
@@ -335,19 +337,39 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                             continue;
                         }
                         let value = if it.value == "XXX" {
+                            // `felement_attribute_value` already scrubs.
                             crate::resolve::felement_attribute_value(
                                 db,
                                 it.element_id,
-                                it.attribute_id,
+                                std::mem::take(&mut it.attribute_id),
                             )
                         } else {
-                            it.value
+                            crate::scrub_value(std::mem::take(&mut it.value))
                         };
                         if value.is_empty() {
                             continue;
                         }
-                        columns[ci].push_value(row, crate::scrub_value(value));
+                        columns[ci].push_value(row, value);
                     }
+                    if let Some((ranked, mask)) = defaults {
+                        for d in ranked {
+                            if mask & d.bit == 0 {
+                                continue;
+                            }
+                            let Some(&ci) = index.get(&d.record.element_id) else {
+                                continue;
+                            };
+                            if !seen.insert(d.record.element_id) || d.record.value.is_empty() {
+                                continue;
+                            }
+                            // Default records are pre-resolved and pre-scrubbed.
+                            columns[ci].push_value(
+                                row,
+                                std::borrow::Cow::Borrowed(d.record.value.as_ref()),
+                            );
+                        }
+                    }
+                    workspace.put_items(r.items);
                 }
                 for column in &mut columns {
                     column.finish_rows(vins.len());

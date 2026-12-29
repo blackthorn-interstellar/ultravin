@@ -331,22 +331,35 @@ fn opt_i64(v: i64) -> Option<i64> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn scrub_owned(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
 /// Column builders can copy clean borrowed text directly into their final
 /// buffers; only values containing control characters need an intermediate.
 #[inline]
-fn scrub_value(v: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+pub(crate) fn scrub_value(v: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
     if has_line_control(v.as_bytes()) {
-        std::borrow::Cow::Owned(v.replace(['\t', '\r', '\n'], " "))
+        std::borrow::Cow::Owned(scrub_owned(&v))
     } else {
         v
+    }
+}
+
+/// Scrub line-control bytes in place without moving `Cow` on clean values.
+#[inline]
+pub(crate) fn scrub_value_in_place(v: &mut std::borrow::Cow<'_, str>) {
+    if has_line_control(v.as_bytes()) {
+        *v = std::borrow::Cow::Owned(scrub_owned(v));
     }
 }
 
 /// Whether `bytes` holds a tab, CR or LF. Values are short and almost never
 /// contain one, so test eight bytes at a time for any byte below 0x0E and
 /// look closer only then.
-#[inline]
-fn has_line_control(bytes: &[u8]) -> bool {
+pub(crate) fn has_line_control(bytes: &[u8]) -> bool {
     const ONES: u64 = u64::from_ne_bytes([1; 8]);
     let below_0e = |word: [u8; 8]| {
         let w = u64::from_ne_bytes(word);
@@ -1608,7 +1621,7 @@ impl<'a> DecodeWorkspace<'a> {
         }
     }
 
-    fn put_items(&mut self, mut items: Vec<decode::DecodingItem<'a>>) {
+    pub(crate) fn put_items(&mut self, mut items: Vec<decode::DecodingItem<'a>>) {
         const MAX_RETAINED_ITEMS: usize = 256;
         items.clear();
         if items.capacity() <= MAX_RETAINED_ITEMS && self.item_vectors_len < self.item_vectors.len()
@@ -1633,16 +1646,16 @@ impl<'a> DecodeWorkspace<'a> {
 
 /// Winning pass, before output-specific value resolution and projection.
 /// Flat and column callers never need owned provenance strings.
-struct RawResult<'a> {
+pub(crate) struct RawResult<'a> {
     db: &'a Db,
-    vin: String,
-    wmi: String,
-    descriptor: String,
-    model_year: Option<i32>,
-    error_codes: Vec<i32>,
-    check_digit_valid: bool,
-    corrected_vin: String,
-    items: Vec<decode::DecodingItem<'a>>,
+    pub(crate) vin: String,
+    pub(crate) wmi: String,
+    pub(crate) descriptor: String,
+    pub(crate) model_year: Option<i32>,
+    pub(crate) error_codes: Vec<i32>,
+    pub(crate) check_digit_valid: bool,
+    pub(crate) corrected_vin: String,
+    pub(crate) items: Vec<decode::DecodingItem<'a>>,
     /// Default rows not yet in `items` (see [`Db::defaults_independent`]).
     defaults: Option<Defaults>,
 }
@@ -1662,15 +1675,15 @@ struct Defaults {
 /// them instead of building an item and projecting it per VIN.
 type DefaultElements = hash::IntMap<i32, Box<[RankedDefault]>>;
 
-struct RankedDefault {
+pub(crate) struct RankedDefault {
     rank: u32,
     /// `1 << row`, the row's bit in a default mask.
-    bit: u64,
-    record: DecodedElement<'static>,
+    pub(crate) bit: u64,
+    pub(crate) record: DecodedElement<'static>,
 }
 
 /// One vehicle type's finished default records and the mask of those that apply.
-type DefaultRecords = Option<(&'static [RankedDefault], u64)>;
+pub(crate) type DefaultRecords = Option<(&'static [RankedDefault], u64)>;
 
 fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
     static ELEMENTS: std::sync::OnceLock<DefaultElements> = std::sync::OnceLock::new();
@@ -1743,7 +1756,7 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                     })
                     .collect::<Vec<_>>();
                 let mut rows = rows;
-                rows.sort_unstable_by_key(|row| row.rank);
+                rows.sort_by_key(|row| row.rank);
                 (vehicle_type, rows.into_boxed_slice())
             })
             .collect()
@@ -1842,7 +1855,7 @@ impl<'a> RawResult<'a> {
     }
 
     /// Deferred defaults as finished records when available, else materialized.
-    fn default_records(&mut self) -> DefaultRecords {
+    pub(crate) fn default_records(&mut self) -> DefaultRecords {
         let d = self.defaults?;
         let Some(rows) = default_elements(self.db).and_then(|by_type| by_type.get(&d.vehicle_type))
         else {
@@ -1899,6 +1912,28 @@ fn decode_items<'a>(
     caller_year: Option<i32>,
 ) -> RawResult<'a> {
     decode_items_with_pruning(db, input, now_micros, current_year, caller_year, true)
+}
+
+pub(crate) fn decode_items_with_workspace<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    workspace: &mut DecodeWorkspace<'a>,
+) -> RawResult<'a> {
+    decode_items_with_pruning_and_buffers_workspace(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        true,
+        String::new(),
+        String::new(),
+        String::new(),
+        workspace,
+    )
 }
 
 fn decode_items_with_pruning<'a>(
