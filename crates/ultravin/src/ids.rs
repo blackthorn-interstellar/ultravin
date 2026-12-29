@@ -351,22 +351,21 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                         }
                         columns[ci].push_value(row, value);
                     }
-                    if let Some((ranked, mask)) = defaults {
-                        for d in ranked {
-                            if mask & d.bit == 0 {
+                    if let Some((group, mask)) = defaults {
+                        for (i, &(_, bit)) in group.keys.iter().enumerate() {
+                            if mask & bit == 0 {
                                 continue;
                             }
-                            let Some(&ci) = index.get(&d.record.element_id) else {
+                            let record = &group.records[i];
+                            let Some(&ci) = index.get(&record.element_id) else {
                                 continue;
                             };
-                            if !seen.insert(d.record.element_id) || d.record.value.is_empty() {
+                            if !seen.insert(record.element_id) || record.value.is_empty() {
                                 continue;
                             }
                             // Default records are pre-resolved and pre-scrubbed.
-                            columns[ci].push_value(
-                                row,
-                                std::borrow::Cow::Borrowed(d.record.value.as_ref()),
-                            );
+                            columns[ci]
+                                .push_value(row, std::borrow::Cow::Borrowed(record.value.as_ref()));
                         }
                     }
                     workspace.put_items(r.items);

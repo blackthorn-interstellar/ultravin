@@ -150,6 +150,9 @@ pub struct Db {
     /// `vpic.VinDescriptor`: descriptor -> model year. Randomly seeded, like
     /// `engine_name_index`.
     descriptor_years: OnceLock<std::collections::HashMap<String, i32>>,
+    /// 3-byte prefixes of 17-byte `vinexception` rows with `checkdigit = true`,
+    /// letting the result cache skip `vinexception_checkdigit` for other WMIs.
+    vinexception_prefixes: OnceLock<crate::hash::IntSet<[u8; 3]>>,
     /// Make id -> its decimal text and uppercase name, filled on first use,
     /// over the Make table's id span: every Make item needs both.
     make_texts: OnceLock<Option<MakeTexts>>,
@@ -262,6 +265,7 @@ impl Db {
             default_templates: OnceLock::new(),
             vinexception_filter: OnceLock::new(),
             descriptor_years: OnceLock::new(),
+            vinexception_prefixes: OnceLock::new(),
             make_texts: OnceLock::new(),
             conversion_sources: OnceLock::new(),
             wmi_key_depths: OnceLock::new(),
@@ -1046,6 +1050,38 @@ impl Db {
         v.get(lo)
             .map(|r| self.s(r.vin.to_native()) == vin && r.checkdigit)
             .unwrap_or(false)
+    }
+
+    /// True if any 17-byte `vinexception` row with `checkdigit = true` starts
+    /// with `prefix3`. Used by the result cache to skip per-VIN exception hashing.
+    pub(crate) fn wmi_has_vinexception_17(&self, prefix3: [u8; 3]) -> bool {
+        let prefixes = self.vinexception_prefixes.get_or_init(|| {
+            let mut set = crate::hash::IntSet::default();
+            for r in self.a().vinexception.as_slice() {
+                if !r.checkdigit {
+                    continue;
+                }
+                let s = self.s(r.vin.to_native());
+                if s.len() == 17 {
+                    let b = s.as_bytes();
+                    set.insert([b[0], b[1], b[2]]);
+                }
+            }
+            set
+        });
+        prefixes.contains(&prefix3)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vinexception_checkdigit_vins_17(&self) -> Vec<&str> {
+        self.a()
+            .vinexception
+            .as_slice()
+            .iter()
+            .filter(|r| r.checkdigit)
+            .map(|r| self.s(r.vin.to_native()))
+            .filter(|s| s.len() == 17)
+            .collect()
     }
 
     /// Conversions whose `FromElementId` equals `from_element_id` (`vpic.conversion`).

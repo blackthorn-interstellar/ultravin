@@ -1069,6 +1069,46 @@ unsafe fn fill_linear_i32_sse2(dst: *mut i32, start: i32, step: i32, count: usiz
     }
 }
 
+/// Copy `len` non-overlapping bytes from `src` to `dst`, inlining short copies
+/// (common for VIN strings and lookup values) to avoid external `memcpy` calls.
+///
+/// # Safety
+/// `src` must be readable for `len` bytes, `dst` must be writable for `len`
+/// bytes, and the regions must not overlap.
+#[inline(always)]
+pub(crate) unsafe fn copy_short_nonoverlapping(src: *const u8, dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if len <= 16 {
+        if len >= 8 {
+            let a = std::ptr::read_unaligned(src.cast::<u64>());
+            let b = std::ptr::read_unaligned(src.add(len - 8).cast::<u64>());
+            std::ptr::write_unaligned(dst.cast::<u64>(), a);
+            std::ptr::write_unaligned(dst.add(len - 8).cast::<u64>(), b);
+        } else if len >= 4 {
+            let a = std::ptr::read_unaligned(src.cast::<u32>());
+            let b = std::ptr::read_unaligned(src.add(len - 4).cast::<u32>());
+            std::ptr::write_unaligned(dst.cast::<u32>(), a);
+            std::ptr::write_unaligned(dst.add(len - 4).cast::<u32>(), b);
+        } else if len >= 2 {
+            let a = std::ptr::read_unaligned(src.cast::<u16>());
+            let b = std::ptr::read_unaligned(src.add(len - 2).cast::<u16>());
+            std::ptr::write_unaligned(dst.cast::<u16>(), a);
+            std::ptr::write_unaligned(dst.add(len - 2).cast::<u16>(), b);
+        } else {
+            *dst = *src;
+        }
+    } else if len <= 32 {
+        let a = std::ptr::read_unaligned(src.cast::<u128>());
+        let b = std::ptr::read_unaligned(src.add(len - 16).cast::<u128>());
+        std::ptr::write_unaligned(dst.cast::<u128>(), a);
+        std::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), b);
+    } else {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+}
+
 /// Write `count` copies of `src[..vlen]` to `dst`.
 ///
 /// # Safety
@@ -1283,6 +1323,20 @@ mod tests {
                 }
                 assert_eq!(actual, expected, "count={count} start={start} step={step}");
             }
+        }
+    }
+
+    #[test]
+    fn copy_short_nonoverlapping_preserves_bytes_and_canaries() {
+        let src: Vec<u8> = (0u8..64u8).map(|i| b'0'.wrapping_add(i)).collect();
+        for len in 0..=64 {
+            let mut dst = vec![0xCCu8; len + 16];
+            unsafe {
+                copy_short_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(8), len);
+            }
+            assert!(dst[..8].iter().all(|&b| b == 0xCC), "len={len} head");
+            assert_eq!(&dst[8..8 + len], &src[..len], "len={len} body");
+            assert!(dst[8 + len..].iter().all(|&b| b == 0xCC), "len={len} tail");
         }
     }
 

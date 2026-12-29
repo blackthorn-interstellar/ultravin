@@ -17,7 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use arrow_array::builder::{ArrayBuilder, Float64Builder, Int64Builder, StringBuilder};
+use arrow_array::builder::{ArrayBuilder, Float64Builder, Int64Builder};
 use arrow_array::{cast::AsArray, new_empty_array, Array, ArrayRef, Int32Array, RecordBatch};
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -403,13 +403,125 @@ impl ArrowDecoder {
 /// directly into its byte buffer rather than through one String per cell.
 /// Starts as `Empty` so all-null columns (~two thirds of a wide schema) never
 /// allocate builders, null bitmaps, or offset buffers.
+/// Sparse-friendly UTF-8 column builder: leaves null gaps zeroed in the bitmap
+/// instead of pushing null bits and offsets one by one, and pre-sizes byte
+/// storage to avoid ~10 realloc waves per batch column.
+struct RawStringColumn {
+    values: Vec<u8>,
+    offsets: Vec<i32>,
+    nulls: Option<Vec<u8>>,
+    len: usize,
+    capacity: usize,
+}
+
+impl RawStringColumn {
+    fn new(capacity: usize, first_row: usize, first_value: &str) -> Self {
+        let mut offsets = Vec::with_capacity(capacity.saturating_add(1).max(first_row + 2));
+        offsets.push(0);
+        let init_bytes = capacity.saturating_mul(first_value.len().clamp(8, 32));
+        let values = Vec::with_capacity(init_bytes.max(first_value.len()));
+        let nulls = (first_row > 0).then(|| vec![0u8; capacity.max(first_row + 1).div_ceil(8)]);
+        let mut col = Self {
+            values,
+            offsets,
+            nulls,
+            len: 0,
+            capacity,
+        };
+        col.push(first_row, first_value);
+        col
+    }
+
+    fn ensure_nulls(&mut self, rows: usize) {
+        let need_bytes = rows.div_ceil(8);
+        if let Some(bits) = &mut self.nulls {
+            if bits.len() < need_bytes {
+                bits.resize(need_bytes.max(self.capacity.div_ceil(8)), 0);
+            }
+        } else {
+            let alloc = need_bytes.max(self.capacity.div_ceil(8));
+            let mut bits = vec![0u8; alloc];
+            set_bits(&mut bits, 0, self.len);
+            self.nulls = Some(bits);
+        }
+    }
+
+    fn push(&mut self, row: usize, value: &str) {
+        let gap = row - self.len;
+        if gap > 0 {
+            self.ensure_nulls(row + 1);
+            let cur = *self.offsets.last().expect("offsets starts with 0");
+            self.offsets.reserve(gap + 1);
+            fill_linear_offsets(&mut self.offsets, cur, 0, gap);
+            self.len = row;
+        }
+        if let Some(bits) = &mut self.nulls {
+            let need = (row >> 3) + 1;
+            if bits.len() < need {
+                bits.resize(need, 0);
+            }
+            bits[row >> 3] |= 1 << (row & 7);
+        }
+        let bytes = value.as_bytes();
+        let next_len = i32::try_from(self.values.len() + bytes.len())
+            .expect("a decoded text column holds over 2 GiB in one batch");
+        self.values.reserve(bytes.len());
+        let old = self.values.len();
+        // SAFETY: `reserve(bytes.len())` guarantees capacity; `bytes` does not
+        // alias `self.values`.
+        unsafe {
+            crate::simd::copy_short_nonoverlapping(
+                bytes.as_ptr(),
+                self.values.as_mut_ptr().add(old),
+                bytes.len(),
+            );
+            self.values.set_len(old + bytes.len());
+        }
+        self.offsets.push(next_len);
+        self.len = row + 1;
+    }
+
+    fn finish_rows(&mut self, rows: usize) {
+        if rows > self.len {
+            let gap = rows - self.len;
+            self.ensure_nulls(rows);
+            let cur = *self.offsets.last().expect("offsets starts with 0");
+            self.offsets.reserve(gap);
+            fill_linear_offsets(&mut self.offsets, cur, 0, gap);
+            self.len = rows;
+        }
+    }
+
+    fn finish(&mut self) -> arrow_array::StringArray {
+        let len = std::mem::take(&mut self.len);
+        let values = std::mem::take(&mut self.values);
+        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
+        let nulls = self.nulls.take().map(|bits| {
+            arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
+                arrow_buffer::Buffer::from_vec(bits),
+                0,
+                len,
+            ))
+        });
+        // SAFETY: `offsets` starts at 0, grows monotonically by valid UTF-8 byte
+        // lengths, and `nulls` (when present) has length `len`.
+        unsafe {
+            arrow_array::StringArray::new_unchecked(
+                arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
+                values.into(),
+                nulls,
+            )
+        }
+    }
+}
+
 enum ArrowColumn {
     Empty {
         dtype: IdsDType,
         capacity: usize,
         rows: usize,
     },
-    Str(StringBuilder),
+    Str(RawStringColumn),
     Int(Int64Builder),
     Float(Float64Builder),
 }
@@ -460,10 +572,7 @@ impl ColumnWriter for ArrowColumn {
                 let cap = *capacity;
                 match *dtype {
                     IdsDType::Str => {
-                        let mut b = StringBuilder::with_capacity(cap, 0);
-                        b.append_nulls(row);
-                        b.append_value(value.as_ref());
-                        *self = Self::Str(b);
+                        *self = Self::Str(RawStringColumn::new(cap, row, value.as_ref()));
                     }
                     IdsDType::Int => match value.parse::<i64>() {
                         Ok(n) => {
@@ -485,10 +594,7 @@ impl ColumnWriter for ArrowColumn {
                     },
                 }
             }
-            Self::Str(v) => {
-                v.append_nulls(row - v.len());
-                v.append_value(value.as_ref());
-            }
+            Self::Str(v) => v.push(row, value.as_ref()),
             Self::Int(v) => {
                 v.append_nulls(row - v.len());
                 v.append_option(value.parse::<i64>().ok());
@@ -503,7 +609,7 @@ impl ColumnWriter for ArrowColumn {
     fn finish_rows(&mut self, rows: usize) {
         match self {
             Self::Empty { rows: cur, .. } => *cur = rows,
-            Self::Str(v) => v.append_nulls(rows - v.len()),
+            Self::Str(v) => v.finish_rows(rows),
             Self::Int(v) => v.append_nulls(rows - v.len()),
             Self::Float(v) => v.append_nulls(rows - v.len()),
         }
@@ -521,7 +627,7 @@ mod results {
         fn len(&self) -> usize {
             match self {
                 Self::Empty { rows, .. } => *rows,
-                Self::Str(v) => v.len(),
+                Self::Str(v) => v.len,
                 Self::Int(v) => v.len(),
                 Self::Float(v) => v.len(),
             }
@@ -690,18 +796,17 @@ impl<'v> BatchKeys<'v> {
         let raw = self.vins[row];
         let year = crate::year_at(self.years, row);
         if let Ok(raw_arr) = <&[u8; 17]>::try_from(raw.as_bytes()) {
-            // `Keys::key` accepts only uppercase valid VIN ASCII, for which
-            // `sanitize_into` is a no-op.
-            if let Some(key) = self.keys.key(self.db, raw, year) {
-                return (!self.db.vinexception_checkdigit(raw)).then_some(key);
+            // `Keys::key_checked` accepts only uppercase valid VIN ASCII, for
+            // which `sanitize_into` is a no-op.
+            if let Some(key) = self.keys.key_checked(self.db, raw, year) {
+                return Some(key);
             }
             if crate::simd::is_clean_vin_ascii_17(raw_arr) {
                 return None;
             }
         }
         self.vin = crate::sanitize_into(raw, std::mem::take(&mut self.vin));
-        let key = self.keys.key(self.db, &self.vin, year)?;
-        (!self.db.vinexception_checkdigit(&self.vin)).then_some(key)
+        self.keys.key_checked(self.db, &self.vin, year)
     }
 }
 
@@ -937,6 +1042,9 @@ impl Runs {
 
     fn fill(&self, column: &ArrayRef, space: Space) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
+        if let Values::Str(values, ends) = space.values {
+            return Arc::new(self.strings(column.as_string::<i32>(), values, ends, space.nulls));
+        }
         let nulls = space.nulls.map(|mut bits| {
             let source = column
                 .nulls()
@@ -956,9 +1064,7 @@ impl Runs {
             ))
         });
         match space.values {
-            Values::Str(values, ends) => {
-                Arc::new(self.strings(column.as_string::<i32>(), values, ends, nulls))
-            }
+            Values::Str(..) => unreachable!("handled above"),
             Values::Int(values) => {
                 Arc::new(self.primitives(column.as_primitive::<Int64Type>(), values, nulls))
             }
@@ -996,14 +1102,14 @@ impl Runs {
         column: &arrow_array::StringArray,
         mut values: Vec<u8>,
         mut ends: Vec<i32>,
-        nulls: Option<arrow_buffer::NullBuffer>,
+        mut dst_nulls: Option<Vec<u8>>,
     ) -> arrow_array::StringArray {
         let offsets = column.value_offsets();
         let source = column.values().as_slice();
         ends.push(0);
         // Fast path: a non-null constant string column (common for defaults like
         // "Not Applicable") fills values and offsets in one pass instead of per run.
-        if nulls.is_none() && !column.is_empty() {
+        if dst_nulls.is_none() && !column.is_empty() {
             let first = &source[offsets[0] as usize..offsets[1] as usize];
             let constant = column.len() == 1
                 || (offsets[1] - offsets[0] == offsets[2] - offsets[1]
@@ -1023,11 +1129,17 @@ impl Runs {
                 };
             }
         }
+        let src_nulls = dst_nulls.as_ref().map(|_| {
+            column
+                .nulls()
+                .expect("space for nulls only when there are some")
+        });
         let total_bytes = values.capacity();
         debug_assert!(ends.capacity() > self.rows);
-        // SAFETY: `Runs::space` reserved exact capacity for `values` (`bytes`)
-        // and `ends` (`self.rows + 1`). Writing directly through raw pointers
-        // avoids per-run capacity checks, `reserve`, and length updates.
+        // SAFETY: `Runs::space` reserved exact capacity for `values` (`bytes`),
+        // `ends` (`self.rows + 1`), and `dst_nulls` (`self.rows.div_ceil(8)`).
+        // Writing directly through raw pointers avoids per-run capacity checks,
+        // `reserve`, and length updates, while fusing validity bitmap writes.
         unsafe {
             let v_base = values.as_mut_ptr();
             let mut v_pos = 0usize;
@@ -1036,10 +1148,15 @@ impl Runs {
             let mut e_pos = 1usize;
             for &(s, n) in &self.runs {
                 let s = s as usize;
+                let count = n as usize;
+                if let (Some(bits), Some(src_nulls)) = (&mut dst_nulls, src_nulls) {
+                    if src_nulls.is_valid(s) {
+                        set_bits(bits, e_pos - 1, count);
+                    }
+                }
                 let lo = offsets[s] as usize;
                 let hi = offsets[s + 1] as usize;
                 let vlen = hi - lo;
-                let count = n as usize;
                 if vlen == 0 {
                     crate::simd::fill_linear_i32(e_base.add(e_pos), v_pos as i32, 0, count);
                     e_pos += count;
@@ -1047,7 +1164,7 @@ impl Runs {
                 }
                 let src = source.as_ptr().add(lo);
                 if count == 1 {
-                    std::ptr::copy_nonoverlapping(src, v_base.add(v_pos), vlen);
+                    crate::simd::copy_short_nonoverlapping(src, v_base.add(v_pos), vlen);
                     v_pos += vlen;
                     *e_base.add(e_pos) = v_pos as i32;
                     e_pos += 1;
@@ -1069,6 +1186,13 @@ impl Runs {
             debug_assert_eq!(e_pos, self.rows + 1);
             values.set_len(v_pos);
             ends.set_len(e_pos);
+            let nulls = dst_nulls.map(|bits| {
+                arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
+                    arrow_buffer::Buffer::from_vec(bits),
+                    0,
+                    self.rows,
+                ))
+            });
             arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
                 values.into(),
@@ -2165,5 +2289,37 @@ mod tests {
                 assert_eq!(buf, want, "value={value:?} count={count}");
             }
         }
+    }
+
+    #[test]
+    fn raw_string_column_matches_dense_and_sparse_shapes() {
+        // Dense (no nulls), leading null, middle gap, empty string, trailing nulls,
+        // and growth past initial capacity.
+        let mut dense = RawStringColumn::new(3, 0, "a");
+        dense.push(1, "");
+        dense.push(2, "longer value here");
+        dense.finish_rows(3);
+        let arr = dense.finish();
+        assert_eq!(arr.null_count(), 0);
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr.value(0), "a");
+        assert_eq!(arr.value(1), "");
+        assert_eq!(arr.value(2), "longer value here");
+
+        let mut sparse = RawStringColumn::new(4, 2, "x");
+        sparse.push(5, "hello");
+        sparse.push(6, "");
+        sparse.push(11, "past-capacity");
+        sparse.finish_rows(14);
+        let arr = sparse.finish();
+        assert_eq!(arr.len(), 14);
+        assert_eq!(arr.null_count(), 10);
+        for row in [0, 1, 3, 4, 7, 8, 9, 10, 12, 13] {
+            assert!(arr.is_null(row), "row {row} should be null");
+        }
+        assert_eq!(arr.value(2), "x");
+        assert_eq!(arr.value(5), "hello");
+        assert_eq!(arr.value(6), "");
+        assert_eq!(arr.value(11), "past-capacity");
     }
 }

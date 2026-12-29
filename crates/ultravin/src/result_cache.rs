@@ -98,10 +98,11 @@ pub fn result_cache_counters() -> (u64, u64, u64) {
 }
 
 /// VIN bytes 1-16, then byte 17 with the caller year above it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Key([u64; 3]);
 
 impl Key {
+    #[cfg(test)]
     fn new(vin: &[u8; 17], caller_year: Option<i32>) -> Self {
         let word = |at: usize| u64::from_le_bytes(vin[at..at + 8].try_into().expect("8 bytes"));
         let year = caller_year.map_or(0, |year| u64::from(year as u32) << 8 | 1 << 40);
@@ -197,36 +198,99 @@ pub(crate) enum Probe<'a> {
 /// WMI depths remembered per worker, so a probe rarely searches the database.
 const DEPTH_MEMO: usize = 512;
 
-/// Cache keys of sanitized VINs, with a memo of WMI depths so a key rarely
-/// searches the database.
+/// Cache keys of sanitized VINs, with a memo of WMI depths and a 1-slot
+/// last-WMI fast path so sorted batches rarely probe the table or database.
 #[derive(Default)]
 pub(crate) struct Keys {
-    /// `(packed WMI, depth)`, `depth` 0 for a WMI the database lacks.
+    /// `(packed WMI, meta)` for the most recently queried WMI.
+    last_wmi: (u64, u8),
+    /// `(packed WMI, meta)`, where `meta & 0x7F` is depth (0 if absent from DB)
+    /// and `meta & 0x80` marks whether the WMI's 3-byte prefix has any 17-byte
+    /// check-digit exception row.
     depths: Vec<(u64, u8)>,
 }
 
 impl Keys {
-    /// [`Db::wmi_key_depth`] through the memo.
-    fn wmi_key_depth(&mut self, db: &Db, wmi: &[u8]) -> Option<u8> {
-        if self.depths.is_empty() {
-            self.depths = vec![(0, 0); DEPTH_MEMO];
+    const EXC_FLAG: u8 = 0x80;
+    const DEPTH_MASK: u8 = 0x7F;
+
+    /// Pack the 3-byte (or 6-byte for `9`-prefix WMIs) WMI directly into a `u64`
+    /// without invoking `memcpy`.
+    #[inline]
+    fn pack_wmi(b: &[u8; 17], nine: bool) -> u64 {
+        let base = u64::from(b[0]) | (u64::from(b[1]) << 8) | (u64::from(b[2]) << 16);
+        if nine {
+            base | (u64::from(b[11]) << 24) | (u64::from(b[12]) << 32) | (u64::from(b[13]) << 40)
+        } else {
+            base
         }
-        let mut packed = [0u8; 8];
-        packed[..wmi.len()].copy_from_slice(wmi);
-        let packed = u64::from_le_bytes(packed);
-        let slot = &mut self.depths
-            [(packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize % DEPTH_MEMO];
-        if slot.0 != packed {
-            let wmi = std::str::from_utf8(wmi).expect("ASCII");
-            *slot = (packed, db.wmi_key_depth(wmi).unwrap_or(0));
-        }
-        (slot.1 != 0).then_some(slot.1)
     }
 
-    /// The key of a sanitized VIN, or `None` when it is not 17 valid
-    /// characters with a valid check digit or its WMI is not in the
-    /// database. Check-digit exceptions are not ruled out here.
-    pub(crate) fn key(&mut self, db: &Db, vin: &str, caller_year: Option<i32>) -> Option<Key> {
+    /// [`Db::wmi_key_depth`] and [`Db::wmi_has_vinexception_17`] through the memo.
+    #[inline]
+    fn wmi_key_meta(&mut self, db: &Db, b: &[u8; 17], nine: bool) -> Option<(u8, bool)> {
+        let packed = Self::pack_wmi(b, nine);
+        let meta = if self.last_wmi.0 == packed {
+            self.last_wmi.1
+        } else {
+            if self.depths.is_empty() {
+                self.depths = vec![(0, 0); DEPTH_MEMO];
+            }
+            let slot = &mut self.depths
+                [(packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize % DEPTH_MEMO];
+            if slot.0 != packed {
+                let mut wmi_buf = [0u8; 6];
+                wmi_buf[..3].copy_from_slice(&b[..3]);
+                let wmi_len = if nine {
+                    wmi_buf[3..].copy_from_slice(&b[11..14]);
+                    6
+                } else {
+                    3
+                };
+                let wmi = std::str::from_utf8(&wmi_buf[..wmi_len]).expect("ASCII");
+                let depth = db.wmi_key_depth(wmi).unwrap_or(0);
+                let meta = if depth != 0 && db.wmi_has_vinexception_17([b[0], b[1], b[2]]) {
+                    depth | Self::EXC_FLAG
+                } else {
+                    depth
+                };
+                *slot = (packed, meta);
+            }
+            self.last_wmi = *slot;
+            slot.1
+        };
+        let depth = meta & Self::DEPTH_MASK;
+        (depth != 0).then_some((depth, (meta & Self::EXC_FLAG) != 0))
+    }
+
+    /// Branchless 8-byte SWAR digit masking directly into a cache [`Key`].
+    #[inline]
+    fn mask_into_key(b: &[u8; 17], first_collapsed: usize, caller_year: Option<i32>) -> Key {
+        let w0 = u64::from_le_bytes(b[0..8].try_into().expect("8 bytes"));
+        let w1_raw =
+            (u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")) & !0xFF) | u64::from(b'*');
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let lane_mask = if first_collapsed <= 16 {
+            u64::MAX << ((first_collapsed - 9) * 8)
+        } else {
+            0
+        };
+        let is_digit_hi =
+            w1_raw.wrapping_add(0x50 * ONES) & !w1_raw.wrapping_add(0x46 * ONES) & HIGH & lane_mask;
+        let digit_mask = (is_digit_hi >> 7) * 0xFF;
+        let w1 = (w1_raw & !digit_mask) | (digit_mask & (u64::from(b'#') * ONES));
+        let b16 = if first_collapsed <= 17 && b[16].is_ascii_digit() {
+            b'#'
+        } else {
+            b[16]
+        };
+        let year = caller_year.map_or(0, |y| u64::from(y as u32) << 8 | 1 << 40);
+        Key([w0, w1, u64::from(b16) | year])
+    }
+
+    #[inline]
+    fn compute_key(&mut self, db: &Db, vin: &str, caller_year: Option<i32>) -> Option<(Key, bool)> {
         let b = <&[u8; 17]>::try_from(vin.as_bytes()).ok()?;
         let sum = crate::simd::vin_weighted_sum_17(b)?;
         let nine = b[2] == b'9';
@@ -238,19 +302,29 @@ impl Keys {
         if b[8] != expected {
             return None;
         }
-        let mut wmi = [0u8; 6];
-        wmi[..3].copy_from_slice(&b[..3]);
-        wmi[3..].copy_from_slice(&b[11..14]);
-        let depth = self.wmi_key_depth(db, &wmi[..if nine { 6 } else { 3 }])?;
-        let mut masked = *b;
-        masked[8] = b'*';
+        let (depth, has_exc) = self.wmi_key_meta(db, b, nine)?;
         let first_collapsed = if nine { 15 } else { 12 }.max(usize::from(depth) + 1);
-        for c in &mut masked[first_collapsed - 1..] {
-            if c.is_ascii_digit() {
-                *c = b'#';
-            }
+        Some((
+            Self::mask_into_key(b, first_collapsed, caller_year),
+            has_exc,
+        ))
+    }
+
+    /// The key of a sanitized VIN, excluding VINs listed in `vinexception` (with
+    /// `checkdigit = true`) and skipping the per-VIN hash lookup when the WMI's
+    /// 3-byte prefix has no 17-byte exception rows.
+    #[cfg(any(test, feature = "arrow"))]
+    pub(crate) fn key_checked(
+        &mut self,
+        db: &Db,
+        vin: &str,
+        caller_year: Option<i32>,
+    ) -> Option<Key> {
+        let (key, has_exc) = self.compute_key(db, vin, caller_year)?;
+        if has_exc && db.vinexception_checkdigit(vin) {
+            return None;
         }
-        Some(Key::new(&masked, caller_year))
+        Some(key)
     }
 }
 
@@ -316,7 +390,7 @@ impl Worker {
         vin: &str,
         caller_year: Option<i32>,
     ) -> Probe<'a> {
-        let Some(key) = self.keys.key(db, vin, caller_year) else {
+        let Some((key, has_exc)) = self.keys.compute_key(db, vin, caller_year) else {
             return Probe::Skip;
         };
         self.probes += 1;
@@ -324,7 +398,7 @@ impl Worker {
             self.recent_hits /= 2;
             self.recent_stores /= 2;
         }
-        if db.vinexception_checkdigit(vin) {
+        if has_exc && db.vinexception_checkdigit(vin) {
             return Probe::Skip;
         }
         let index = key.index(table.capacity - 1);
@@ -682,5 +756,49 @@ mod tests {
             other.probe(&table, db, vin, Some(2003)),
             Probe::Miss(..)
         ));
+    }
+
+    #[test]
+    fn swar_mask_matches_byte_loop_across_collapse_positions_and_ascii() {
+        let samples: [&[u8; 17]; 4] = [
+            b"1HGCM82633A004352",
+            b"9BWZZZ377VT004251",
+            b"ABCDEFGH9JKLMNPQR",
+            b"0123456789ABCDEF9",
+        ];
+        for b in samples {
+            for first_collapsed in 12..=18 {
+                for year in [None, Some(1999), Some(2026)] {
+                    let mut masked = *b;
+                    masked[8] = b'*';
+                    for c in &mut masked[first_collapsed - 1..] {
+                        if c.is_ascii_digit() {
+                            *c = b'#';
+                        }
+                    }
+                    assert_eq!(
+                        Keys::mask_into_key(b, first_collapsed, year),
+                        Key::new(&masked, year),
+                        "vin={:?} first_collapsed={first_collapsed} year={year:?}",
+                        std::str::from_utf8(b)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_checked_skips_checkdigit_exceptions() {
+        let Some(db) = Db::try_embedded() else { return };
+        let mut keys = Keys::default();
+        let vins = db.vinexception_checkdigit_vins_17();
+        assert!(!vins.is_empty());
+        for vin in vins.into_iter().take(16) {
+            assert!(
+                keys.key_checked(db, vin, None).is_none(),
+                "exception VIN {vin} should be skipped by key_checked"
+            );
+        }
+        assert!(keys.key_checked(db, "1HGCM82633A004352", None).is_some());
     }
 }

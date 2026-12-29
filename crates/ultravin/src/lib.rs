@@ -1673,17 +1673,18 @@ struct Defaults {
 /// vehicle type and by ascending output rank, each with its template row's
 /// mask bit. They borrow only `'static` storage, so a full result can copy
 /// them instead of building an item and projecting it per VIN.
-type DefaultElements = hash::IntMap<i32, Box<[RankedDefault]>>;
+type DefaultElements = hash::IntMap<i32, DefaultGroup>;
 
-pub(crate) struct RankedDefault {
-    rank: u32,
-    /// `1 << row`, the row's bit in a default mask.
-    pub(crate) bit: u64,
-    pub(crate) record: DecodedElement<'static>,
+/// One vehicle type's finished default records in SoA layout: compact
+/// `(rank, mask_bit)` keys stay separate from the 240-byte records so scanning
+/// skipped defaults touches only 16 bytes each.
+pub(crate) struct DefaultGroup {
+    pub(crate) keys: Box<[(u32, u64)]>,
+    pub(crate) records: Box<[DecodedElement<'static>]>,
 }
 
 /// One vehicle type's finished default records and the mask of those that apply.
-pub(crate) type DefaultRecords = Option<(&'static [RankedDefault], u64)>;
+pub(crate) type DefaultRecords = Option<(&'static DefaultGroup, u64)>;
 
 fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
     static ELEMENTS: std::sync::OnceLock<DefaultElements> = std::sync::OnceLock::new();
@@ -1748,16 +1749,30 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                     .enumerate()
                     .filter_map(|(row, record)| {
                         let (rank, record) = record?;
-                        (rank != u16::MAX).then(|| RankedDefault {
-                            rank: u32::from(rank),
-                            bit: 1u64.checked_shl(row as u32).unwrap_or(0),
-                            record,
+                        (rank != u16::MAX).then(|| {
+                            (
+                                u32::from(rank),
+                                1u64.checked_shl(row as u32).unwrap_or(0),
+                                record,
+                            )
                         })
                     })
                     .collect::<Vec<_>>();
                 let mut rows = rows;
-                rows.sort_by_key(|row| row.rank);
-                (vehicle_type, rows.into_boxed_slice())
+                rows.sort_by_key(|row| row.0);
+                let mut keys = Vec::with_capacity(rows.len());
+                let mut records = Vec::with_capacity(rows.len());
+                for (rank, bit, record) in rows {
+                    keys.push((rank, bit));
+                    records.push(record);
+                }
+                (
+                    vehicle_type,
+                    DefaultGroup {
+                        keys: keys.into_boxed_slice(),
+                        records: records.into_boxed_slice(),
+                    },
+                )
             })
             .collect()
     }))
@@ -1857,13 +1872,14 @@ impl<'a> RawResult<'a> {
     /// Deferred defaults as finished records when available, else materialized.
     pub(crate) fn default_records(&mut self) -> DefaultRecords {
         let d = self.defaults?;
-        let Some(rows) = default_elements(self.db).and_then(|by_type| by_type.get(&d.vehicle_type))
+        let Some(group) =
+            default_elements(self.db).and_then(|by_type| by_type.get(&d.vehicle_type))
         else {
             self.materialize_defaults();
             return None;
         };
         self.defaults = None;
-        Some((&rows[..], d.mask))
+        Some((group, d.mask))
     }
 
     fn full(mut self) -> DecodeResult<'a> {
@@ -2427,35 +2443,96 @@ fn project<'a>(
 
 /// Project into `elements`: the items in output order merged with the applied
 /// defaults, which are stored by rank and never share an item's element.
+/// On the common case (no repeated projected element), iterate the stack
+/// rank bitmap directly without touching TLS or building an intermediate `Vec`.
 fn project_into<'a>(
     db: &'a Db,
     items: &mut [decode::DecodingItem<'a>],
     defaults: DefaultRecords,
     elements: &mut Vec<DecodedElement<'a>>,
 ) {
-    let mut order = ProjectionOrderScratch::take();
-    fill_projection_order(&mut order, db, items);
-    let (ranked, mask) = defaults.unwrap_or((&[], 0));
-    // Applied defaults are a subset of the mask's rows.
-    elements.reserve_exact(order.len() + mask.count_ones() as usize);
-    let spare = elements.spare_capacity_mut();
-    let mut written = 0;
+    const RANK_WORDS: usize = 4;
+    let mut ranked = [0u64; RANK_WORDS];
+    let mut item_at = [0u16; RANK_WORDS * 64];
+    let ranks = db.output_ranks();
+    let rank_of = |it: &decode::DecodingItem<'_>| {
+        usize::try_from(it.element_id)
+            .ok()
+            .and_then(|id| ranks.get(id).copied())
+            .unwrap_or(u16::MAX)
+    };
+    let mut placed_count = 0usize;
+    let placed = items.len() <= usize::from(u16::MAX)
+        && items.iter().enumerate().all(|(index, it)| {
+            let rank = rank_of(it);
+            if rank == u16::MAX {
+                return true;
+            }
+            let (word, bit) = (usize::from(rank / 64), rank % 64);
+            if word >= RANK_WORDS || ranked[word] >> bit & 1 != 0 {
+                return false;
+            }
+            ranked[word] |= 1 << bit;
+            item_at[usize::from(rank)] = index as u16;
+            placed_count += 1;
+            true
+        });
+    let (keys, records, mask) = match defaults {
+        Some((group, mask)) => (&*group.keys, &*group.records, mask),
+        None => (&[][..], &[][..], 0),
+    };
     let projection_meta = db.projection_meta_lookup();
-    let mut next = 0;
-    for &(rank, index) in order.iter().chain([&(u32::MAX, usize::MAX)]) {
-        while let Some(default) = ranked.get(next).filter(|default| default.rank < rank) {
-            if mask & default.bit != 0 {
-                spare[written].write(copy_default_record(&default.record));
+    let mut next = 0usize;
+    let mut written = 0usize;
+    if placed {
+        elements.reserve_exact(placed_count + mask.count_ones() as usize);
+        let spare = elements.spare_capacity_mut();
+        for (word, mut bits) in ranked.into_iter().enumerate() {
+            while bits != 0 {
+                let rank = (word * 64 + bits.trailing_zeros() as usize) as u32;
+                bits &= bits - 1;
+                while next < keys.len() && keys[next].0 < rank {
+                    if mask & keys[next].1 != 0 {
+                        spare[written].write(copy_default_record(&records[next]));
+                        written += 1;
+                    }
+                    next += 1;
+                }
+                let index = usize::from(item_at[rank as usize]);
+                if let Some(meta) = projection_meta(items[index].element_id) {
+                    spare[written].write(projected_item(meta, &mut items[index]));
+                    written += 1;
+                }
+            }
+        }
+        while next < keys.len() {
+            if mask & keys[next].1 != 0 {
+                spare[written].write(copy_default_record(&records[next]));
                 written += 1;
             }
             next += 1;
         }
-        let Some(it) = items.get_mut(index) else {
-            break;
-        };
-        if let Some(meta) = projection_meta(it.element_id) {
-            spare[written].write(projected_item(meta, it));
-            written += 1;
+    } else {
+        let mut order = ProjectionOrderScratch::take();
+        fill_projection_order(&mut order, db, items);
+        // Applied defaults are a subset of the mask's rows.
+        elements.reserve_exact(order.len() + mask.count_ones() as usize);
+        let spare = elements.spare_capacity_mut();
+        for &(rank, index) in order.iter().chain([&(u32::MAX, usize::MAX)]) {
+            while next < keys.len() && keys[next].0 < rank {
+                if mask & keys[next].1 != 0 {
+                    spare[written].write(copy_default_record(&records[next]));
+                    written += 1;
+                }
+                next += 1;
+            }
+            let Some(it) = items.get_mut(index) else {
+                break;
+            };
+            if let Some(meta) = projection_meta(it.element_id) {
+                spare[written].write(projected_item(meta, it));
+                written += 1;
+            }
         }
     }
     // SAFETY: the first `written` spare slots were initialized above.

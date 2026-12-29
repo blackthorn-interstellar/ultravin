@@ -13,6 +13,8 @@ pub(crate) struct ElementJson {
     before_source: Vec<u8>,
     /// Pre-escaped `"<variable>":` prefix for flat JSON output.
     flat_key: Vec<u8>,
+    /// Pre-escaped `"<variable>":"Not Applicable"` for flat JSON default attributes.
+    flat_not_applicable: Vec<u8>,
     default: std::sync::OnceLock<(Option<i64>, Vec<u8>)>,
 }
 
@@ -84,13 +86,23 @@ fn write_i32_slice(out: &mut Vec<u8>, values: &[i32]) {
 /// JSON only escapes ASCII control characters, quote and backslash. Inspect
 /// eight bytes at a time, then copy ordinary UTF-8 strings directly. The general
 /// serializer remains responsible for escaping whenever one of those bytes occurs.
+#[inline]
 fn string(out: &mut Vec<u8>, text: &str) {
-    if crate::simd::needs_json_escape(text.as_bytes()) {
+    let bytes = text.as_bytes();
+    if crate::simd::needs_json_escape(bytes) {
         value(out, text);
     } else {
-        out.push(b'"');
-        out.extend_from_slice(text.as_bytes());
-        out.push(b'"');
+        let len = bytes.len();
+        out.reserve(len + 2);
+        let old = out.len();
+        // SAFETY: `reserve(len + 2)` guarantees room for `"`, `bytes`, and `"`.
+        unsafe {
+            let dst = out.as_mut_ptr().add(old);
+            *dst = b'"';
+            crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), dst.add(1), len);
+            *dst.add(len + 1) = b'"';
+            out.set_len(old + len + 2);
+        }
     }
 }
 
@@ -116,6 +128,9 @@ impl ElementJson {
         let mut flat_key = Vec::new();
         string(&mut flat_key, db.s(e.name.to_native()));
         flat_key.push(b':');
+        let mut flat_not_applicable = Vec::with_capacity(flat_key.len() + 16);
+        flat_not_applicable.extend_from_slice(&flat_key);
+        flat_not_applicable.extend_from_slice(b"\"Not Applicable\"");
 
         Self {
             default: std::sync::OnceLock::new(),
@@ -123,6 +138,7 @@ impl ElementJson {
             before_attribute,
             before_source,
             flat_key,
+            flat_not_applicable,
         }
     }
     /// Keep one complete "Not Applicable" default per element. Its timestamp
@@ -230,9 +246,10 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
             .expect("FlatResult is infallibly serializable");
         return;
     }
+    let elements = &result.elements[..];
+    out.reserve(elements.len() * 48 + 256);
     write_header(result, out);
     out.extend_from_slice(b",\"attributes\":{");
-    let elements = &result.elements[..];
     let mut i = 0;
     let mut first_attr = true;
     while i < elements.len() {
@@ -242,8 +259,9 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
             out.push(b',');
         }
         first_attr = false;
-        out.extend_from_slice(&db.element_json(id).flat_key);
+        let template = db.element_json(id);
         if crate::tables::is_exempt(id) {
+            out.extend_from_slice(&template.flat_key);
             out.push(b'[');
             string(out, &e.value);
             i += 1;
@@ -254,7 +272,12 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
             }
             out.push(b']');
         } else {
-            string(out, &e.value);
+            if e.value == "Not Applicable" {
+                out.extend_from_slice(&template.flat_not_applicable);
+            } else {
+                out.extend_from_slice(&template.flat_key);
+                string(out, &e.value);
+            }
             i += 1;
             while i < elements.len() && elements[i].element_id == id {
                 i += 1;
@@ -446,6 +469,7 @@ pub(crate) struct Rows {
 struct Memo {
     table: Box<[Option<(u64, CachedRow)>]>,
     scratch: Vec<u8>,
+    last_len: usize,
 }
 
 /// Where a batch row's text comes from.
@@ -484,6 +508,7 @@ impl Rows {
         pooled.unwrap_or_else(|| Memo {
             table: (0..REMEMBERED).map(|_| None).collect(),
             scratch: Vec::new(),
+            last_len: 0,
         })
     }
 
@@ -508,6 +533,9 @@ impl Rows {
     ) -> BatchRows {
         let ids = batch.result_ids();
         let mut memo = self.take();
+        if memo.scratch.capacity() == 0 && memo.last_len > 0 {
+            memo.scratch.reserve(memo.last_len);
+        }
         // The ids this batch encoded, each with its row.
         let mut here = [(u64::MAX, 0); 64];
         let mut texts: Vec<Arc<Vec<u8>>> = Vec::new();
@@ -536,10 +564,18 @@ impl Rows {
             };
             sources.push(source);
         }
-        // One exact copy of the batch's text: cheaper than spare capacity.
+        // Move the scratch buffer directly when slack is low instead of copying
+        // the whole batch a second time before `join`.
         let own_idx = if encoded_any {
+            let len = memo.scratch.len();
+            memo.last_len = len;
+            let buf = if memo.scratch.capacity() <= len + len / 4 {
+                std::mem::take(&mut memo.scratch)
+            } else {
+                memo.scratch.clone()
+            };
             let idx = texts.len();
-            texts.push(Arc::new(memo.scratch.clone()));
+            texts.push(Arc::new(buf));
             idx
         } else {
             0

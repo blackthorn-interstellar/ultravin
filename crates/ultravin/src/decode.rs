@@ -375,6 +375,8 @@ pub(crate) fn decode_core_into<'a>(
     // Capture each year-eligible schema's `YearFrom` here (in slice order, first
     // wins) so the Pattern-source priority is one map lookup per matched pattern
     // instead of `schema_year_from` rescanning `wmi_vinschema` per pattern.
+    let mut prev_id = i32::MIN;
+    let mut needs_sort = false;
     for wvs in db.wmi_vinschema_for(wmiid) {
         if let Some(my) = model_year {
             if my < wvs.yearfrom.to_native() || my > wvs.yearto_or(2999) {
@@ -395,14 +397,22 @@ pub(crate) fn decode_core_into<'a>(
         // Year-independent, so the first pass to reach this schema pays for the
         // scan and any later pass replays its hit list (see [`PatternScan`]).
         let hits = scan.hits(db, sid, var_keys);
-        scratch.matched_patterns.extend(
-            hits.iter()
-                .map(|&index| (db.patterns()[index as usize].id.to_native(), index)),
-        );
+        scratch.matched_patterns.reserve(hits.len());
+        let patterns = db.patterns();
+        for &index in hits {
+            let id = patterns[index as usize].id.to_native();
+            if id < prev_id {
+                needs_sort = true;
+            }
+            prev_id = id;
+            scratch.matched_patterns.push((id, index));
+        }
     }
     // Pattern ids are unique, so the order is total — no need for a stable sort
-    // (which allocates a scratch buffer).
-    scratch.matched_patterns.sort_unstable_by_key(|&(id, _)| id);
+    // (which allocates a scratch buffer), and skip sorting when already ascending.
+    if needs_sort {
+        scratch.matched_patterns.sort_unstable_by_key(|&(id, _)| id);
+    }
     for &(_, index) in &scratch.matched_patterns {
         let p = &db.patterns()[index as usize];
         items.push(DecodingItem {

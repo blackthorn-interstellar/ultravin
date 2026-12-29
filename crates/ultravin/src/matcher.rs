@@ -23,7 +23,7 @@ use crate::{db::Db, tables::ArchivedPattern};
 pub(crate) struct PatternIndex {
     groups: Vec<KeyGroup>,
     literals: LiteralTable,
-    positions: Vec<(usize, usize)>,
+    positions: Box<[(u8, u8)]>,
     fallback: Vec<u32>,
     pub(crate) formula_rows: Vec<u32>,
 }
@@ -224,7 +224,7 @@ impl PatternIndex {
                     .entry(literal_pair(first, last, a, b))
                     .or_default()
                     .push(i as u32);
-                positions.push((first, last));
+                positions.push((first as u8, last as u8));
             } else {
                 fallback.push(i as u32);
             }
@@ -234,7 +234,7 @@ impl PatternIndex {
         Self {
             groups,
             literals: LiteralTable::new(literals),
-            positions,
+            positions: positions.into_boxed_slice(),
             fallback,
             formula_rows,
         }
@@ -242,6 +242,9 @@ impl PatternIndex {
 
     pub(crate) fn hits_into(&self, db: &Db, keys: &str, hits: &mut Vec<u32>) {
         hits.clear();
+        if hits.capacity() < 64 {
+            hits.reserve(64);
+        }
         let key_bytes = keys.as_bytes();
         let copy_len = key_bytes.len().min(16);
         let mut padded = [0u8; 16];
@@ -252,9 +255,12 @@ impl PatternIndex {
             .positions
             .iter()
             .filter_map(|&(first, last)| {
-                let a = *key_bytes.get(first)?;
-                let b = *key_bytes.get(last)?;
-                Some(self.literals.get(literal_pair(first, last, a, b)))
+                let a = *key_bytes.get(usize::from(first))?;
+                let b = *key_bytes.get(usize::from(last))?;
+                Some(
+                    self.literals
+                        .get(literal_pair(usize::from(first), usize::from(last), a, b)),
+                )
             })
             .flatten()
             .chain(&self.fallback);
@@ -264,7 +270,15 @@ impl PatternIndex {
                 .matcher
                 .is_match(db, keys, key_bytes, key_vec, nl_mask)
             {
-                hits.extend_from_slice(&group.rows);
+                let rows = &group.rows;
+                if rows.len() <= 4 {
+                    hits.reserve(rows.len());
+                    for &r in rows {
+                        hits.push(r);
+                    }
+                } else {
+                    hits.extend_from_slice(rows);
+                }
             }
         }
     }
@@ -333,7 +347,7 @@ impl PatternIndex {
 /// bytes, bucket and separately allocated vector.
 struct LiteralTable {
     /// `(pair, start, len)` into `candidates`; `EMPTY` pairs mark free slots.
-    slots: Box<[(u32, u32, u32)]>,
+    slots: Box<[(u32, u16, u16)]>,
     candidates: Box<[u32]>,
 }
 
@@ -350,7 +364,9 @@ impl LiteralTable {
             while slots[slot].0 != Self::EMPTY {
                 slot = (slot + 1) & (size - 1);
             }
-            slots[slot] = (pair, candidates.len() as u32, groups.len() as u32);
+            let start = u16::try_from(candidates.len()).expect("schema literal table fits in u16");
+            let len = u16::try_from(groups.len()).expect("schema literal table fits in u16");
+            slots[slot] = (pair, start, len);
             candidates.extend(groups);
         }
         Self {
@@ -372,7 +388,8 @@ impl LiteralTable {
         loop {
             let (key, start, len) = self.slots[slot];
             if key == pair {
-                return &self.candidates[start as usize..(start + len) as usize];
+                let start = usize::from(start);
+                return &self.candidates[start..start + usize::from(len)];
             }
             if key == Self::EMPTY {
                 return &[];
