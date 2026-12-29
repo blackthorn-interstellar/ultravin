@@ -347,6 +347,9 @@ def build(
                     "excused": len(excused),
                     "unexcused": len(diverging) - len(excused),
                     "verdicts": dict(sorted(tally.items())),
+                    "unexcused_vins": {
+                        vin: verdicts[vin] for vin in sorted(v for v in diverging if v not in excused)[:500]
+                    },
                 }
             )
             + "\n"

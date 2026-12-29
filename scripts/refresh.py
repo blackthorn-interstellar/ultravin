@@ -940,10 +940,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     sh(["uv", "sync", "--frozen", "--all-extras"])
     sh(["uv", "run", "--frozen", "--", "maturin", "develop", "--uv"])
 
-    # Cycle the oracle onto the new dump (wipes whatever was loaded — by design).
-    sh(["bash", "scripts/oracle.sh", "down"], check=False)
-    sh(["bash", "scripts/oracle.sh", "up"])
-    sh(["bash", "scripts/oracle.sh", "load", str(dump)])
+    # Cycle the oracle onto the new dump (wipes whatever was loaded — by design),
+    # unless the caller provisioned a reusable oracle container on the host.
+    if os.environ.get("ULTRAVIN_ORACLE_REUSE") != "1":
+        sh(["bash", "scripts/oracle.sh", "down"], check=False)
+        sh(["bash", "scripts/oracle.sh", "up"])
+        sh(["bash", "scripts/oracle.sh", "load", str(dump)])
 
     # Re-freeze the regression corpus from the new oracle, then gate everything.
     # Read the corpus's VIN list — and HEAD's frozen shapes — *before* freeze

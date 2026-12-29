@@ -24,10 +24,10 @@ rules:
     # finding at one of the checkouts below after an unrelated edit, the pin
     # drifted — re-pin it rather than widening these to bare filenames.
     ignore:
-      - answer-key.yaml:353   # job `publish` — pushes the pin onto the data branch (L441) or a pin branch (L502)
-      - data-refresh.yaml:113 # job `refresh` — pushes data/$MONTH (L155)
-      - data-refresh.yaml:469 # job `fix-publish` — re-pushes data/$MONTH after an agent fix (L520)
-      - nightly.yaml:188      # job `deps-publish` — pushes deps/nightly (L214)
-      - nightly.yaml:453      # job `deps-fix-publish` — re-pushes deps/nightly after a fix (L502)
-      - nightly.yaml:920      # job `deps-remedy-publish` — re-pushes deps/nightly after the check-remediation agent (L962)
-      - nightly.yaml:1736     # job `fixes-publish` — pushes the parity-fix branch (L1779)
+      - answer-key.yaml:382   # job `publish` — pushes the pin onto the data branch (L441) or a pin branch (L502)
+      - data-refresh.yaml:136 # job `refresh` — pushes data/$MONTH
+      - data-refresh.yaml:566 # job `fix-publish` — re-pushes data/$MONTH after an agent fix
+      - nightly.yaml:190      # job `deps-publish` — pushes deps/nightly
+      - nightly.yaml:452      # job `deps-fix-publish` — re-pushes deps/nightly after a fix
+      - nightly.yaml:916      # job `deps-remedy-publish` — re-pushes deps/nightly after the check-remediation agent
+      - nightly.yaml:1737     # job `fixes-publish` — pushes the parity-fix branch

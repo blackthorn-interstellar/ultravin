@@ -128,26 +128,39 @@ against the committed freeze.
 
 ## The agent path
 
-If `refresh` fails — schema drift, a proc change, bad data, a new oracle
-defect — the `fix` job runs xAI's Grok Build CLI (the
-`.github/actions/grok-agent` composite action) on the same runner with the full
-toolchain (rust, uv, docker) and a strict contract: never hand-edit generated
-files, parity is the spec, a genuine upstream defect gets a
-`scripts/known_problems.json` entry plus its evidence section in
-`docs/KNOWN_DEVIATIONS.md`, done only when
-`refresh.py run` exits 0 and `make check` is green. It pushes to the same
-`data/YYYY_MM` branch and opens/updates the PR (label `agent-fixed`, or a draft
-with `needs-human` + diagnosis if it can't get there honestly).
+If `refresh` fails — schema drift, bad data, a new oracle defect — or classifies
+the month as `schema-change` (routing through the agent **before**
+`answer-key.yaml` runs), the `fix` job runs Google Antigravity CLI (`agy`,
+`gemini-4-neon-medium`) via the `.github/actions/agy-agent` composite action:
+the agent executes inside an unprivileged Docker container while
+`GEMINI_API_KEY` stays strictly in a host-side auth-injecting reverse proxy
+(`llm_proxy.py`) that pins the model and enforces a synchronous per-job
+request and USD cap (`150` requests / `$5.00`). It verifies against the host
+Postgres oracle (`ULTRAVIN_ORACLE_DSN` / `ULTRAVIN_ORACLE_REUSE=1`), never
+hand-edits generated files, audits every `vpic/procs/` and `vpic/schema/` hunk
+against the decoder, and commits locally on `data/YYYY_MM`. A clean publish
+job replays the patch behind `--no-renames` path guards and opens/updates the
+PR (label `agent-fixed`, or a draft with `needs-human` + diagnosis if it can't
+get there honestly).
+
+If `answer-key.yaml` later finds unexcused divergences on a `data/YYYY_MM`
+branch, it withholds publishing the failing pin and dispatches
+`data-refresh.yaml` on `master` with `answerkey_run_id` (capped at one
+automated retry) so `agy` can triage and resolve them against a live oracle
+before re-running the key build.
 
 ## The review gate
 
 `data-review.yaml` publishes a `review-verdict` check run on the PR head —
 a **required status check** on master, so nothing merges without it. It gates
 PRs from the three branch prefixes the automation uses, `data/*`, `deps/*` and
-the nightly parity lane's `fix/*`; every other PR passes in seconds for $0. Data PRs whose diff is pure
-regeneration (`vpic/**` + the corpus) pass a deterministic allowlist, also
-$0; any data PR carrying code or doc changes — i.e. agent-fixed months — must
-be approved by an adversarial Grok reviewer (read-only, verdict-only) that
+the nightly parity lane's `fix/*`; every other PR passes in seconds for $0. Data PRs whose diff is pure regeneration (`vpic/**` data + the corpus + key
+pin, excluding `vpic/schema/` and `vpic/procs/`) pass a deterministic
+allowlist, also $0; any data PR touching `vpic/schema/`, `vpic/procs/`, or
+carrying code or doc changes — i.e. schema-change or agent-fixed months — must
+be approved by an adversarial Claude Code reviewer (independent of
+`agy`/Gemini Neon, read-only tool allowlist, native `--json-schema`, supporting
+Anthropic OIDC or `ANTHROPIC_API_KEY`) that
 checks diff scope, that every decoder edit is justified by an upstream `vpic/`
 hunk, gate integrity (a new `scripts/known_problems.json` entry must name the
 defective upstream artifact, not merely an output diff), and injection
@@ -163,13 +176,20 @@ does not exist yet. Human-created PRs trigger it via
 `pull_request_target` (the gate always runs master's copy of itself and never
 executes PR code); pipeline-created PRs emit no events, so the refresh/fix
 jobs dispatch it explicitly. Uncertainty fails closed with findings posted as
-a PR comment.
+a PR comment. When a structured rejection occurs at `round < 2`,
+`review-publish` uploads the trusted verdict as a workflow artifact and
+dispatches `review-remediate.yaml` on `master` so `agy`
+(`gemini-4-neon-medium`, proxy-isolated) can address the findings without ever
+reading PR comments, push a new SHA, and re-run CI + review. After 2 rejected
+rounds (or `outcome: needs-human`), the PR is labeled `needs-human` and
+automation stops.
 
 ## Setup
 
 | what | why |
 |---|---|
-| secret `XAI_API_KEY` | enables the agent fix job and the model leg of the review gate (without it, failures land in the job summary for a human) |
+| secret `GEMINI_API_KEY` | enables the proxy-isolated `agy` (`gemini-4-neon-medium`) coder, porting, and review-remediation lanes (key never enters the container) |
+| secret `ANTHROPIC_API_KEY` (or vars `ANTHROPIC_FEDERATION_RULE_ID` + `ANTHROPIC_ORG_ID`) | enables the independent Claude Code model leg of `data-review.yaml` |
 | var `DATA_REFRESH_AUTOMERGE=true` | merge **data-only** PRs: after the key pin lands, `answer-key.yaml`'s publish job waits for the required checks (CI + `review-verdict`) and squash-merges synchronously |
 | var `DATA_REFRESH_AUTOMERGE_SCHEMA=true` | extend merging to **schema-change** PRs too, including agent-fixed ones — the full-autonomy switch; leave off to keep a human on the merge button when decoder code changed |
 | var `DATA_REFRESH_AUTORELEASE=true` | after merging, also push the next patch `v` tag and dispatch `release.yaml` on it to ship PyPI |
@@ -197,9 +217,9 @@ exactly this (the agent escalated via issue, as designed).
 
 **Selfcheck:** `gh workflow run data-refresh-selfcheck.yaml` proves the agent's
 prerequisites in under a minute with zero API spend — `detect` runs on a bare
-runner, the environment mounts a valid `XAI_API_KEY`, and `GITHUB_TOKEN`
-can create a PR (via a `[skip ci]` canary that is closed and deleted
-immediately). Run it after changing the settings above or rotating the key.
+runner, the environment mounts valid `GEMINI_API_KEY` and `ANTHROPIC_API_KEY`, and
+`GITHUB_TOKEN` can create a PR (via a `[skip ci]` canary that is closed and
+deleted immediately). Run it after changing the settings above or rotating a key.
 
 ## Failure playbook
 

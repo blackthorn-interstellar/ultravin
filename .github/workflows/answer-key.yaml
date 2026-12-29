@@ -57,6 +57,10 @@ on:
         description: "stop after ~N VINs per shard's slice — use a few thousand to smoke-test the plumbing before committing 16 runners to a full build"
         required: false
         default: "0"
+      remedy_attempt:
+        description: "internal counter capping automated unexcused-divergence remedy retries at 1"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -276,6 +280,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      unexcused: ${{ steps.combine.outputs.unexcused }}
     steps:
       - name: Distrust the leaked eMudhra CA keys (CVE-2026-111943)
         # The runner image's CA bundle still trusts them via emSign ECC Root CA - G3;
@@ -298,11 +304,35 @@ jobs:
           path: target/answerkey/
 
       - name: Combine, checksum, and pin
+        id: combine
         run: |
           month=$(python3 -c "import json;print(json.load(open('vpic/manifest.json'))['month'])")
           out="answerkey-$month.jsonl"
           # Shard order is by filename, and each shard carries its own header.
           cat target/answerkey/shard-*.jsonl > "$out"
+          mkdir -p "$RUNNER_TEMP/keydist"
+          unexcused=$(python3 - "$out" "$month" "$RUNNER_TEMP/keydist/unexcused.json" <<'PY'
+          import json, sys
+
+          key_path, month, dst_path = sys.argv[1:4]
+          total = 0
+          vins: dict[str, str] = {}
+          with open(key_path) as fh:
+              for line in fh:
+                  if not line.startswith("{"):
+                      continue
+                  header = json.loads(line)
+                  total += int(header.get("unexcused", 0))
+                  for vin, verdict in header.get("unexcused_vins", {}).items():
+                      if len(vins) < 500:
+                          vins[vin] = verdict
+          with open(dst_path, "w") as out_fh:
+              json.dump({"month": month, "unexcused": total, "vins": vins}, out_fh, indent=2, sort_keys=True)
+              out_fh.write("\n")
+          print(total)
+          PY
+          )
+          echo "unexcused=$unexcused" >> "$GITHUB_OUTPUT"
           zstd -19 -q -o "$out.zst" "$out"
           sha=$(sha256sum "$out.zst" | cut -d' ' -f1)
           count=$(grep -vc '^{' "$out" || true)
@@ -314,7 +344,6 @@ jobs:
           mv "$out.zst" "$asset"
           uv run -- python -m scripts.parity.answerkey pin \
             --key "$asset" --sha256 "$sha" --count "$count"
-          mkdir -p "$RUNNER_TEMP/keydist"
           mv "$asset" "$RUNNER_TEMP/keydist/"
           cp tests/answerkey.json "$RUNNER_TEMP/keydist/answerkey.json"
 
@@ -396,7 +425,21 @@ jobs:
             echo "count=$count"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Dispatch answer-key remedy on master
+        if: needs.assemble.outputs.unexcused != '0' && startsWith(github.ref_name, 'data/') && (inputs.remedy_attempt || '0') == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONTH: ${{ steps.pin.outputs.month }}
+          UNEXCUSED: ${{ needs.assemble.outputs.unexcused }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          echo "::notice::$UNEXCUSED unexcused answer-key divergence(s) on data/$MONTH — dispatching remedy on master"
+          gh workflow run data-refresh.yaml --ref master \
+            -f month="$MONTH" \
+            -f answerkey_run_id="$RUN_ID"
+
       - name: Attach to the month's release
+        if: "!(needs.assemble.outputs.unexcused != '0' && startsWith(github.ref_name, 'data/') && (inputs.remedy_attempt || '0') == '0')"
         env:
           GH_TOKEN: ${{ github.token }}
           MONTH: ${{ steps.pin.outputs.month }}
@@ -419,7 +462,7 @@ jobs:
       # merge per policy. This is what makes the month+key landing atomic; the
       # answerkey gate in ci.yaml stays red until this commit arrives.
       - name: Commit the pin onto the data branch
-        if: github.ref_name != 'master'
+        if: github.ref_name != 'master' && !(needs.assemble.outputs.unexcused != '0' && startsWith(github.ref_name, 'data/') && (inputs.remedy_attempt || '0') == '0')
         env:
           GH_TOKEN: ${{ github.token }}
           MONTH: ${{ steps.pin.outputs.month }}
@@ -455,7 +498,7 @@ jobs:
           done
 
       - name: Merge per policy, tag, release
-        if: startsWith(github.ref_name, 'data/')
+        if: startsWith(github.ref_name, 'data/') && !(needs.assemble.outputs.unexcused != '0' && (inputs.remedy_attempt || '0') == '0')
         uses: ./.github/actions/merge-data-pr
         with:
           month: ${{ steps.pin.outputs.month }}

@@ -1,0 +1,341 @@
+# Run Google Antigravity CLI (`agy`) headless inside an unprivileged Docker
+# container while keeping GEMINI_API_KEY strictly on the host runner inside
+# `llm_proxy.py`.
+#
+# Security properties:
+#   - `GEMINI_API_KEY` never enters the container env, filesystem, or /proc.
+#     Inside the container `GEMINI_API_KEY=proxy-placeholder` and
+#     `GOOGLE_GEMINI_BASE_URL=http://<gateway>:18080`.
+#   - The host-side proxy pins the model, strips client auth headers and `?key=`
+#     query params, and enforces a synchronous per-job request + USD budget cap.
+#   - Container runs `--cap-drop=ALL --security-opt=no-new-privileges` as the
+#     runner's uid/gid on a dedicated Docker network (`--internal` by default).
+#   - Binary download is pinned to an exact version and SHA-512 (no curl|bash).
+name: Antigravity agent (proxy-isolated)
+description: Run checksum-pinned `agy` inside an isolated container behind a host-side auth-injecting and budget-enforcing proxy.
+
+inputs:
+  prompt:
+    description: "Prompt sent to agy over stream-json stdin (never argv)."
+    required: true
+  gemini_api_key:
+    description: "Real GEMINI_API_KEY — stays exclusively in the host proxy process."
+    required: true
+  model:
+    description: "Pinned Antigravity model id."
+    required: false
+    default: gemini-4-neon-medium
+  timeout:
+    description: "Value passed to agy --print-timeout."
+    required: false
+    default: 120m
+  max_requests:
+    description: "Hard per-job upstream generation request cap enforced by the proxy."
+    required: false
+    default: "150"
+  max_usd:
+    description: "Hard per-job estimated USD cap enforced synchronously by the proxy."
+    required: false
+    default: "5.00"
+  network_mode:
+    description: "'internal' (no direct internet) or 'bridge' (when package/API egress is needed; key is still isolated on host)."
+    required: false
+    default: internal
+  oracle_network:
+    description: "Optional existing Docker network name to attach so the container can reach oracle:5432."
+    required: false
+    default: ""
+  gh_token:
+    description: "Optional read-only GH_TOKEN passed into the container for reading CI logs/checks."
+    required: false
+    default: ""
+  json_schema:
+    description: "Optional JSON Schema enforced via agy --json-schema."
+    required: false
+    default: ""
+  agy_version:
+    description: "Pinned agy CLI version."
+    required: false
+    default: 1.6.4
+  agy_url:
+    description: "Pinned linux-x64 tarball URL for agy CLI."
+    required: false
+    default: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz
+  agy_sha512:
+    description: "SHA-512 digest of agy_url."
+    required: false
+    default: ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
+
+outputs:
+  structured_output:
+    description: "Compact JSON matching json_schema, or empty when no schema was given."
+    value: ${{ steps.run.outputs.structured_output }}
+  transcript_path:
+    description: "Path to the saved JSONL transcript on the host runner."
+    value: ${{ runner.temp }}/agy-transcript.jsonl
+  proxy_summary_path:
+    description: "Path to the host proxy spend/request summary JSON."
+    value: ${{ runner.temp }}/agy-proxy-summary.json
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned agy CLI
+      shell: bash
+      env:
+        AGY_VERSION: ${{ inputs.agy_version }}
+        AGY_URL: ${{ inputs.agy_url }}
+        AGY_SHA512: ${{ inputs.agy_sha512 }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/agy-bin" "$RUNNER_TEMP/agy-dl"
+        tarball="$RUNNER_TEMP/agy-dl/cli_linux_x64.tar.gz"
+        curl -fsSL --retry 3 --max-time 600 -o "$tarball" "$AGY_URL"
+        echo "${AGY_SHA512}  ${tarball}" | sha512sum -c -
+        tar -xzf "$tarball" -C "$RUNNER_TEMP/agy-bin" antigravity
+        mv "$RUNNER_TEMP/agy-bin/antigravity" "$RUNNER_TEMP/agy-bin/agy"
+        chmod +x "$RUNNER_TEMP/agy-bin/agy"
+        rm -rf "$RUNNER_TEMP/agy-dl"
+        echo "installed pinned agy ${AGY_VERSION}"
+
+    - name: Run isolated agy behind host-side proxy
+      id: run
+      shell: bash
+      env:
+        UPSTREAM_API_KEY: ${{ inputs.gemini_api_key }}
+        ALLOWED_MODEL: ${{ inputs.model }}
+        PROMPT: ${{ inputs.prompt }}
+        AGY_TIMEOUT: ${{ inputs.timeout }}
+        MAX_REQUESTS: ${{ inputs.max_requests }}
+        MAX_USD: ${{ inputs.max_usd }}
+        NETWORK_MODE: ${{ inputs.network_mode }}
+        ORACLE_NETWORK: ${{ inputs.oracle_network }}
+        CONTAINER_GH_TOKEN: ${{ inputs.gh_token }}
+        JSON_SCHEMA: ${{ inputs.json_schema }}
+        PROXY_SCRIPT: ${{ github.action_path }}/llm_proxy.py
+      run: |
+        set -uo pipefail
+        set +e
+
+        transcript="$RUNNER_TEMP/agy-transcript.jsonl"
+        summary="$RUNNER_TEMP/agy-proxy-summary.json"
+        agy_home="$RUNNER_TEMP/agy-home"
+        prompt_json="$RUNNER_TEMP/agy-prompt.jsonl"
+        net_name="agy-net-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}-$$"
+        container_name="agy-agent-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-0}-$$"
+        proxy_pid=""
+
+        mkdir -p "$agy_home/.gemini/antigravity-cli"
+        cat > "$agy_home/.gemini/antigravity-cli/settings.json" <<'JSON'
+        {"modelProvider": "gemini"}
+        JSON
+        if [ -f "$HOME/.gitconfig" ]; then
+          cp "$HOME/.gitconfig" "$agy_home/.gitconfig"
+        fi
+
+        # Serialize the prompt as NDJSON via env, never interpolating it into shell.
+        python3 - "$prompt_json" <<'PY'
+        import json, os, sys
+        with open(sys.argv[1], "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"event": "user", "message": {"content": os.environ["PROMPT"]}}) + "\n")
+        PY
+
+        cleanup() {
+          docker rm -f "$container_name" >/dev/null 2>&1 || true
+          if [ -n "$proxy_pid" ] && kill -0 "$proxy_pid" >/dev/null 2>&1; then
+            kill -TERM "$proxy_pid" >/dev/null 2>&1 || true
+            wait "$proxy_pid" >/dev/null 2>&1 || true
+          fi
+          docker network rm "$net_name" >/dev/null 2>&1 || true
+          if [ -f "$summary" ]; then
+            {
+              echo "### agy proxy spend summary"
+              echo '```json'
+              cat "$summary"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        }
+        trap cleanup EXIT
+
+        net_args=()
+        case "$NETWORK_MODE" in
+          internal) net_args+=(--internal) ;;
+          bridge) ;;
+          *)
+            echo "::error::invalid network_mode '$NETWORK_MODE' (expected internal or bridge)"
+            exit 2
+            ;;
+        esac
+        if ! docker network create "${net_args[@]}" "$net_name" >/dev/null; then
+          echo "::error::failed to create docker network $net_name"
+          exit 1
+        fi
+        gateway_ip=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$net_name")
+        if [ -z "$gateway_ip" ]; then
+          echo "::error::could not determine gateway IP for $net_name"
+          exit 1
+        fi
+
+        # Start host-side auth-injecting proxy bound only to this Docker bridge.
+        PROXY_BIND="$gateway_ip" \
+        PROXY_PORT="18080" \
+        PROXY_SUMMARY_PATH="$summary" \
+        python3 "$PROXY_SCRIPT" &
+        proxy_pid=$!
+
+        # Wait until the host proxy answers /healthz.
+        ready=""
+        for _ in $(seq 1 50); do
+          if ! kill -0 "$proxy_pid" >/dev/null 2>&1; then
+            echo "::error::host llm_proxy.py exited before becoming ready"
+            exit 1
+          fi
+          if curl -fsS "http://${gateway_ip}:18080/healthz" >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          sleep 0.2
+        done
+        if [ -z "$ready" ]; then
+          echo "::error::host llm_proxy.py did not become ready in time"
+          exit 1
+        fi
+
+        # Build bind mounts mirroring host paths so .venv / cargo symlinks resolve.
+        mounts=(
+          -v "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:rw"
+          -v "${RUNNER_TEMP}/agy-bin:/opt/agy:ro"
+          -v "${agy_home}:/home/agent:rw"
+        )
+        add_mount() {
+          local src="$1"
+          local mode="${2:-rw}"
+          if [ -e "$src" ]; then
+            mounts+=(-v "${src}:${src}:${mode}")
+          fi
+        }
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+        add_mount "$cargo_home" rw
+        add_mount "$rustup_home" ro
+        add_mount "/opt/hostedtoolcache" ro
+        add_mount "$HOME/.local/bin" ro
+        add_mount "$HOME/.local/share/uv" rw
+        add_mount "$HOME/.cache/uv" rw
+        add_mount "/usr/bin/gh" ro
+        add_mount "/usr/bin/git" ro
+        add_mount "/etc/ssl/certs/ca-certificates.crt" ro
+        add_mount "/etc/ca-certificates.conf" ro
+
+        # Explicit allowlisted env — UPSTREAM_API_KEY is NEVER passed into the container.
+        container_path="/opt/agy:${cargo_home}/bin:${HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        cenv=(
+          -e "HOME=/home/agent"
+          -e "GEMINI_API_KEY=proxy-placeholder"
+          -e "GOOGLE_GEMINI_BASE_URL=http://${gateway_ip}:18080"
+          -e "PATH=${container_path}"
+          -e "CARGO_HOME=${cargo_home}"
+          -e "RUSTUP_HOME=${rustup_home}"
+          -e "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+          -e "ULTRAVIN_ORACLE_REUSE=1"
+        )
+        if [ -n "${UV_PYTHON:-}" ]; then
+          cenv+=(-e "UV_PYTHON=${UV_PYTHON}")
+        fi
+        if [ -n "$CONTAINER_GH_TOKEN" ]; then
+          cenv+=(-e "GH_TOKEN=${CONTAINER_GH_TOKEN}")
+        fi
+        if [ -n "$ORACLE_NETWORK" ]; then
+          cenv+=(-e "ULTRAVIN_ORACLE_DSN=host=oracle port=5432 dbname=vpic user=postgres password=postgres")
+        fi
+
+        agy_cmd=(
+          /opt/agy/agy
+          --no-server
+          --model "$ALLOWED_MODEL"
+          --input-format stream-json
+          --output-format stream-json
+          --dangerously-skip-permissions
+          --disable-slash-commands
+          --print-timeout "$AGY_TIMEOUT"
+        )
+        if [ -n "$JSON_SCHEMA" ]; then
+          agy_cmd+=(--json-schema "$JSON_SCHEMA")
+        fi
+
+        docker create \
+          --name "$container_name" \
+          --init \
+          --interactive \
+          --cap-drop=ALL \
+          --security-opt=no-new-privileges \
+          --user "$(id -u):$(id -g)" \
+          --network "$net_name" \
+          --workdir "$GITHUB_WORKSPACE" \
+          "${mounts[@]}" \
+          "${cenv[@]}" \
+          ubuntu:24.04 \
+          "${agy_cmd[@]}" >/dev/null
+        create_rc=$?
+        if [ "$create_rc" -ne 0 ]; then
+          echo "::error::docker create failed ($create_rc)"
+          exit "$create_rc"
+        fi
+
+        if [ -n "$ORACLE_NETWORK" ]; then
+          if ! docker network connect "$ORACLE_NETWORK" "$container_name"; then
+            echo "::error::failed to connect container to oracle network '$ORACLE_NETWORK'"
+            exit 1
+          fi
+        fi
+
+        docker start --attach --interactive "$container_name" < "$prompt_json" | tee "$transcript"
+        rc="${PIPESTATUS[0]}"
+
+        parsed=$(python3 - "$transcript" "$JSON_SCHEMA" <<'PY'
+        import json, sys
+
+        transcript_path, schema = sys.argv[1], sys.argv[2]
+        last_result = None
+        try:
+            with open(transcript_path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        evt = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(evt, dict) and evt.get("event") == "result":
+                        last_result = evt.get("result")
+        except OSError:
+            pass
+
+        if not isinstance(last_result, dict):
+            print("NO_RESULT", file=sys.stderr)
+            raise SystemExit(1)
+        status = last_result.get("status")
+        if status != "SUCCESS":
+            print(f"STATUS={status}: {last_result.get('error', '')}", file=sys.stderr)
+            raise SystemExit(1)
+        if schema:
+            so = last_result.get("structured_output")
+            if so is None:
+                print("MISSING_STRUCTURED_OUTPUT", file=sys.stderr)
+                raise SystemExit(1)
+            print(json.dumps(so, separators=(",", ":")))
+        PY
+        )
+        parse_rc=$?
+        echo "structured_output=${parsed}" >> "$GITHUB_OUTPUT"
+
+        if [ "$rc" -ne 0 ]; then
+          echo "::error::agy container exited $rc"
+          exit "$rc"
+        fi
+        if [ "$parse_rc" -ne 0 ]; then
+          echo "::error::agy did not finish with SUCCESS result (rc=$parse_rc)"
+          exit "$parse_rc"
+        fi

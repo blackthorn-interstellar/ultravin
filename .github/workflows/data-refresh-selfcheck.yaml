@@ -26,7 +26,8 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      HAS_KEY: ${{ secrets.XAI_API_KEY != '' }}
+      HAS_KEY: ${{ secrets.GEMINI_API_KEY != '' }}
+      HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
     steps:
       - name: Distrust the leaked eMudhra CA keys (CVE-2026-111943)
         # The runner image's CA bundle still trusts them via emSign ECC Root CA - G3;
@@ -38,22 +39,39 @@ jobs:
           persist-credentials: false # keep the write token out of .git/config so detect/key-check steps can't reach it
       - name: detect runs on a bare runner
         run: python3 scripts/refresh.py detect
-      - name: XAI_API_KEY present and valid
+      - name: GEMINI_API_KEY present and valid
         env:
-          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ "$HAS_KEY" != "true" ]; then
-            echo "::error::XAI_API_KEY missing from the data-refresh environment"
+            echo "::error::GEMINI_API_KEY missing from the data-refresh environment"
             exit 1
           fi
           code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
-            https://api.x.ai/v1/models \
-            -H "Authorization: Bearer $XAI_API_KEY")
+            https://generativelanguage.googleapis.com/v1beta/models \
+            -H "x-goog-api-key: $GEMINI_API_KEY")
           if [ "$code" != "200" ]; then
-            echo "::error::API key check failed (HTTP $code)"
+            echo "::error::Gemini API key check failed (HTTP $code)"
             exit 1
           fi
-          echo "key OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "Gemini key OK" >> "$GITHUB_STEP_SUMMARY"
+      - name: ANTHROPIC_API_KEY present and valid
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ "$HAS_ANTHROPIC_KEY" != "true" ]; then
+            echo "::error::ANTHROPIC_API_KEY missing from the data-refresh environment"
+            exit 1
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
+            https://api.anthropic.com/v1/models \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01")
+          if [ "$code" != "200" ]; then
+            echo "::error::Anthropic API key check failed (HTTP $code)"
+            exit 1
+          fi
+          echo "Anthropic key OK" >> "$GITHUB_STEP_SUMMARY"
       - name: GITHUB_TOKEN can create a PR (canary, closed immediately)
         env:
           GH_TOKEN: ${{ github.token }}

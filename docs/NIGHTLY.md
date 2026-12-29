@@ -46,8 +46,12 @@ patch. Before pushing, every publish job refuses a staged path under
 `.github/` or `Makefile` (`--no-renames`, so a rename cannot hide a deletion):
 the machinery is not self-editable, and that refusal is what lets a later
 privileged job check the branch out safely. The agents' transcripts are still
-uploaded as 30-day artifacts — with the write token gone, the only secrets in
-reach are `XAI_API_KEY` and a read-only `GITHUB_TOKEN`.
+uploaded as 30-day artifacts — with the write token gone, the only secret
+reachable inside the host job is `GEMINI_API_KEY`, which `.github/actions/agy-agent`
+keeps strictly inside the host-side `llm_proxy.py` process (the agent container
+only sees `proxy-placeholder` and a hard `$5` / `150`-request cap), plus a
+read-only `GITHUB_TOKEN`. (`ANTHROPIC_API_KEY`, or Anthropic OIDC, is mounted
+only by the independent `data-review.yaml` gate.)
 
 ## The deps lane
 
@@ -265,7 +269,7 @@ runs an RCA on exactly those VINs, skipping the probe and the backlog pick.
 ## Quiet nights
 
 No lockfile movement and an empty backlog cost $0 in API spend: the agent
-steps are gated behind real work. Without `XAI_API_KEY` (data-refresh
+steps are gated behind real work. Without `GEMINI_API_KEY` (data-refresh
 environment) the fixes lane skips with a summary note, and a broken deps bump
 fails the run for a human.
 
