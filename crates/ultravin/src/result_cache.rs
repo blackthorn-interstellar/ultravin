@@ -47,7 +47,7 @@
 //! id hold equal results apart from `vin`. Ids are unique in the process.
 //! Workers take them in blocks from one counter, so they are not dense.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::{ArcSwapOption, Guard};
@@ -81,6 +81,7 @@ pub(crate) fn configured_entries_capped(cap: usize) -> usize {
 const ID_BLOCK: u64 = 4096;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 static HITS: AtomicU64 = AtomicU64::new(0);
 static PROBES: AtomicU64 = AtomicU64::new(0);
@@ -122,7 +123,7 @@ impl Key {
 
 /// A clean result, its `vin` left empty and its elements shared, the key it
 /// answers and the id of the row it was decoded for.
-struct Entry<'a> {
+pub(crate) struct Entry<'a> {
     key: Key,
     id: u64,
     result: DecodeResult<'a>,
@@ -136,6 +137,11 @@ pub(crate) struct Table<'a> {
     /// so a table costs that once per slot ever stored, not once per slot.
     slots: OnceLock<Box<[OnceLock<ArcSwapOption<Entry<'a>>>]>>,
     capacity: usize,
+    /// First worker id to probe this table (`0` before any probe).
+    first_worker: AtomicU64,
+    /// Set once a second distinct worker touches this table; single-worker
+    /// tables never pay to clone private L1 copies.
+    multi_worker: AtomicBool,
 }
 
 impl<'a> Table<'a> {
@@ -148,7 +154,25 @@ impl<'a> Table<'a> {
             } else {
                 entries.next_power_of_two()
             },
+            first_worker: AtomicU64::new(0),
+            multi_worker: AtomicBool::new(false),
         }
+    }
+
+    fn register_worker(&self, worker_id: u64) {
+        if let Err(first) = self
+            .first_worker
+            .compare_exchange(0, worker_id, Relaxed, Relaxed)
+        {
+            if first != worker_id {
+                self.multi_worker.store(true, Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_multi_worker(&self) -> bool {
+        self.multi_worker.load(Relaxed)
     }
 
     fn slot(&self, index: usize) -> &OnceLock<ArcSwapOption<Entry<'a>>> {
@@ -158,20 +182,32 @@ impl<'a> Table<'a> {
     }
 }
 
-/// A probe's answer: the stored entry, borrowed while it is read.
-pub(crate) struct Hit<'a>(Guard<Option<Arc<Entry<'a>>>>);
+/// A probe's answer: either a borrowed shared entry or a worker-private L1 entry.
+pub(crate) enum Hit<'w, 'a> {
+    Shared(Guard<Option<Arc<Entry<'a>>>>),
+    Local(&'w Entry<'a>),
+}
 
-impl<'a> Hit<'a> {
+impl<'a> Hit<'_, 'a> {
+    #[inline]
+    fn entry(&self) -> &Entry<'a> {
+        match self {
+            Self::Shared(guard) => guard.as_ref().expect("a hit holds an entry"),
+            Self::Local(entry) => entry,
+        }
+    }
+
     /// The id of the row the entry was decoded for.
+    #[inline]
     pub(crate) fn id(&self) -> u64 {
-        self.0.as_ref().expect("a hit holds an entry").id
+        self.entry().id
     }
 
     /// Write the entry's result into `out`, whose `vin` already holds the
     /// sanitized VIN, unless `out` already shares the entry's elements.
     /// Returns the elements `out` held before, if it did not.
     pub(crate) fn fill(&self, out: &mut DecodeResult<'a>) -> Option<Elements<'a>> {
-        let stored = &self.0.as_ref().expect("a hit holds an entry").result;
+        let stored = &self.entry().result;
         if out.elements.shares(&stored.elements) {
             return None;
         }
@@ -188,10 +224,10 @@ impl<'a> Hit<'a> {
     }
 }
 
-pub(crate) enum Probe<'a> {
+pub(crate) enum Probe<'w, 'a> {
     /// Not eligible: decode normally and store nothing.
     Skip,
-    Hit(Hit<'a>),
+    Hit(Hit<'w, 'a>),
     Miss(usize, Key),
 }
 
@@ -328,9 +364,17 @@ impl Keys {
     }
 }
 
-/// One worker's side of the cache: admission, the WMI depth memo, counters.
+/// Slots in a worker's private L1 copy of hot cache entries. Keeping a private
+/// `Arc<SharedElements>` per worker keeps `ldadd` refcount updates in L1
+/// instead of bouncing shared cache lines across multiple workers.
+const LOCAL_ENTRIES: usize = 128;
+/// Shared hits required on a worker before promoting a private copy (4th hit).
+const PROMOTE_AFTER_HITS: u8 = 3;
+
+/// One worker's side of the cache: admission, the WMI depth memo, a lazy
+/// multi-worker private L1 table of hot entries, and counters.
 #[derive(Default)]
-pub(crate) struct Worker {
+pub(crate) struct Worker<'a> {
     keys: Keys,
     /// Hits and stores over roughly the last few thousand probes.
     recent_hits: u32,
@@ -341,9 +385,18 @@ pub(crate) struct Worker {
     hits: u64,
     probes: u64,
     pub(crate) uncopied: u64,
+    /// Lazily assigned non-zero identity for `Table::register_worker`.
+    worker_id: u64,
+    /// Pointer identity of the `Table` that `seen_shared` and `local` belong to.
+    local_table_ptr: usize,
+    /// `(shared entry id, hit count)` per `local` slot; lazily allocated only
+    /// when a table is shared by multiple workers.
+    seen_shared: Vec<(u64, u8)>,
+    /// Lazily allocated 128-slot direct-mapped private cache.
+    local: Vec<Option<Entry<'a>>>,
 }
 
-impl Drop for Worker {
+impl Drop for Worker<'_> {
     fn drop(&mut self) {
         if self.probes != 0 {
             HITS.fetch_add(self.hits, Relaxed);
@@ -353,7 +406,24 @@ impl Drop for Worker {
     }
 }
 
-impl Worker {
+impl<'a> Worker<'a> {
+    fn sync_table(&mut self, table: &Table<'a>) {
+        let ptr = std::ptr::from_ref(table) as usize;
+        if self.local_table_ptr != ptr {
+            if self.worker_id == 0 {
+                self.worker_id = NEXT_WORKER_ID.fetch_add(1, Relaxed);
+            }
+            table.register_worker(self.worker_id);
+            self.local_table_ptr = ptr;
+            if !self.seen_shared.is_empty() {
+                self.seen_shared.fill((u64::MAX, 0));
+            }
+            if !self.local.is_empty() {
+                self.local.iter_mut().for_each(|slot| *slot = None);
+            }
+        }
+    }
+
     /// Hits this worker has made.
     pub(crate) fn hits(&self) -> u64 {
         self.hits
@@ -383,13 +453,13 @@ impl Worker {
     }
 
     /// Classify a sanitized VIN and look it up.
-    pub(crate) fn probe<'a>(
-        &mut self,
+    pub(crate) fn probe<'w>(
+        &'w mut self,
         table: &Table<'a>,
         db: &Db,
         vin: &str,
         caller_year: Option<i32>,
-    ) -> Probe<'a> {
+    ) -> Probe<'w, 'a> {
         let Some((key, has_exc)) = self.keys.compute_key(db, vin, caller_year) else {
             return Probe::Skip;
         };
@@ -401,12 +471,70 @@ impl Worker {
         if has_exc && db.vinexception_checkdigit(vin) {
             return Probe::Skip;
         }
+        self.sync_table(table);
+        let multi = table.is_multi_worker();
+        let local_slot = key.index(LOCAL_ENTRIES - 1);
+        if multi {
+            let local_hit = self
+                .local
+                .get(local_slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| entry.key == key);
+            if local_hit {
+                self.hits += 1;
+                self.recent_hits += 1;
+                let entry = self.local[local_slot].as_ref().expect("checked local hit");
+                return Probe::Hit(Hit::Local(entry));
+            }
+        }
         let index = key.index(table.capacity - 1);
         match table.slot(index).get().map(ArcSwapOption::load) {
             Some(entry) if entry.as_ref().is_some_and(|entry| entry.key == key) => {
                 self.hits += 1;
                 self.recent_hits += 1;
-                Probe::Hit(Hit(entry))
+                if multi {
+                    let (pkey, pid) = {
+                        let stored = entry.as_ref().expect("checked Some");
+                        (stored.key, stored.id)
+                    };
+                    if self.seen_shared.is_empty() {
+                        self.seen_shared = vec![(u64::MAX, 0); LOCAL_ENTRIES];
+                    }
+                    let seen = &mut self.seen_shared[local_slot];
+                    if seen.0 == pid {
+                        seen.1 = seen.1.saturating_add(1);
+                    } else {
+                        *seen = (pid, 1);
+                    }
+                    if seen.1 > PROMOTE_AFTER_HITS {
+                        let promoted = {
+                            let stored = &entry.as_ref().expect("checked Some").result;
+                            DecodeResult {
+                                vin: String::new(),
+                                wmi: stored.wmi.clone(),
+                                descriptor: stored.descriptor.clone(),
+                                model_year: stored.model_year,
+                                error_codes: stored.error_codes.clone(),
+                                check_digit_valid: stored.check_digit_valid,
+                                corrected_vin: String::new(),
+                                elements: stored.elements.clone_private(),
+                            }
+                        };
+                        drop(entry);
+                        if self.local.is_empty() {
+                            self.local = (0..LOCAL_ENTRIES).map(|_| None).collect();
+                        }
+                        self.local[local_slot] = Some(Entry {
+                            key: pkey,
+                            id: pid,
+                            result: promoted,
+                        });
+                        return Probe::Hit(Hit::Local(
+                            self.local[local_slot].as_ref().expect("just inserted"),
+                        ));
+                    }
+                }
+                Probe::Hit(Hit::Shared(entry))
             }
             _ => Probe::Miss(index, key),
         }
@@ -417,7 +545,7 @@ impl Worker {
     /// list with much more room than it fills (a recycled row's buffer) moves
     /// to one of its own size first, so a full table holds no slack, and the
     /// emptied buffer is returned for reuse.
-    pub(crate) fn store<'a>(
+    pub(crate) fn store(
         &mut self,
         table: &Table<'a>,
         index: usize,
@@ -800,5 +928,54 @@ mod tests {
             );
         }
         assert!(keys.key_checked(db, "1HGCM82633A004352", None).is_some());
+    }
+
+    #[test]
+    fn repeated_hits_promote_to_private_local_entry_and_reset_on_new_table() {
+        let Some(db) = Db::try_embedded() else { return };
+        let table1 = Table::new(8);
+        let table2 = Table::new(8);
+        let vin = "1HGCM82633A004352";
+        let mut w1 = Worker::default();
+        let Probe::Miss(idx, key) = w1.probe(&table1, db, vin, None) else {
+            panic!("empty table1 misses");
+        };
+        let mut full = decode_full(db, vin, NOW, current_year_at(NOW), None);
+        w1.store(&table1, idx, key, 42, &mut full);
+        let shared_elems = full.elements.clone();
+
+        // Single-worker table stays Hit::Shared even after repeated hits.
+        for _ in 0..5 {
+            assert!(matches!(
+                w1.probe(&table1, db, vin, None),
+                Probe::Hit(Hit::Shared(_))
+            ));
+        }
+
+        // Once a second worker touches table1, hits 1-3 stay shared and hit 4
+        // promotes a private copy.
+        let mut w2 = Worker::default();
+        for _ in 0..3 {
+            assert!(matches!(
+                w2.probe(&table1, db, vin, None),
+                Probe::Hit(Hit::Shared(_))
+            ));
+        }
+        let Probe::Hit(hit @ Hit::Local(local)) = w2.probe(&table1, db, vin, None) else {
+            panic!("fourth hit on multi-worker table should promote to Hit::Local");
+        };
+        assert_eq!(hit.id(), 42);
+        assert_eq!(local.result.elements, shared_elems);
+        assert!(
+            !local.result.elements.shares(&shared_elems),
+            "promoted local entry must own a separate Arc<SharedElements>"
+        );
+        // Subsequent hit stays local.
+        assert!(matches!(
+            w2.probe(&table1, db, vin, None),
+            Probe::Hit(Hit::Local(_))
+        ));
+        // Switching tables clears the worker-local cache.
+        assert!(matches!(w2.probe(&table2, db, vin, None), Probe::Miss(..)));
     }
 }

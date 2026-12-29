@@ -83,6 +83,12 @@ impl<'a> Elements<'a> {
         self.clone()
     }
 
+    /// Deep-copy the element list into a brand-new `Arc<SharedElements>` so
+    /// the returned handle never shares a refcount cache line with `self`.
+    pub(crate) fn clone_private(&self) -> Self {
+        Self(Repr::Shared(Arc::new(SharedElements(self.to_vec()))))
+    }
+
     /// The list emptied for reuse, unless another result still shares it.
     pub(crate) fn into_buffer(self) -> Option<Vec<DecodedElement<'a>>> {
         let mut elements = match self.0 {

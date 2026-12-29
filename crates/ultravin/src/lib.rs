@@ -1518,7 +1518,10 @@ pub(crate) fn decode_full_cached<'a>(
         out.vin = sanitize_into(input, std::mem::take(&mut out.vin));
         match workspace.results.probe(table, db, &out.vin, caller_year) {
             result_cache::Probe::Hit(hit) => {
-                match hit.fill(&mut out) {
+                let id = hit.id();
+                let displaced = hit.fill(&mut out);
+                drop(hit);
+                match displaced {
                     Some(displaced) => workspace.park_elements(displaced),
                     None => workspace.results.uncopied += 1,
                 }
@@ -1528,7 +1531,7 @@ pub(crate) fn decode_full_cached<'a>(
                     decode_full(db, input, now_micros, current_year, caller_year),
                     "result cache hit differs from a full decode of {input:?}"
                 );
-                return (out, hit.id(), false);
+                return (out, id, false);
             }
             result_cache::Probe::Miss(index, key) => miss = Some((index, key)),
             result_cache::Probe::Skip => {}
@@ -1569,7 +1572,7 @@ pub(crate) struct DecodeWorkspace<'a> {
     item_vectors: [Vec<decode::DecodingItem<'a>>; 3],
     item_vectors_len: usize,
     passes: Vec<Pass<'a>>,
-    results: result_cache::Worker,
+    results: result_cache::Worker<'a>,
     /// Emptied element lists: a cache hit leaves its row's list here, and a
     /// decode into a row whose list is shared takes one.
     spare_elements: Vec<Vec<DecodedElement<'a>>>,
