@@ -337,8 +337,8 @@ jobs:
         run: |
           semgrep scan \
             --config auto \
-            --sarif \
-            --output semgrep.sarif \
+            --text \
+            --sarif-output=semgrep.sarif \
             --error \
             --exclude='target/**' \
             --exclude='campaign/**' \

@@ -216,3 +216,41 @@ def test_proxy_enforces_request_and_usd_caps() -> None:
     req_state.reserve_request()
     with pytest.raises(mod.BudgetExceededError, match="budget exceeded"):
         req_state.reserve_request()
+
+
+def test_proxy_restricts_content_type_and_sets_nosniff() -> None:
+    mod = _load_proxy()
+
+    class _HtmlUpstream(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            body = b"<script>alert(1)</script>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream, upstream_url = _start_upstream(_HtmlUpstream)
+    cfg = mod.ProxyConfig(
+        upstream_api_key="real-secret-key",
+        upstream_base_url=upstream_url,
+        allowed_model="gemini-4-neon-medium",
+    )
+    proxy = mod.create_server("127.0.0.1", 0, cfg)
+    port = proxy.server_address[1]
+    thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1beta/models")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "application/octet-stream"
+            assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()

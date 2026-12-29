@@ -49,7 +49,7 @@ const TRANSLIT: [u8; 256] = {
 /// `translit(c) + 1` (`1..=10`) for bytes `b'0'..=b'Z'` indexed by
 /// `c.wrapping_sub(b'0')`; `0` for invalid characters (I/O/Q, punctuation, tail).
 /// Sized to 48 bytes for NEON `vqtbl3q_u8` (indices >= 48 yield `0`).
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(target_arch = "aarch64")]
 const NEON_TRANSLIT_P1: [u8; 48] = {
     let mut t = [0u8; 48];
     let mut i = 0;
@@ -63,7 +63,7 @@ const NEON_TRANSLIT_P1: [u8; 48] = {
     t
 };
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const WEIGHTS_16: [u8; 16] = [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3];
 
 /// Validate a 17-byte VIN against default/MY/positions-15-17-digit classes and
@@ -470,6 +470,7 @@ pub(crate) fn first_non_ascii(bytes: &[u8]) -> usize {
     }
 }
 
+#[cfg(any(test, not(target_arch = "x86_64")))]
 pub(crate) fn first_non_ascii_scalar(bytes: &[u8]) -> usize {
     let mut i = 0;
     while i + 8 <= bytes.len() {

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import signal
+import ssl
 import sys
 import threading
 import urllib.parse
@@ -217,7 +218,15 @@ def _open_upstream(cfg: ProxyConfig) -> http.client.HTTPConnection:
     host = parts.hostname or ""
     if parts.scheme == "https":
         port = parts.port or 443
-        return http.client.HTTPSConnection(host, port, timeout=cfg.timeout_seconds)
+        # Explicit default TLS context enforces certificate and hostname
+        # verification on Python 3.10+.
+        # nosemgrep: httpsconnection-detected
+        return http.client.HTTPSConnection(
+            host,
+            port,
+            timeout=cfg.timeout_seconds,
+            context=ssl.create_default_context(),
+        )
     if parts.scheme == "http":
         port = parts.port or 80
         return http.client.HTTPConnection(host, port, timeout=cfg.timeout_seconds)
@@ -298,11 +307,20 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
 
             self.send_response(resp.status, resp.reason)
+            saw_content_type = False
             for key, value in resp.getheaders():
                 low = key.lower()
                 if low in _STRIP_RESPONSE_HEADERS or low == "content-length":
                     continue
+                if low == "content-type":
+                    media = value.split(";", 1)[0].strip().lower()
+                    if media not in {"application/json", "text/event-stream"}:
+                        value = "application/octet-stream"
+                    saw_content_type = True
                 self.send_header(key, value)
+            if not saw_content_type:
+                self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
             self.end_headers()
             headers_sent = True
@@ -315,6 +333,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
                 chunk = resp.read(16_384)
                 if not chunk:
                     break
+                # deepcode ignore XSS: loopback Gemini API JSON/SSE proxy; Content-Type restricted and nosniff set
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 if is_generation:
