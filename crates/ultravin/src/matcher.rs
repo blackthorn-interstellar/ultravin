@@ -22,10 +22,297 @@ use crate::{db::Db, tables::ArchivedPattern};
 /// Owned by its database, so string ids cannot alias another loaded artifact.
 pub(crate) struct PatternIndex {
     groups: Vec<KeyGroup>,
-    literals: LiteralTable,
-    positions: Box<[(u8, u8)]>,
-    fallback: Vec<u32>,
+    plan: MatchPlan,
     pub(crate) formula_rows: Vec<u32>,
+}
+
+enum MatchPlan {
+    Bitset(BitsetIndex),
+    Literals {
+        literals: LiteralTable,
+        positions: Box<[(u8, u8)]>,
+        fallback: Vec<u32>,
+    },
+}
+
+const NUM_CLASSES: usize = 39;
+const MAX_BITSET_GROUPS: usize = 256;
+
+const fn build_char_class() -> [u8; 128] {
+    let mut table = [38u8; 128];
+    let mut i = 0;
+    while i < 10 {
+        table[(b'0' as usize) + i] = i as u8;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 26 {
+        table[(b'A' as usize) + i] = (10 + i) as u8;
+        i += 1;
+    }
+    table[b'|' as usize] = 36;
+    table[b'\n' as usize] = 37;
+    table
+}
+
+const fn build_class_byte() -> [u8; 37] {
+    let mut bytes = [0u8; 37];
+    let mut i = 0;
+    while i < 10 {
+        bytes[i] = b'0' + i as u8;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 26 {
+        bytes[10 + i] = b'A' + i as u8;
+        i += 1;
+    }
+    bytes[36] = b'|';
+    bytes
+}
+
+const fn build_vin_byteset() -> ByteSet {
+    let mut set = [0u64; 4];
+    let mut i = 0;
+    while i < CLASS_BYTE.len() {
+        let b = CLASS_BYTE[i];
+        set[(b >> 6) as usize] |= 1u64 << (b & 63);
+        i += 1;
+    }
+    set
+}
+
+const CHAR_CLASS: [u8; 128] = build_char_class();
+const CLASS_BYTE: [u8; 37] = build_class_byte();
+const VIN_BYTESET: ByteSet = build_vin_byteset();
+
+#[inline(always)]
+fn char_class(b: u8) -> usize {
+    if b < 128 {
+        usize::from(CHAR_CLASS[usize::from(b)])
+    } else {
+        38
+    }
+}
+
+#[inline(always)]
+fn append_rows(hits: &mut Vec<u32>, rows: &[u32]) {
+    let n = rows.len();
+    hits.reserve(n);
+    let len = hits.len();
+    // SAFETY: `reserve(n)` guarantees `len + n <= hits.capacity()`.
+    unsafe {
+        let dst = hits.as_mut_ptr().add(len);
+        if n <= 4 {
+            for (i, &r) in rows.iter().enumerate() {
+                dst.add(i).write(r);
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(rows.as_ptr(), dst, n);
+        }
+        hits.set_len(len + n);
+    }
+}
+
+/// Exact position-character bitset intersection for schemas with up to 256
+/// key groups constrained only over `[0-9A-Z|]` (and regex `.` excluding `\n`).
+struct BitsetIndex {
+    words: usize,
+    active_positions: Box<[u8]>,
+    /// `15 * words` length-eligibility masks indexed by `key_bytes.len().min(14)`.
+    len_masks: Box<[u64]>,
+    /// `active_positions.len() * NUM_CLASSES * words` masks.
+    pos_masks: Box<[u64]>,
+}
+
+impl BitsetIndex {
+    fn try_build(groups: &[KeyGroup]) -> Option<Self> {
+        let n = groups.len();
+        if n == 0 || n > MAX_BITSET_GROUPS {
+            return None;
+        }
+        let words = n.div_ceil(64);
+        let mut active = [false; 14];
+        // Validate every group fits the VIN-key alphabet and mark active positions.
+        for group in groups {
+            match &group.matcher {
+                GroupMatcher::Plain16 { pat, mask, min_len } => {
+                    if *min_len > 14 {
+                        return None;
+                    }
+                    for pos in 0..usize::from(*min_len) {
+                        if mask[pos] == 0xFF {
+                            if char_class(pat[pos]) >= 37 {
+                                return None;
+                            }
+                            active[pos] = true;
+                        }
+                    }
+                }
+                GroupMatcher::Bracket16(b) => {
+                    if b.min_len > 14 {
+                        return None;
+                    }
+                    for (pos, slot) in active.iter_mut().enumerate().take(usize::from(b.min_len)) {
+                        if b.mask[pos] == 0xFF {
+                            if char_class(b.pat[pos]) >= 37 {
+                                return None;
+                            }
+                            *slot = true;
+                        } else if b.any_mask & (1 << pos) != 0 {
+                            *slot = true;
+                        }
+                    }
+                    for &(pos, set) in &*b.classes {
+                        if pos >= 14 {
+                            return None;
+                        }
+                        if (0..4).any(|w| (set[w] & !VIN_BYTESET[w]) != 0) {
+                            return None;
+                        }
+                        active[usize::from(pos)] = true;
+                    }
+                }
+                GroupMatcher::PlainLong(_) | GroupMatcher::Sets(_) | GroupMatcher::Fallback(_) => {
+                    return None;
+                }
+            }
+        }
+        let active_positions: Box<[u8]> = (0..14u8)
+            .filter(|&p| active[usize::from(p)])
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let mut len_masks = vec![0u64; 15 * words].into_boxed_slice();
+        let mut pos_masks =
+            vec![0u64; active_positions.len() * NUM_CLASSES * words].into_boxed_slice();
+
+        for (gi, group) in groups.iter().enumerate() {
+            let (word, bit) = (gi / 64, 1u64 << (gi & 63));
+            let min_len = match &group.matcher {
+                GroupMatcher::Plain16 { min_len, .. } => usize::from(*min_len),
+                GroupMatcher::Bracket16(b) => usize::from(b.min_len),
+                _ => unreachable!("validated above"),
+            };
+            for len in min_len..=14 {
+                len_masks[len * words + word] |= bit;
+            }
+            for (pi, &pos_u8) in active_positions.iter().enumerate() {
+                let pos = usize::from(pos_u8);
+                let base = pi * NUM_CLASSES * words + word;
+                if pos >= min_len {
+                    for cls in 0..NUM_CLASSES {
+                        pos_masks[base + cls * words] |= bit;
+                    }
+                    continue;
+                }
+                match &group.matcher {
+                    GroupMatcher::Plain16 { pat, mask, .. } => {
+                        if mask[pos] == 0xFF {
+                            pos_masks[base + char_class(pat[pos]) * words] |= bit;
+                        } else {
+                            for cls in 0..NUM_CLASSES {
+                                pos_masks[base + cls * words] |= bit;
+                            }
+                        }
+                    }
+                    GroupMatcher::Bracket16(b) => {
+                        if b.mask[pos] == 0xFF {
+                            pos_masks[base + char_class(b.pat[pos]) * words] |= bit;
+                        } else if b.any_mask & (1 << pos) != 0 {
+                            for cls in 0..NUM_CLASSES {
+                                if cls != 37 {
+                                    pos_masks[base + cls * words] |= bit;
+                                }
+                            }
+                        } else if let Some(&(_, set)) =
+                            b.classes.iter().find(|&&(p, _)| usize::from(p) == pos)
+                        {
+                            for (cls, &ch) in CLASS_BYTE.iter().enumerate() {
+                                if set_contains(&set, ch) {
+                                    pos_masks[base + cls * words] |= bit;
+                                }
+                            }
+                        } else {
+                            for cls in 0..NUM_CLASSES {
+                                pos_masks[base + cls * words] |= bit;
+                            }
+                        }
+                    }
+                    _ => unreachable!("validated above"),
+                }
+            }
+        }
+        Some(Self {
+            words,
+            active_positions,
+            len_masks,
+            pos_masks,
+        })
+    }
+
+    #[inline]
+    fn hits_into(&self, groups: &[KeyGroup], key_bytes: &[u8], hits: &mut Vec<u32>) {
+        let klen = key_bytes.len();
+        let lidx = klen.min(14);
+        if self.words == 1 {
+            let mut mask = self.len_masks[lidx];
+            if mask == 0 {
+                return;
+            }
+            for (pi, &pos) in self.active_positions.iter().enumerate() {
+                let p = usize::from(pos);
+                if p >= klen {
+                    break;
+                }
+                let cls = char_class(key_bytes[p]);
+                mask &= self.pos_masks[pi * NUM_CLASSES + cls];
+                if mask == 0 {
+                    return;
+                }
+            }
+            while mask != 0 {
+                let gi = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                append_rows(hits, &groups[gi].rows);
+            }
+            return;
+        }
+        let words = self.words;
+        let mut masks = [0u64; 4];
+        let lbase = lidx * words;
+        masks[..words].copy_from_slice(&self.len_masks[lbase..lbase + words]);
+        let mut any = masks[..words].iter().fold(0u64, |a, &m| a | m);
+        if any == 0 {
+            return;
+        }
+        for (pi, &pos) in self.active_positions.iter().enumerate() {
+            let p = usize::from(pos);
+            if p >= klen {
+                break;
+            }
+            let cls = char_class(key_bytes[p]);
+            let base = (pi * NUM_CLASSES + cls) * words;
+            any = 0;
+            for (slot, &word_mask) in masks[..words]
+                .iter_mut()
+                .zip(&self.pos_masks[base..base + words])
+            {
+                *slot &= word_mask;
+                any |= *slot;
+            }
+            if any == 0 {
+                return;
+            }
+        }
+        for (w, &word_mask) in masks[..words].iter().enumerate() {
+            let mut m = word_mask;
+            while m != 0 {
+                let gi = w * 64 + m.trailing_zeros() as usize;
+                m &= m - 1;
+                append_rows(hits, &groups[gi].rows);
+            }
+        }
+    }
 }
 
 struct KeyGroup {
@@ -184,58 +471,65 @@ impl PatternIndex {
                 rows: rows.into_boxed_slice(),
             })
             .collect();
-        let mut literals: IntMap<u32, Vec<u32>> = IntMap::default();
-        let mut positions = Vec::new();
-        let mut fallback = Vec::new();
-        for (i, group) in groups.iter().enumerate() {
-            let required: Vec<_> = match &group.matcher {
-                GroupMatcher::Plain16 { pat, mask, .. } => (0..14)
-                    .filter(|&pos| mask[pos] == 0xFF)
-                    .map(|pos| (pos, pat[pos]))
-                    .collect(),
-                GroupMatcher::PlainLong(key) => db
-                    .s(*key)
-                    .bytes()
-                    .enumerate()
-                    .filter(|(pos, b)| *pos < 14 && !matches!(b, b'*' | b'_'))
-                    .collect(),
-                GroupMatcher::Bracket16(b) => (0..14)
-                    .filter(|&pos| b.mask[pos] == 0xFF)
-                    .map(|pos| (pos, b.pat[pos]))
-                    .collect(),
-                GroupMatcher::Sets(sets) => sets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(pos, set)| {
-                        if set.iter().map(|word| word.count_ones()).sum::<u32>() != 1 {
-                            return None;
-                        }
-                        let word = set.iter().position(|word| *word != 0).unwrap();
-                        Some((pos, (word * 64 + set[word].trailing_zeros() as usize) as u8))
-                    })
-                    .filter(|(pos, _)| *pos < 14)
-                    .collect(),
-                GroupMatcher::Fallback(_) => Vec::new(),
-            };
-            // Two required bytes reject entire candidate buckets before matching.
-            // A single-literal key repeats its position; other patterns fall back.
-            if let (Some(&(first, a)), Some(&(last, b))) = (required.first(), required.last()) {
-                literals
-                    .entry(literal_pair(first, last, a, b))
-                    .or_default()
-                    .push(i as u32);
-                positions.push((first as u8, last as u8));
-            } else {
-                fallback.push(i as u32);
+        let plan = if let Some(bitset) = BitsetIndex::try_build(&groups) {
+            MatchPlan::Bitset(bitset)
+        } else {
+            let mut literals: IntMap<u32, Vec<u32>> = IntMap::default();
+            let mut positions = Vec::new();
+            let mut fallback = Vec::new();
+            for (i, group) in groups.iter().enumerate() {
+                let required: Vec<_> = match &group.matcher {
+                    GroupMatcher::Plain16 { pat, mask, .. } => (0..14)
+                        .filter(|&pos| mask[pos] == 0xFF)
+                        .map(|pos| (pos, pat[pos]))
+                        .collect(),
+                    GroupMatcher::PlainLong(key) => db
+                        .s(*key)
+                        .bytes()
+                        .enumerate()
+                        .filter(|(pos, b)| *pos < 14 && !matches!(b, b'*' | b'_'))
+                        .collect(),
+                    GroupMatcher::Bracket16(b) => (0..14)
+                        .filter(|&pos| b.mask[pos] == 0xFF)
+                        .map(|pos| (pos, b.pat[pos]))
+                        .collect(),
+                    GroupMatcher::Sets(sets) => sets
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(pos, set)| {
+                            if set.iter().map(|word| word.count_ones()).sum::<u32>() != 1 {
+                                return None;
+                            }
+                            let word = set.iter().position(|word| *word != 0).unwrap();
+                            Some((pos, (word * 64 + set[word].trailing_zeros() as usize) as u8))
+                        })
+                        .filter(|(pos, _)| *pos < 14)
+                        .collect(),
+                    GroupMatcher::Fallback(_) => Vec::new(),
+                };
+                // Two required bytes reject entire candidate buckets before matching.
+                // A single-literal key repeats its position; other patterns fall back.
+                if let (Some(&(first, a)), Some(&(last, b))) = (required.first(), required.last()) {
+                    literals
+                        .entry(literal_pair(first, last, a, b))
+                        .or_default()
+                        .push(i as u32);
+                    positions.push((first as u8, last as u8));
+                } else {
+                    fallback.push(i as u32);
+                }
             }
-        }
-        positions.sort_unstable();
-        positions.dedup();
+            positions.sort_unstable();
+            positions.dedup();
+            MatchPlan::Literals {
+                literals: LiteralTable::new(literals),
+                positions: positions.into_boxed_slice(),
+                fallback,
+            }
+        };
         Self {
             groups,
-            literals: LiteralTable::new(literals),
-            positions: positions.into_boxed_slice(),
-            fallback,
+            plan,
             formula_rows,
         }
     }
@@ -246,38 +540,40 @@ impl PatternIndex {
             hits.reserve(64);
         }
         let key_bytes = keys.as_bytes();
-        let copy_len = key_bytes.len().min(16);
-        let mut padded = [0u8; 16];
-        padded[..copy_len].copy_from_slice(&key_bytes[..copy_len]);
-        let key_vec = u128::from_ne_bytes(padded);
-        let nl_mask = crate::simd::newline_mask_16(&padded);
-        let candidates = self
-            .positions
-            .iter()
-            .filter_map(|&(first, last)| {
-                let a = *key_bytes.get(usize::from(first))?;
-                let b = *key_bytes.get(usize::from(last))?;
-                Some(
-                    self.literals
-                        .get(literal_pair(usize::from(first), usize::from(last), a, b)),
-                )
-            })
-            .flatten()
-            .chain(&self.fallback);
-        for &i in candidates {
-            let group = &self.groups[i as usize];
-            if group
-                .matcher
-                .is_match(db, keys, key_bytes, key_vec, nl_mask)
-            {
-                let rows = &group.rows;
-                if rows.len() <= 4 {
-                    hits.reserve(rows.len());
-                    for &r in rows {
-                        hits.push(r);
+        match &self.plan {
+            MatchPlan::Bitset(bitset) => bitset.hits_into(&self.groups, key_bytes, hits),
+            MatchPlan::Literals {
+                literals,
+                positions,
+                fallback,
+            } => {
+                let copy_len = key_bytes.len().min(16);
+                let mut padded = [0u8; 16];
+                padded[..copy_len].copy_from_slice(&key_bytes[..copy_len]);
+                let key_vec = u128::from_ne_bytes(padded);
+                let nl_mask = crate::simd::newline_mask_16(&padded);
+                let candidates = positions
+                    .iter()
+                    .filter_map(|&(first, last)| {
+                        let a = *key_bytes.get(usize::from(first))?;
+                        let b = *key_bytes.get(usize::from(last))?;
+                        Some(literals.get(literal_pair(
+                            usize::from(first),
+                            usize::from(last),
+                            a,
+                            b,
+                        )))
+                    })
+                    .flatten()
+                    .chain(fallback);
+                for &i in candidates {
+                    let group = &self.groups[i as usize];
+                    if group
+                        .matcher
+                        .is_match(db, keys, key_bytes, key_vec, nl_mask)
+                    {
+                        append_rows(hits, &group.rows);
                     }
-                } else {
-                    hits.extend_from_slice(rows);
                 }
             }
         }
@@ -968,5 +1264,128 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bitset_index_matches_bruteforce_across_sizes_and_edge_bytes() {
+        let Some(db) = Db::try_embedded() else { return };
+        let make_plain = |pat_str: &str, row: u32| KeyGroup {
+            matcher: GroupMatcher::compile_plain(0, pat_str.as_bytes()),
+            rows: Box::new([row]),
+        };
+        let make_bracket = |pat_str: &str, row: u32| KeyGroup {
+            matcher: GroupMatcher::compile_bracket(&sqlwild_to_regex(pat_str)),
+            rows: Box::new([row]),
+        };
+        let probes = [
+            "",
+            "A",
+            "01234|6789ABCD",
+            "A1B2C|D4E5F6G7",
+            "CM826|3A004352",
+            "CM82\n|3A004352",
+            "CM82&|3A004352",
+            "CM82é|3A004352",
+            "00000|00000000",
+            "ZZZZZ|ZZZZZZZZ",
+        ];
+        // Exercise 1..=4 word counts, overflow to None at 257, and non-VIN-alphabet rejection.
+        for count in [1usize, 64, 65, 128, 256, 257] {
+            let mut groups: Vec<KeyGroup> = Vec::with_capacity(count);
+            for i in 0..count {
+                let g = match i % 5 {
+                    0 => make_plain(&format!("{}*", (b'A' + (i % 26) as u8) as char), i as u32),
+                    1 => make_plain("CM82*", i as u32),
+                    2 => make_bracket("CM82[67]*", i as u32),
+                    3 => make_bracket("CM82*[67]", i as u32),
+                    _ => make_bracket(
+                        &format!("*[0-9]|*[{}]", (b'A' + (i % 26) as u8) as char),
+                        i as u32,
+                    ),
+                };
+                groups.push(g);
+            }
+            let built = BitsetIndex::try_build(&groups);
+            if count > MAX_BITSET_GROUPS {
+                assert!(built.is_none());
+                continue;
+            }
+            let bitset = built.expect("should build bitset index");
+            let mut hits = Vec::new();
+            for &key in &probes {
+                hits.clear();
+                bitset.hits_into(&groups, key.as_bytes(), &mut hits);
+                hits.sort_unstable();
+                let key_bytes = key.as_bytes();
+                let mut padded = [0u8; 16];
+                let n = key_bytes.len().min(16);
+                padded[..n].copy_from_slice(&key_bytes[..n]);
+                let key_vec = u128::from_ne_bytes(padded);
+                let nl_mask = crate::simd::newline_mask_16(&padded);
+                let mut want: Vec<u32> = groups
+                    .iter()
+                    .filter(|g| g.matcher.is_match(db, key, key_bytes, key_vec, nl_mask))
+                    .flat_map(|g| g.rows.iter().copied())
+                    .collect();
+                want.sort_unstable();
+                assert_eq!(hits, want, "count={count} key={key:?}");
+            }
+        }
+        // Non-VIN literal rejects BitsetIndex cleanly.
+        assert!(BitsetIndex::try_build(&[make_plain("AB-C*", 0)]).is_none());
+        assert!(BitsetIndex::try_build(&[]).is_none());
+        // Check a broad slice of real schemas in the embedded DB.
+        let mut checked_schemas = 0usize;
+        let real_keys = [
+            "CM826|3A004352",
+            "1ET5D|FC10312",
+            "3E1EA|7JF00000",
+            "ABCDE|FGHIJKLM",
+            "00000|00000000",
+            "AAAAA|AAAAAAAA",
+            "CM82\n|3A004352",
+            "CM82&|3A004352",
+        ];
+        let mut seen_sids = crate::hash::IntSet::default();
+        for wmi in db.wmis() {
+            for link in db.wmi_vinschema_for(wmi.id.to_native()) {
+                let sid = link.vinschemaid.to_native();
+                if !seen_sids.insert(sid) {
+                    continue;
+                }
+                let Some(index) = db.pattern_index(sid) else {
+                    continue;
+                };
+                if !matches!(index.plan, MatchPlan::Bitset(_)) {
+                    continue;
+                }
+                for &key in &real_keys {
+                    let mut got = index.hits(db, key);
+                    got.sort_unstable();
+                    let key_bytes = key.as_bytes();
+                    let mut padded = [0u8; 16];
+                    let n = key_bytes.len().min(16);
+                    padded[..n].copy_from_slice(&key_bytes[..n]);
+                    let key_vec = u128::from_ne_bytes(padded);
+                    let nl_mask = crate::simd::newline_mask_16(&padded);
+                    let mut want: Vec<u32> = index
+                        .groups
+                        .iter()
+                        .filter(|g| g.matcher.is_match(db, key, key_bytes, key_vec, nl_mask))
+                        .flat_map(|g| g.rows.iter().copied())
+                        .collect();
+                    want.sort_unstable();
+                    assert_eq!(got, want, "schema={sid} key={key:?}");
+                }
+                checked_schemas += 1;
+                if checked_schemas >= 128 {
+                    break;
+                }
+            }
+            if checked_schemas >= 128 {
+                break;
+            }
+        }
+        assert!(checked_schemas > 32, "expected real bitset schemas");
     }
 }
