@@ -164,6 +164,10 @@ pub struct Db {
     make_texts: OnceLock<Option<MakeTexts>>,
     /// Elements some conversion reads: most items have none to look up.
     conversion_sources: OnceLock<crate::hash::ElementSet>,
+    /// Direct-mapped lock-free memo of `(conv_id, formula_id, value)` ->
+    /// `(result, source)` so recurring displacement conversions avoid decimal
+    /// arithmetic and heap allocations.
+    conversion_cache: OnceLock<Box<[OnceLock<ConversionCacheEntry>]>>,
     /// Per WMI string (slot = its first row), the deepest VIN position any of
     /// its pattern keys constrains, filled on first use via `OnceLock` so
     /// concurrent workers share one computation instead of racing on the same
@@ -231,6 +235,16 @@ pub(crate) struct CompiledVSpecPattern {
 pub(crate) struct CompiledVSpecSchema {
     pub years: Box<[i32]>,
     pub patterns: Box<[CompiledVSpecPattern]>,
+}
+
+const CONVERSION_CACHE_SLOTS: usize = 2048;
+
+struct ConversionCacheEntry {
+    conv_id: i32,
+    formula_id: u32,
+    value: Box<str>,
+    result: Box<str>,
+    source: Box<str>,
 }
 
 struct VinExceptionFilter {
@@ -332,6 +346,7 @@ impl Db {
             vinexception_prefixes: OnceLock::new(),
             make_texts: OnceLock::new(),
             conversion_sources: OnceLock::new(),
+            conversion_cache: OnceLock::new(),
             wmi_key_depths: OnceLock::new(),
             schema_key_depths: OnceLock::new(),
             orphan_schema_key_depths: OnceLock::new(),
@@ -1194,6 +1209,50 @@ impl Db {
             .conversion
             .iter()
             .filter(move |c| c.fromelementid.to_native() == from_element_id)
+    }
+
+    pub(crate) fn eval_conversion(
+        &self,
+        conv_id: i32,
+        formula_id: u32,
+        value: &str,
+    ) -> (Cow<'_, str>, Cow<'_, str>) {
+        use std::hash::Hasher;
+        let mut h = crate::hash::FxHasher::default();
+        h.write_i32(conv_id);
+        h.write_u32(formula_id);
+        h.write(value.as_bytes());
+        let idx = h.finish() as usize & (CONVERSION_CACHE_SLOTS - 1);
+        let slots = self.conversion_cache.get_or_init(|| {
+            (0..CONVERSION_CACHE_SLOTS)
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        let slot = &slots[idx];
+        if let Some(e) = slot.get() {
+            if e.conv_id == conv_id && e.formula_id == formula_id && e.value.as_ref() == value {
+                return (Cow::Borrowed(&e.result), Cow::Borrowed(&e.source));
+            }
+        } else if value.len() <= 64 {
+            let e = slot.get_or_init(|| {
+                let formula = self.s(formula_id);
+                ConversionCacheEntry {
+                    conv_id,
+                    formula_id,
+                    value: value.into(),
+                    result: crate::conversion::eval(formula, value).into(),
+                    source: crate::conversion::format_source(conv_id, formula, value).into(),
+                }
+            });
+            if e.conv_id == conv_id && e.formula_id == formula_id && e.value.as_ref() == value {
+                return (Cow::Borrowed(&e.result), Cow::Borrowed(&e.source));
+            }
+        }
+        let formula = self.s(formula_id);
+        (
+            Cow::Owned(crate::conversion::eval(formula, value)),
+            Cow::Owned(crate::conversion::format_source(conv_id, formula, value)),
+        )
     }
 
     /// All make ids linked (via `Wmi_Make`) to any `Wmi` row whose string equals

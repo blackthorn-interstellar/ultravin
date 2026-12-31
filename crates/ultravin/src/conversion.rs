@@ -13,6 +13,54 @@
 //! All arithmetic is done on decimal digit strings, so there is no overflow for
 //! any input length and the output is byte-identical to `(expr)::varchar`.
 
+/// `left('Conversion ' || id || ': ' || replace(formula, '#x#', value), 50)`.
+#[inline(never)]
+pub(crate) fn format_source(conv_id: i32, formula: &str, value: &str) -> String {
+    use std::fmt::Write;
+    struct Trunc50 {
+        out: String,
+        chars: usize,
+    }
+    impl Trunc50 {
+        fn push_str(&mut self, s: &str) {
+            if self.chars >= 50 {
+                return;
+            }
+            let rem = 50 - self.chars;
+            for ch in s.chars().take(rem) {
+                self.out.push(ch);
+                self.chars += 1;
+            }
+        }
+    }
+    impl Write for Trunc50 {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.push_str(s);
+            Ok(())
+        }
+    }
+    let mut dst = Trunc50 {
+        out: String::with_capacity(50),
+        chars: 0,
+    };
+    let _ = write!(dst, "Conversion {conv_id}: ");
+    let mut rest = formula;
+    while dst.chars < 50 {
+        match rest.find("#x#") {
+            Some(pos) => {
+                dst.push_str(&rest[..pos]);
+                dst.push_str(value);
+                rest = &rest[pos + 3..];
+            }
+            None => {
+                dst.push_str(rest);
+                break;
+            }
+        }
+    }
+    dst.out
+}
+
 /// Evaluate `formula` (e.g. `"#x# / 16.387064 "`) with `#x#` = `value`.
 /// Returns `"0"` on any parse/evaluation error, mirroring the proc's exception.
 #[inline(never)]
@@ -110,11 +158,12 @@ impl Dec {
         let msd_pow = a_len - 1 - self.dscale as i32;
         let w = msd_pow.div_euclid(4);
         let n_take = (msd_pow - 4 * w + 1) as usize; // 1..=4
-        let mut lead: String = stripped.chars().take(n_take).collect();
-        while lead.len() < n_take {
-            lead.push('0');
+        let bytes = stripped.as_bytes();
+        let mut lead = 0i64;
+        for i in 0..n_take {
+            lead = lead * 10 + i64::from(bytes.get(i).copied().unwrap_or(b'0') - b'0');
         }
-        (w, lead.parse::<i64>().unwrap_or(0))
+        (w, lead)
     }
 }
 
@@ -341,5 +390,43 @@ mod tests {
         // Very large fractional scale triggers exp < -38 and must return "0", not overflow.
         let huge_scale = format!("1.{}", "0".repeat(1050));
         assert_eq!(eval("#x# / 2", &huge_scale), "0");
+    }
+
+    #[test]
+    fn format_source_matches_reference_truncation() {
+        for (conv_id, formula, value) in [
+            (1, "#x# * 1000", "2.0"),
+            (42, "#x# / 16.387064 ", "5733"),
+            (12345, "#x# * 16.387064 ", "123456789012345678901234567890"),
+            (7, "a#x#b#x#c", "12345678901234567890"),
+            (3, "#x# / 2", "éééééééééééééééééééééééééééééééééééééééé"),
+            (9, "no placeholder here at all 12345678901234567890", "999"),
+        ] {
+            let expected: String =
+                format!("Conversion {conv_id}: {}", formula.replace("#x#", value))
+                    .chars()
+                    .take(50)
+                    .collect();
+            assert_eq!(
+                format_source(conv_id, formula, value),
+                expected,
+                "conv_id={conv_id} formula={formula:?} value={value:?}"
+            );
+        }
+        // Exact 50-char boundary.
+        let val = "1".repeat(30);
+        let expected: String = format!("Conversion 1: {}", "#x# * 2".replace("#x#", &val))
+            .chars()
+            .take(50)
+            .collect();
+        assert_eq!(expected.chars().count(), 48);
+        assert_eq!(format_source(1, "#x# * 2", &val), expected);
+        let val50 = "1".repeat(32);
+        let expected50: String = format!("Conversion 1: {}", "#x# * 2".replace("#x#", &val50))
+            .chars()
+            .take(50)
+            .collect();
+        assert_eq!(expected50.chars().count(), 50);
+        assert_eq!(format_source(1, "#x# * 2", &val50), expected50);
     }
 }

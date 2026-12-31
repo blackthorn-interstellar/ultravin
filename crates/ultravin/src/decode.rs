@@ -28,7 +28,7 @@ pub struct DecodingItem<'a> {
     pub element_id: i32,
     pub attribute_id: Cow<'a, str>,
     pub value: Cow<'a, str>,
-    pub source: Cow<'static, str>,
+    pub source: Cow<'a, str>,
     pub priority: i32,
     pub to_be_qced: bool,
 }
@@ -170,17 +170,30 @@ pub struct CoreResult<'a> {
 
 const MAX_RETAINED_MATCHED_PATTERNS: usize = 256;
 const MAX_RETAINED_SCHEMA_PRIORITIES: usize = 128;
+const MAX_RETAINED_CONV_ROWS: usize = 64;
+
+#[derive(Copy, Clone)]
+struct ConvRow {
+    item_idx: usize,
+    priority: i32,
+    created_on: i64,
+    conv_id: i32,
+    to_elem: i32,
+    formula_id: u32,
+}
 
 #[derive(Default)]
 struct DecodeScratch {
     matched_patterns: Vec<(i32, u32)>,
     schema_yearfrom: IntMap<i32, i32>,
+    conv_rows: Vec<ConvRow>,
 }
 
 impl DecodeScratch {
     fn clear(&mut self) {
         self.matched_patterns.clear();
         self.schema_yearfrom.clear();
+        self.conv_rows.clear();
     }
 
     fn bound_retained_capacity(&mut self) {
@@ -189,6 +202,9 @@ impl DecodeScratch {
         }
         if self.schema_yearfrom.capacity() > MAX_RETAINED_SCHEMA_PRIORITIES {
             self.schema_yearfrom = IntMap::default();
+        }
+        if self.conv_rows.capacity() > MAX_RETAINED_CONV_ROWS {
+            self.conv_rows = Vec::new();
         }
     }
 }
@@ -239,6 +255,9 @@ impl Drop for DecodeScratchGuard {
                 }
                 if slot.schema_yearfrom.capacity() < self.scratch.schema_yearfrom.capacity() {
                     slot.schema_yearfrom = std::mem::take(&mut self.scratch.schema_yearfrom);
+                }
+                if slot.conv_rows.capacity() < self.scratch.conv_rows.capacity() {
+                    slot.conv_rows = std::mem::take(&mut self.scratch.conv_rows);
                 }
             }
         });
@@ -556,7 +575,7 @@ pub(crate) fn decode_core_into<'a>(
     );
 
     // --- Conversion (priority 100): derive sibling elements via vpic.conversion.
-    append_conversions(db, &mut items);
+    append_conversions(db, &mut items, &mut scratch.conv_rows);
 
     // --- Vehicle Specs (priority -100): make/model/year/vehicletype matching.
     let veh_type = append_vehicle_specs(db, &mut items, &strings.spec_makes, model_year);
@@ -861,78 +880,63 @@ fn append_make<'a>(
 /// that target is not already present for this pass. The cursor order
 /// (Priority DESC, CreatedOn DESC NULLS FIRST, conversion id ASC) decides which
 /// source wins when several would produce the same target.
-fn append_conversions<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>) {
-    struct Row<'a> {
-        priority: i32,
-        created_on: i64,
-        conv_id: i32,
-        to_elem: i32,
-        formula: &'a str,
-        value: Cow<'a, str>,
-        keys: Cow<'a, str>,
-        pattern_id: i32,
-        vin_schema_id: i32,
-        wmi_id: i32,
-    }
-
+fn append_conversions<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>, rows: &mut Vec<ConvRow>) {
     // Snapshot the cursor rows before any insert (PostgreSQL evaluates the FOR
     // query once, so conversion-derived items never spawn further conversions).
     let sources = db.conversion_sources();
-    let mut rows: Vec<Row> = Vec::new();
-    for it in items.iter().filter(|it| sources.contains(&it.element_id)) {
+    rows.clear();
+    for (item_idx, it) in items.iter().enumerate() {
+        if !sources.contains(&it.element_id) {
+            continue;
+        }
         for c in db.conversions_from(it.element_id) {
-            rows.push(Row {
+            rows.push(ConvRow {
+                item_idx,
                 priority: it.priority,
                 created_on: it.created_on,
                 conv_id: c.id.to_native(),
                 to_elem: c.toelementid.to_native(),
-                formula: db.s(c.formula.to_native()),
-                value: it.attribute_id.clone(),
-                keys: it.keys.clone(),
-                pattern_id: it.pattern_id,
-                vin_schema_id: it.vin_schema_id,
-                wmi_id: it.wmi_id,
+                formula_id: c.formula.to_native(),
             });
         }
     }
     if rows.is_empty() {
         return;
     }
-    rows.sort_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then(created_desc_nulls_first(a.created_on, b.created_on))
-            .then(a.conv_id.cmp(&b.conv_id))
-    });
+    if rows.len() > 1 {
+        rows.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then(created_desc_nulls_first(a.created_on, b.created_on))
+                .then(a.conv_id.cmp(&b.conv_id))
+        });
+    }
 
     let mut present: ElementSet = items.iter().map(|it| it.element_id).collect();
-    for r in rows {
+    for r in rows.iter() {
         if !present.insert(r.to_elem) {
             continue;
         }
-        let result = crate::conversion::eval(r.formula, &r.value);
-        let source = conversion_source(r.conv_id, r.formula, &r.value);
+        let src = &items[r.item_idx];
+        let keys = src.keys.clone();
+        let pattern_id = src.pattern_id;
+        let vin_schema_id = src.vin_schema_id;
+        let wmi_id = src.wmi_id;
+        let (result, source) = db.eval_conversion(r.conv_id, r.formula_id, &src.attribute_id);
         items.push(DecodingItem {
             created_on: NULL_I64,
-            pattern_id: r.pattern_id,
-            keys: r.keys,
-            vin_schema_id: r.vin_schema_id,
-            wmi_id: r.wmi_id,
+            pattern_id,
+            keys,
+            vin_schema_id,
+            wmi_id,
             element_id: r.to_elem,
-            attribute_id: Cow::Owned(result.clone()),
-            value: Cow::Owned(result),
-            source: Cow::Owned(source),
+            attribute_id: result.clone(),
+            value: result,
+            source,
             priority: 100,
             to_be_qced: false,
         });
     }
-}
-
-/// `left('Conversion ' || id || ': ' || replace(formula,'#x#',value), 50)`.
-#[inline(never)]
-fn conversion_source(conv_id: i32, formula: &str, value: &str) -> String {
-    let full = format!("Conversion {conv_id}: {}", formula.replace("#x#", value));
-    full.chars().take(50).collect()
 }
 
 /// Element ids that never block a non-key spec in STEP 3 even when already
