@@ -22,6 +22,7 @@ use crate::{db::Db, tables::ArchivedPattern};
 /// Owned by its database, so string ids cannot alias another loaded artifact.
 pub(crate) struct PatternIndex {
     groups: Vec<KeyGroup>,
+    rows: Box<[u32]>,
     plan: MatchPlan,
     pub(crate) formula_rows: Vec<u32>,
 }
@@ -255,7 +256,7 @@ impl BitsetIndex {
     }
 
     #[inline]
-    fn hits_into(&self, groups: &[KeyGroup], key_bytes: &[u8], hits: &mut Vec<u32>) {
+    fn hits_into(&self, groups: &[KeyGroup], rows: &[u32], key_bytes: &[u8], hits: &mut Vec<u32>) {
         let klen = key_bytes.len();
         let lidx = klen.min(14);
         if self.words == 1 {
@@ -267,8 +268,8 @@ impl BitsetIndex {
                 self.pos_masks.len(),
                 self.active_positions.len() * NUM_CLASSES
             );
-            let (rows, _) = self.pos_masks.as_chunks::<NUM_CLASSES>();
-            for (&pos, row) in self.active_positions.iter().zip(rows) {
+            let (pos_rows, _) = self.pos_masks.as_chunks::<NUM_CLASSES>();
+            for (&pos, row) in self.active_positions.iter().zip(pos_rows) {
                 let p = usize::from(pos);
                 if p >= klen {
                     break;
@@ -284,7 +285,9 @@ impl BitsetIndex {
             while mask != 0 {
                 let gi = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                append_rows(hits, &groups[gi].rows);
+                let g = &groups[gi];
+                let start = g.row_start as usize;
+                append_rows(hits, &rows[start..start + g.row_len as usize]);
             }
             return;
         }
@@ -326,7 +329,9 @@ impl BitsetIndex {
             while m != 0 {
                 let gi = w * 64 + m.trailing_zeros() as usize;
                 m &= m - 1;
-                append_rows(hits, &groups[gi].rows);
+                let g = &groups[gi];
+                let start = g.row_start as usize;
+                append_rows(hits, &rows[start..start + g.row_len as usize]);
             }
         }
     }
@@ -334,7 +339,8 @@ impl BitsetIndex {
 
 struct KeyGroup {
     matcher: GroupMatcher,
-    rows: Box<[u32]>,
+    row_start: u32,
+    row_len: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<KeyGroup>() <= 64);
@@ -448,12 +454,16 @@ impl GroupMatcher {
 
 impl PatternIndex {
     pub(crate) fn build(db: &Db, start: u32, patterns: &[ArchivedPattern]) -> Self {
-        let mut groups: Vec<(GroupMatcher, Vec<u32>)> = Vec::new();
-        let mut by_key: IntMap<u64, usize> = IntMap::default();
+        let mut matchers: Vec<GroupMatcher> = Vec::new();
+        let mut group_counts: Vec<u32> = Vec::new();
+        let mut assignments: Vec<(u32, u32)> = Vec::with_capacity(patterns.len());
+        let mut by_key: IntMap<u64, usize> =
+            IntMap::with_capacity_and_hasher(patterns.len().min(64), Default::default());
         let eligible = db.pattern_element_ok();
         let mut formula_rows = Vec::new();
         for (i, p) in patterns.iter().enumerate() {
-            if db.s(p.keys.to_native()).contains('#') {
+            let raw_key = db.s(p.keys.to_native());
+            if raw_key.as_bytes().contains(&b'#') {
                 formula_rows.push(start + i as u32);
             }
             if !eligible
@@ -470,24 +480,37 @@ impl PatternIndex {
             };
             let identity = u64::from(key) * 2 + u64::from(p.has_bracket);
             let group = *by_key.entry(identity).or_insert_with(|| {
-                let index = groups.len();
+                let index = matchers.len();
                 let matcher = if p.has_bracket {
                     GroupMatcher::compile_bracket(db.s(key))
                 } else {
-                    GroupMatcher::compile_plain(key, db.s(key).as_bytes())
+                    GroupMatcher::compile_plain(key, raw_key.as_bytes())
                 };
-                groups.push((matcher, Vec::new()));
+                matchers.push(matcher);
+                group_counts.push(0);
                 index
             });
-            groups[group].1.push(start + i as u32);
+            group_counts[group] += 1;
+            assignments.push((group as u32, start + i as u32));
         }
-        let groups: Vec<KeyGroup> = groups
-            .into_iter()
-            .map(|(matcher, rows)| KeyGroup {
+        let mut groups: Vec<KeyGroup> = Vec::with_capacity(matchers.len());
+        let mut cursors: Vec<usize> = Vec::with_capacity(matchers.len());
+        let mut offset = 0u32;
+        for (matcher, count) in matchers.into_iter().zip(group_counts) {
+            cursors.push(offset as usize);
+            groups.push(KeyGroup {
                 matcher,
-                rows: rows.into_boxed_slice(),
-            })
-            .collect();
+                row_start: offset,
+                row_len: count,
+            });
+            offset += count;
+        }
+        let mut rows = vec![0u32; assignments.len()].into_boxed_slice();
+        for (g, row_idx) in assignments {
+            let cursor = &mut cursors[g as usize];
+            rows[*cursor] = row_idx;
+            *cursor += 1;
+        }
         let plan = if let Some(bitset) = BitsetIndex::try_build(&groups) {
             MatchPlan::Bitset(bitset)
         } else {
@@ -546,6 +569,7 @@ impl PatternIndex {
         };
         Self {
             groups,
+            rows,
             plan,
             formula_rows,
         }
@@ -558,7 +582,9 @@ impl PatternIndex {
         }
         let key_bytes = keys.as_bytes();
         match &self.plan {
-            MatchPlan::Bitset(bitset) => bitset.hits_into(&self.groups, key_bytes, hits),
+            MatchPlan::Bitset(bitset) => {
+                bitset.hits_into(&self.groups, &self.rows, key_bytes, hits)
+            }
             MatchPlan::Literals {
                 literals,
                 positions,
@@ -597,7 +623,8 @@ impl PatternIndex {
                         .matcher
                         .is_match(db, keys, key_bytes, key_vec, nl_mask)
                     {
-                        append_rows(hits, &group.rows);
+                        let start = group.row_start as usize;
+                        append_rows(hits, &self.rows[start..start + group.row_len as usize]);
                     }
                 }
             }
@@ -1296,11 +1323,13 @@ mod tests {
         let Some(db) = Db::try_embedded() else { return };
         let make_plain = |pat_str: &str, row: u32| KeyGroup {
             matcher: GroupMatcher::compile_plain(0, pat_str.as_bytes()),
-            rows: Box::new([row]),
+            row_start: row,
+            row_len: 1,
         };
         let make_bracket = |pat_str: &str, row: u32| KeyGroup {
             matcher: GroupMatcher::compile_bracket(&sqlwild_to_regex(pat_str)),
-            rows: Box::new([row]),
+            row_start: row,
+            row_len: 1,
         };
         let probes = [
             "",
@@ -1336,10 +1365,11 @@ mod tests {
                 continue;
             }
             let bitset = built.expect("should build bitset index");
+            let rows: Vec<u32> = (0..count as u32).collect();
             let mut hits = Vec::new();
             for &key in &probes {
                 hits.clear();
-                bitset.hits_into(&groups, key.as_bytes(), &mut hits);
+                bitset.hits_into(&groups, &rows, key.as_bytes(), &mut hits);
                 hits.sort_unstable();
                 let key_bytes = key.as_bytes();
                 let mut padded = [0u8; 16];
@@ -1350,7 +1380,10 @@ mod tests {
                 let mut want: Vec<u32> = groups
                     .iter()
                     .filter(|g| g.matcher.is_match(db, key, key_bytes, key_vec, nl_mask))
-                    .flat_map(|g| g.rows.iter().copied())
+                    .flat_map(|g| {
+                        let start = g.row_start as usize;
+                        rows[start..start + g.row_len as usize].iter().copied()
+                    })
                     .collect();
                 want.sort_unstable();
                 assert_eq!(hits, want, "count={count} key={key:?}");
@@ -1397,7 +1430,12 @@ mod tests {
                         .groups
                         .iter()
                         .filter(|g| g.matcher.is_match(db, key, key_bytes, key_vec, nl_mask))
-                        .flat_map(|g| g.rows.iter().copied())
+                        .flat_map(|g| {
+                            let start = g.row_start as usize;
+                            index.rows[start..start + g.row_len as usize]
+                                .iter()
+                                .copied()
+                        })
                         .collect();
                     want.sort_unstable();
                     assert_eq!(got, want, "schema={sid} key={key:?}");

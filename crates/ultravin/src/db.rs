@@ -504,14 +504,13 @@ impl Db {
         })
     }
 
-    /// Contiguous `pattern` rows for a vin schema id.
-    pub fn patterns_for(&self, vinschemaid: i32) -> &[ArchivedPattern] {
+    fn pattern_range(&self, vinschemaid: i32) -> (usize, usize) {
         use std::sync::atomic::Ordering;
         let rows = self.a().pattern.as_slice();
         if let Some(index) = self.pattern_ranges.get() {
             return match index {
-                Some(index) => index.slice(rows, vinschemaid),
-                None => slice_eq(rows, vinschemaid, |p| p.vinschemaid.to_native()),
+                Some(index) => index.range(vinschemaid).unwrap_or((0, 0)),
+                None => slice_eq_range(rows, vinschemaid, |p| p.vinschemaid.to_native()),
             };
         }
         // Build the O(1) index once a workload has touched enough schemas to
@@ -522,10 +521,16 @@ impl Db {
                 .pattern_ranges
                 .get_or_init(|| RowIndex::build(rows, |p| p.vinschemaid.to_native()))
             {
-                return index.slice(rows, vinschemaid);
+                return index.range(vinschemaid).unwrap_or((0, 0));
             }
         }
-        slice_eq(rows, vinschemaid, |p| p.vinschemaid.to_native())
+        slice_eq_range(rows, vinschemaid, |p| p.vinschemaid.to_native())
+    }
+
+    /// Contiguous `pattern` rows for a vin schema id.
+    pub fn patterns_for(&self, vinschemaid: i32) -> &[ArchivedPattern] {
+        let (start, end) = self.pattern_range(vinschemaid);
+        &self.a().pattern.as_slice()[start..end]
     }
 
     fn schema_position(&self, id: i32) -> Option<usize> {
@@ -555,10 +560,8 @@ impl Db {
             .pattern_indexes
             .get_or_init(|| (0..schemas.len()).map(|_| OnceLock::new()).collect());
         Some(indexes[i].get_or_init(|| {
+            let (start, end) = self.pattern_range(id);
             let patterns = self.patterns();
-            let start = patterns.partition_point(|p| p.vinschemaid.to_native() < id);
-            let end =
-                start + patterns[start..].partition_point(|p| p.vinschemaid.to_native() <= id);
             PatternIndex::build(self, start as u32, &patterns[start..end])
         }))
     }
@@ -1525,12 +1528,13 @@ impl RowIndex {
     }
 }
 
-/// Contiguous sub-slice of `v` (sorted by `key`) whose key equals `target`.
-fn slice_eq<T, F: Fn(&T) -> i32>(v: &[T], target: i32, key: F) -> &[T] {
+/// Bounds `(lo, hi)` of the contiguous sub-slice of `v` (sorted by `key`)
+/// whose key equals `target`, or `(0, 0)` when absent.
+fn slice_eq_range<T, F: Fn(&T) -> i32>(v: &[T], target: i32, key: F) -> (usize, usize) {
     let lo = v.partition_point(|r| key(r) < target);
     let tail = &v[lo..];
     if tail.first().is_none_or(|r| key(r) != target) {
-        return &[];
+        return (0, 0);
     }
     // Exponential search finds the upper bound on nearby cache lines/pages
     // instead of binary-searching the entire remaining suffix.
@@ -1541,6 +1545,12 @@ fn slice_eq<T, F: Fn(&T) -> i32>(v: &[T], target: i32, key: F) -> &[T] {
     let start = step >> 1;
     let end = step.min(tail.len());
     let hi = lo + start + tail[start..end].partition_point(|r| key(r) <= target);
+    (lo, hi)
+}
+
+/// Contiguous sub-slice of `v` (sorted by `key`) whose key equals `target`.
+fn slice_eq<T, F: Fn(&T) -> i32>(v: &[T], target: i32, key: F) -> &[T] {
+    let (lo, hi) = slice_eq_range(v, target, key);
     &v[lo..hi]
 }
 
