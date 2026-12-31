@@ -34,12 +34,20 @@ pub struct DecodingItem<'a> {
 }
 
 /// Borrow already-uppercase archive keys; preserve ASCII-only casing on unusual data.
+#[cold]
+#[inline(never)]
+fn uppercase_key_owned(key: &str) -> Cow<'_, str> {
+    Cow::Owned(key.to_ascii_uppercase())
+}
+
+#[inline]
 fn uppercase_key(key: &str) -> Cow<'_, str> {
-    if key.bytes().any(|b| b.is_ascii_lowercase()) {
-        Cow::Owned(key.to_ascii_uppercase())
-    } else {
-        Cow::Borrowed(key)
+    for &b in key.as_bytes() {
+        if b.is_ascii_lowercase() {
+            return uppercase_key_owned(key);
+        }
     }
+    Cow::Borrowed(key)
 }
 
 /// Archive names commonly already have their required uppercase spelling.
@@ -733,7 +741,7 @@ fn dedup_per_element(items: &mut Vec<DecodingItem>) {
             None => {
                 best.insert(it.element_id, i);
             }
-            Some(&b) => {
+            Some(b) => {
                 if dedup_cmp(it, i, &items[b], b) == Ordering::Less {
                     best.insert(it.element_id, i);
                 }
@@ -747,7 +755,7 @@ fn dedup_per_element(items: &mut Vec<DecodingItem>) {
     items.retain(|it| {
         let i = idx;
         idx += 1;
-        is_exempt(it.element_id) || best.get(&it.element_id) == Some(&i)
+        is_exempt(it.element_id) || best.get(&it.element_id) == Some(i)
     });
 }
 
@@ -842,11 +850,9 @@ fn append_conversions<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>) {
 
     // Snapshot the cursor rows before any insert (PostgreSQL evaluates the FOR
     // query once, so conversion-derived items never spawn further conversions).
+    let sources = db.conversion_sources();
     let mut rows: Vec<Row> = Vec::new();
-    for it in items
-        .iter()
-        .filter(|it| db.is_conversion_source(it.element_id))
-    {
+    for it in items.iter().filter(|it| sources.contains(&it.element_id)) {
         for c in db.conversions_from(it.element_id) {
             rows.push(Row {
                 priority: it.priority,
@@ -896,6 +902,7 @@ fn append_conversions<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>) {
 }
 
 /// `left('Conversion ' || id || ': ' || replace(formula,'#x#',value), 50)`.
+#[inline(never)]
 fn conversion_source(conv_id: i32, formula: &str, value: &str) -> String {
     let full = format!("Conversion {conv_id}: {}", formula.replace("#x#", value));
     full.chars().take(50).collect()
@@ -913,6 +920,7 @@ const SPEC_EXEMPT: [i32; 9] = [1, 114, 121, 129, 150, 154, 155, 169, 186];
 /// those whose every `IsKey` pattern matches a decoded item of this pass, then
 /// emits each non-key spec attribute for an element not already decoded
 /// (modulo [`SPEC_EXEMPT`]), deduped to one row per element by latest ChangedOn.
+#[inline(never)]
 fn append_vehicle_specs<'a>(
     db: &'a Db,
     items: &mut Vec<DecodingItem<'a>>,
@@ -1039,6 +1047,10 @@ fn append_vehicle_specs<'a>(
         }
     }
 
+    if tbl1.is_empty() {
+        return;
+    }
+
     // STEP 4: dedup to one per element by latest ChangedOn. Ties (rare) break by
     // highest VSpecSchemaPattern id then highest schema id — deterministic.
     let mut best = ElementIndex::default();
@@ -1047,7 +1059,7 @@ fn append_vehicle_specs<'a>(
             None => {
                 best.insert(t.element_id, i);
             }
-            Some(&b) => {
+            Some(b) => {
                 let cur = &tbl1[b];
                 let better = (t.changed_on, t.sp_id, t.schema_id)
                     > (cur.changed_on, cur.sp_id, cur.schema_id);
@@ -1059,7 +1071,7 @@ fn append_vehicle_specs<'a>(
     }
 
     // STEP 5: emit the surviving spec items (value 'XXX', source 'Vehicle Specs').
-    let mut keep: Vec<usize> = best.into_values().collect();
+    let mut keep: Vec<usize> = best.values().collect();
     keep.sort_unstable();
     for i in keep {
         let t = &tbl1[i];

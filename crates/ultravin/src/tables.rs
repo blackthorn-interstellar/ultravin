@@ -28,21 +28,34 @@ pub(crate) const fn is_car_or_mpv(vt: i32) -> bool {
     matches!(vt, 2 | 7)
 }
 
+const ERRORCODE_WEIGHTS: [i32; 15] = [
+    0,      // 0
+    -5,     // 1
+    -100,   // 2
+    -100,   // 3
+    -200,   // 4
+    -300,   // 5
+    -10,    // 6
+    -10000, // 7
+    -1000,  // 8
+    0,      // 9
+    0,      // 10
+    -20,    // 11
+    -20,    // 12
+    0,      // 13
+    -30,    // 14
+];
+
 /// `ErrorCode.weight` for best-pass scoring (port of the `vpic.ErrorCode` table,
 /// summed by `fErrorValue`). Unlisted ids (0, 9, 10) weigh 0.
+#[inline]
 pub fn errorcode_weight(id: i32) -> i32 {
-    match id {
-        1 => -5,
-        2 | 3 => -100,
-        4 => -200,
-        5 => -300,
-        6 => -10,
-        7 => -10000,
-        8 => -1000,
-        11 | 12 => -20,
-        14 => -30,
-        400 => -40,
-        _ => 0,
+    if let Some(&w) = ERRORCODE_WEIGHTS.get(id as usize) {
+        w
+    } else if id == 400 {
+        -40
+    } else {
+        0
     }
 }
 

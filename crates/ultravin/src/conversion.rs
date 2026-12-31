@@ -15,6 +15,7 @@
 
 /// Evaluate `formula` (e.g. `"#x# / 16.387064 "`) with `#x#` = `value`.
 /// Returns `"0"` on any parse/evaluation error, mirroring the proc's exception.
+#[inline(never)]
 pub fn eval(formula: &str, value: &str) -> String {
     eval_inner(formula, value).unwrap_or_else(|| "0".to_string())
 }

@@ -329,7 +329,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                         clean.push(r.error_codes == [0] && r.corrected_vin.is_empty());
                         let mut seen = ElementSet::default();
                         for it in &mut r.items {
-                            let Some(&ci) = index.get(&it.element_id) else {
+                            let Some(ci) = index.get(&it.element_id) else {
                                 continue;
                             };
                             // Mark seen before checking emptiness: the first note wins
@@ -358,7 +358,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                                     continue;
                                 }
                                 let record = &group.records[i];
-                                let Some(&ci) = index.get(&record.element_id) else {
+                                let Some(ci) = index.get(&record.element_id) else {
                                     continue;
                                 };
                                 if !seen.insert(record.element_id) || record.value.is_empty() {

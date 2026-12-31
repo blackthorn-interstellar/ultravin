@@ -146,7 +146,7 @@ pub struct Db {
     /// miss, and a miss should not binary-search archive strings. A bitset, not
     /// a hash set, so crafted VINs can at worst saturate it (every lookup then
     /// takes the exact search), never build probe chains.
-    vinexception_filter: OnceLock<Box<[u64]>>,
+    vinexception_filter: OnceLock<VinExceptionFilter>,
     /// `vpic.VinDescriptor`: descriptor -> model year. Randomly seeded, like
     /// `engine_name_index`.
     descriptor_years: OnceLock<std::collections::HashMap<String, i32>>,
@@ -174,6 +174,11 @@ pub struct Db {
     pattern_lookups: std::sync::atomic::AtomicU32,
     /// `vinschemaid -> pattern` slice bounds, built lazily on batch workloads.
     pattern_ranges: OnceLock<Option<RowIndex>>,
+}
+
+struct VinExceptionFilter {
+    words: Box<[u64]>,
+    shift: u32,
 }
 
 /// The Make table's first id and one lazily filled slot per id in its span.
@@ -418,7 +423,7 @@ impl Db {
     /// decision: a cached range must not freeze a future publication date.
     fn wmi_rows(&self, wmi: &str) -> &[ArchivedWmi] {
         let v = self.a().wmi.as_slice();
-        if let (Some(key), Some(bucket)) = (packed_wmi(wmi), wmi_prefix_bucket(wmi)) {
+        if let (Some(bucket), Some(key)) = (wmi_prefix_bucket(wmi), packed_wmi(wmi)) {
             let buckets = self
                 .wmi_index
                 .get_or_init(|| (0..36 * 36).map(|_| OnceLock::new()).collect());
@@ -886,17 +891,15 @@ impl Db {
         all & !present
     }
 
-    /// Whether any conversion reads `element_id`.
-    pub(crate) fn is_conversion_source(&self, element_id: i32) -> bool {
-        self.conversion_sources
-            .get_or_init(|| {
-                self.a()
-                    .conversion
-                    .iter()
-                    .map(|c| c.fromelementid.to_native())
-                    .collect()
-            })
-            .contains(&element_id)
+    /// Elements that some conversion reads as input.
+    pub(crate) fn conversion_sources(&self) -> &crate::hash::ElementSet {
+        self.conversion_sources.get_or_init(|| {
+            self.a()
+                .conversion
+                .iter()
+                .map(|c| c.fromelementid.to_native())
+                .collect()
+        })
     }
 
     /// Vehicle types that have default rows.
@@ -1035,22 +1038,25 @@ impl Db {
             use std::hash::BuildHasher;
             crate::hash::FxBuildHasher::default().hash_one(s)
         };
-        // ~16 bits per VIN: a false positive only costs the exact search below.
-        let bits = (v.len() * 16).next_power_of_two().max(64);
-        let slot = |s: &str| (hash(s) >> (64 - bits.trailing_zeros())) as usize;
         let filter = self.vinexception_filter.get_or_init(|| {
-            let mut filter = vec![0u64; bits / 64];
+            // ~16 bits per VIN: a false positive only costs the exact search below.
+            let bits = (v.len() * 16).next_power_of_two().max(64);
+            let shift = 64 - bits.trailing_zeros();
+            let mut words = vec![0u64; bits / 64];
             // Equal VINs are adjacent and interned once: hash each string once.
             let mut ids: Vec<u32> = v.iter().map(|r| r.vin.to_native()).collect();
             ids.dedup();
             for id in ids {
-                let i = slot(self.s(id));
-                filter[i / 64] |= 1 << (i % 64);
+                let i = (hash(self.s(id)) >> shift) as usize;
+                words[i / 64] |= 1 << (i % 64);
             }
-            filter.into_boxed_slice()
+            VinExceptionFilter {
+                words: words.into_boxed_slice(),
+                shift,
+            }
         });
-        let i = slot(vin);
-        if filter[i / 64] & (1 << (i % 64)) == 0 {
+        let i = (hash(vin) >> filter.shift) as usize;
+        if filter.words[i / 64] & (1 << (i % 64)) == 0 {
             return false;
         }
         let lo = v.partition_point(|r| self.s(r.vin.to_native()) < vin);
@@ -1461,14 +1467,20 @@ fn key_vin_depth(key: &str) -> u8 {
 }
 
 fn packed_wmi(wmi: &str) -> Option<u64> {
-    let bytes = wmi.as_bytes();
-    if bytes.len() > 7 {
+    let b = wmi.as_bytes();
+    if b.len() == 3 {
+        return Some(
+            u64::from(b[0]) | (u64::from(b[1]) << 8) | (u64::from(b[2]) << 16) | (3u64 << 56),
+        );
+    }
+    if b.len() > 7 {
         return None;
     }
-    let mut key = [0u8; 8];
-    key[..bytes.len()].copy_from_slice(bytes);
-    key[7] = bytes.len() as u8;
-    Some(u64::from_le_bytes(key))
+    let mut v = (b.len() as u64) << 56;
+    for (i, &byte) in b.iter().enumerate() {
+        v |= u64::from(byte) << (i * 8);
+    }
+    Some(v)
 }
 
 /// Compact ranges for dense, sorted archive ids. Sparse tables retain their

@@ -38,8 +38,8 @@ enum MatchPlan {
 const NUM_CLASSES: usize = 39;
 const MAX_BITSET_GROUPS: usize = 256;
 
-const fn build_char_class() -> [u8; 128] {
-    let mut table = [38u8; 128];
+const fn build_char_class() -> [u8; 256] {
+    let mut table = [38u8; 256];
     let mut i = 0;
     while i < 10 {
         table[(b'0' as usize) + i] = i as u8;
@@ -82,17 +82,21 @@ const fn build_vin_byteset() -> ByteSet {
     set
 }
 
-const CHAR_CLASS: [u8; 128] = build_char_class();
+const CHAR_CLASS: [u8; 256] = build_char_class();
 const CLASS_BYTE: [u8; 37] = build_class_byte();
 const VIN_BYTESET: ByteSet = build_vin_byteset();
 
+const _: () = {
+    let mut i = 0;
+    while i < 256 {
+        assert!((CHAR_CLASS[i] as usize) < NUM_CLASSES);
+        i += 1;
+    }
+};
+
 #[inline(always)]
 fn char_class(b: u8) -> usize {
-    if b < 128 {
-        usize::from(CHAR_CLASS[usize::from(b)])
-    } else {
-        38
-    }
+    usize::from(CHAR_CLASS[usize::from(b)])
 }
 
 #[inline(always)]
@@ -259,13 +263,20 @@ impl BitsetIndex {
             if mask == 0 {
                 return;
             }
-            for (pi, &pos) in self.active_positions.iter().enumerate() {
+            debug_assert_eq!(
+                self.pos_masks.len(),
+                self.active_positions.len() * NUM_CLASSES
+            );
+            let (rows, _) = self.pos_masks.as_chunks::<NUM_CLASSES>();
+            for (&pos, row) in self.active_positions.iter().zip(rows) {
                 let p = usize::from(pos);
                 if p >= klen {
                     break;
                 }
                 let cls = char_class(key_bytes[p]);
-                mask &= self.pos_masks[pi * NUM_CLASSES + cls];
+                // SAFETY: the compile-time assertion above proves every
+                // CHAR_CLASS entry is strictly less than NUM_CLASSES.
+                mask &= unsafe { *row.get_unchecked(cls) };
                 if mask == 0 {
                     return;
                 }
@@ -280,8 +291,14 @@ impl BitsetIndex {
         let words = self.words;
         let mut masks = [0u64; 4];
         let lbase = lidx * words;
-        masks[..words].copy_from_slice(&self.len_masks[lbase..lbase + words]);
-        let mut any = masks[..words].iter().fold(0u64, |a, &m| a | m);
+        let mut any = 0u64;
+        for (dst, &src) in masks[..words]
+            .iter_mut()
+            .zip(&self.len_masks[lbase..lbase + words])
+        {
+            *dst = src;
+            any |= src;
+        }
         if any == 0 {
             return;
         }
@@ -549,7 +566,15 @@ impl PatternIndex {
             } => {
                 let copy_len = key_bytes.len().min(16);
                 let mut padded = [0u8; 16];
-                padded[..copy_len].copy_from_slice(&key_bytes[..copy_len]);
+                // SAFETY: copy_len <= 16 == padded.len() and copy_len <= key_bytes.len();
+                // padded is a fresh non-overlapping stack buffer.
+                unsafe {
+                    crate::simd::copy_short_nonoverlapping(
+                        key_bytes.as_ptr(),
+                        padded.as_mut_ptr(),
+                        copy_len,
+                    );
+                }
                 let key_vec = u128::from_ne_bytes(padded);
                 let nl_mask = crate::simd::newline_mask_16(&padded);
                 let candidates = positions

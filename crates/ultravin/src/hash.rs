@@ -110,48 +110,67 @@ impl FromIterator<i32> for ElementSet {
     }
 }
 
-/// Best item index per element. `usize::MAX` cannot index a Vec, so it marks an
-/// empty slot without doubling the stack array's size with `Option<usize>`.
-/// Larger or negative element ids use the fallback rather than aliasing a slot.
+/// Best item index per element. `u16::MAX` marks an empty slot and
+/// `u16::MAX - 1` marks a slot whose index lives in `other`, keeping the
+/// inline table at 512 bytes instead of 2 KiB. Larger or negative element ids
+/// use the fallback rather than aliasing a slot.
 pub(crate) struct ElementIndex {
-    slots: [usize; 256],
+    slots: [u16; 256],
     other: IntMap<i32, usize>,
 }
 
 impl Default for ElementIndex {
     fn default() -> Self {
         Self {
-            slots: [usize::MAX; 256],
+            slots: [Self::EMPTY; 256],
             other: IntMap::default(),
         }
     }
 }
 
 impl ElementIndex {
+    const EMPTY: u16 = u16::MAX;
+    const OVERFLOW: u16 = u16::MAX - 1;
+
     #[inline]
-    pub(crate) fn get(&self, id: &i32) -> Option<&usize> {
-        if let Some(slot) = self.slots.get(*id as usize) {
-            (*slot != usize::MAX).then_some(slot)
+    pub(crate) fn get(&self, id: &i32) -> Option<usize> {
+        if let Some(&slot) = self.slots.get(*id as usize) {
+            if slot == Self::EMPTY {
+                None
+            } else if slot == Self::OVERFLOW {
+                self.other.get(id).copied()
+            } else {
+                Some(usize::from(slot))
+            }
         } else {
-            self.other.get(id)
+            self.other.get(id).copied()
         }
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, id: i32, index: usize) {
-        debug_assert_ne!(index, usize::MAX);
         if let Some(slot) = self.slots.get_mut(id as usize) {
-            *slot = index;
+            if index < usize::from(Self::OVERFLOW) {
+                if *slot == Self::OVERFLOW {
+                    self.other.remove(&id);
+                }
+                *slot = index as u16;
+            } else {
+                *slot = Self::OVERFLOW;
+                self.other.insert(id, index);
+            }
         } else {
             self.other.insert(id, index);
         }
     }
 
-    pub(crate) fn into_values(self) -> impl Iterator<Item = usize> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = usize> + '_ {
         self.slots
-            .into_iter()
-            .filter(|&i| i != usize::MAX)
-            .chain(self.other.into_values())
+            .iter()
+            .copied()
+            .filter(|&i| i < Self::OVERFLOW)
+            .map(usize::from)
+            .chain(self.other.values().copied())
     }
 }
 
@@ -223,13 +242,41 @@ mod element_collection_tests {
             actual.insert(id, i);
             expected.insert(id, i);
             for probe in ids {
-                assert_eq!(actual.get(&probe), expected.get(&probe));
+                assert_eq!(actual.get(&probe), expected.get(&probe).copied());
             }
         }
-        let mut got: Vec<_> = actual.into_values().collect();
-        let mut want: Vec<_> = expected.into_values().collect();
+        let mut got: Vec<_> = actual.values().collect();
+        let mut want: Vec<_> = expected.values().copied().collect();
         got.sort_unstable();
         want.sort_unstable();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn best_indices_handle_u16_overflow_and_overwrite_back_to_inline() {
+        let mut actual = ElementIndex::default();
+        let mut expected = IntMap::default();
+        let ops = [
+            (0, usize::from(u16::MAX - 2)),
+            (1, usize::from(u16::MAX - 1)),
+            (2, usize::from(u16::MAX)),
+            (255, 1_000_000),
+            (256, 2_000_000),
+            (1, 42),
+            (2, 7),
+            (255, usize::from(u16::MAX - 1) + 5),
+        ];
+        for (id, index) in ops {
+            actual.insert(id, index);
+            expected.insert(id, index);
+            for probe in [0, 1, 2, 3, 255, 256] {
+                assert_eq!(actual.get(&probe), expected.get(&probe).copied());
+            }
+            let mut got: Vec<_> = actual.values().collect();
+            let mut want: Vec<_> = expected.values().copied().collect();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want);
+        }
     }
 }
