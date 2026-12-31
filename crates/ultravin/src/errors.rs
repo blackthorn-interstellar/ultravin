@@ -51,13 +51,42 @@ impl ValidChars {
     /// that could reach `.iter()` would get codepoint order, which is the bug
     /// this type exists to make unrepresentable.
     fn rendered(&self) -> String {
-        let mut chars: Vec<char> = (0..128u8)
-            .filter(|c| self.ascii & (1 << c) != 0)
-            .map(char::from)
-            .chain(self.other.iter().copied())
-            .collect();
-        chars.sort_by_key(|c| (c.is_ascii_alphanumeric(), *c));
-        chars.into_iter().collect()
+        const ALNUM_MASK: u128 = {
+            let mut mask = 0u128;
+            let mut b = b'0';
+            while b <= b'9' {
+                mask |= 1u128 << b;
+                b += 1;
+            }
+            let mut b = b'A';
+            while b <= b'Z' {
+                mask |= 1u128 << b;
+                b += 1;
+            }
+            let mut b = b'a';
+            while b <= b'z' {
+                mask |= 1u128 << b;
+                b += 1;
+            }
+            mask
+        };
+        let mut out = String::with_capacity(self.ascii.count_ones() as usize + self.other.len());
+        let mut bits = self.ascii & !ALNUM_MASK;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as u8;
+            bits &= bits - 1;
+            out.push(char::from(b));
+        }
+        for &c in &self.other {
+            out.push(c);
+        }
+        let mut bits = self.ascii & ALNUM_MASK;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as u8;
+            bits &= bits - 1;
+            out.push(char::from(b));
+        }
+        out
     }
 
     #[cfg(test)]
@@ -651,9 +680,15 @@ fn errorcode<'a>(
     model_year: Option<i32>,
     matched_keys: impl Iterator<Item = &'a str>,
 ) -> ErrorCodeOut {
-    let vb = VinChars::new(vin);
-    let vb = vb.as_slice();
-    let vlen = vb.len() as i32;
+    let vin_ascii = vin.is_ascii();
+    let vbytes = vin.as_bytes();
+    let mut vin_chars_opt: Option<VinChars> = None;
+    let vlen = if vin_ascii {
+        vbytes.len() as i32
+    } else {
+        let vc = vin_chars_opt.insert(VinChars::new(vin));
+        vc.as_slice().len() as i32
+    };
     let mut codes: Vec<i32> = Vec::new();
     let mut corrected_vin = String::new();
     let mut error_bytes = String::new();
@@ -679,7 +714,7 @@ fn errorcode<'a>(
     // E1/E2: scan positions 4..min(n,len) against the correction charset.
     let charset = valid_charset(db, var_wmi, model_year);
     let n: i32 = if wmi_len == 6 { 11 } else { 14 };
-    let mut corrected = CorrectedChars::new();
+    let mut error_mask = 0u16;
     let mut replacements = String::new();
     let mut cnt_errors = 0;
     let mut last_error_pos = 0i32;
@@ -687,90 +722,112 @@ fn errorcode<'a>(
     let mut i = 3i32;
     while i < n && i < vlen {
         i += 1;
-        let var_c = vb[(i - 1) as usize];
         if i == 9 || i == 10 {
-            corrected.push(var_c);
             continue;
         }
         let slot = (i - 4) as usize;
-        match charset.filter(|chars| slot < 11 && !chars.is_empty(slot)) {
-            Some(chars) => {
-                if chars.contains(slot, var_c) {
-                    corrected.push(var_c);
-                } else {
-                    let x = chars.rendered(slot);
-                    push_replacement(&mut replacements, i, x);
-                    cnt_errors += 1;
-                    last_error_pos = i;
-                    last_replacements = x;
-                    corrected.push('!');
-                }
+        if let Some(chars) = charset.filter(|chars| slot < 11 && !chars.is_empty(slot)) {
+            let var_c = if vin_ascii {
+                char::from(vbytes[(i - 1) as usize])
+            } else {
+                vin_chars_opt
+                    .as_ref()
+                    .expect("initialized for non-ASCII")
+                    .as_slice()[(i - 1) as usize]
+            };
+            if !chars.contains(slot, var_c) {
+                let x = chars.rendered(slot);
+                push_replacement(&mut replacements, i, x);
+                cnt_errors += 1;
+                last_error_pos = i;
+                last_replacements = x;
+                error_mask |= 1u16 << slot;
             }
-            _ => corrected.push(var_c), // cntTotal = 0
         }
     }
 
-    // Only ambiguous or multiple errors use this suggested VIN. Clean inputs
-    // and single-candidate corrections need no WMI/tail reconstruction.
-    let compose_corrected = || {
-        let mut out = String::with_capacity(17);
-        if wmi_len == 3 {
-            out.push_str(var_wmi);
-            out.extend(corrected.iter());
-        } else {
-            out.extend(var_wmi.chars().take(3));
-            out.extend(corrected.iter());
-            out.extend(var_wmi.chars().skip(wmi_len.saturating_sub(3)));
-        }
-        let len = out.chars().count();
-        if (vlen as usize) > len {
-            out.extend(vb.iter().skip(len).take(3));
-        }
-        out
-    };
+    if cnt_errors > 0 {
+        let vc = vin_chars_opt.get_or_insert_with(|| VinChars::new(vin));
+        let vb = vc.as_slice();
+        let compose_corrected = || {
+            let mut corrected = CorrectedChars::new();
+            let mut j = 3i32;
+            while j < n && j < vlen {
+                j += 1;
+                if j != 9 && j != 10 && (error_mask & (1u16 << (j - 4))) != 0 {
+                    corrected.push('!');
+                } else {
+                    corrected.push(vb[(j - 1) as usize]);
+                }
+            }
+            let mut out = String::with_capacity(17);
+            if wmi_len == 3 {
+                out.push_str(var_wmi);
+                out.extend(corrected.iter());
+            } else {
+                out.extend(var_wmi.chars().take(3));
+                out.extend(corrected.iter());
+                out.extend(var_wmi.chars().skip(wmi_len.saturating_sub(3)));
+            }
+            let len = out.chars().count();
+            if (vlen as usize) > len {
+                out.extend(vb.iter().skip(len).take(3));
+            }
+            out
+        };
 
-    if cnt_errors == 1 {
-        if last_replacements.chars().count() == 1 {
-            // E4(a): single candidate -> auto-correct (code 2).
-            corrected_vin = build_replace(vb, last_error_pos, last_replacements);
-            codes.push(2);
-            error_bytes = replacements.clone();
-        } else {
-            // E4(b): check digit disambiguates among the candidates.
-            let mut good = 0;
-            let mut new_repl = String::new();
-            let mut corrected1 = String::new();
-            for var_c in last_replacements.chars() {
-                let tmp = build_replace(vb, last_error_pos, &var_c.to_string());
-                if let Some(cd) = check_digit_v1(&tmp) {
-                    if tmp.chars().nth(8) == Some(cd) {
-                        good += 1;
-                        new_repl.push(var_c);
-                        corrected1 = tmp;
+        if cnt_errors == 1 {
+            if last_replacements.chars().count() == 1 {
+                // E4(a): single candidate -> auto-correct (code 2).
+                corrected_vin = build_replace(vb, last_error_pos, last_replacements);
+                codes.push(2);
+                error_bytes = replacements;
+            } else {
+                // E4(b): check digit disambiguates among the candidates.
+                let mut good = 0;
+                let mut new_repl = String::new();
+                let mut corrected1 = String::new();
+                for var_c in last_replacements.chars() {
+                    let tmp = build_replace(vb, last_error_pos, &var_c.to_string());
+                    if let Some(cd) = check_digit_v1(&tmp) {
+                        if tmp.chars().nth(8) == Some(cd) {
+                            good += 1;
+                            new_repl.push(var_c);
+                            corrected1 = tmp;
+                        }
                     }
                 }
+                if good == 1 {
+                    codes.push(3);
+                    corrected_vin = corrected1;
+                    push_replacement(&mut error_bytes, last_error_pos, &new_repl);
+                } else {
+                    codes.push(4);
+                    corrected_vin = compose_corrected();
+                    push_replacement(&mut error_bytes, last_error_pos, last_replacements);
+                }
             }
-            if good == 1 {
-                codes.push(3);
-                corrected_vin = corrected1;
-                push_replacement(&mut error_bytes, last_error_pos, &new_repl);
-            } else {
-                codes.push(4);
-                corrected_vin = compose_corrected();
-                push_replacement(&mut error_bytes, last_error_pos, last_replacements);
-            }
+        } else {
+            codes.push(5);
+            corrected_vin = compose_corrected();
+            error_bytes = replacements;
         }
-    }
-    if cnt_errors > 1 {
-        codes.push(5);
-        corrected_vin = compose_corrected();
-        error_bytes = replacements.clone();
     }
 
     // E6 only asks whether the VIN's own character is present at six positions.
     // Keep those membership answers, rather than allocating a set containing
     // every possible character from every matched key.
-    let used = used_key_positions(vb, matched_keys);
+    let used = if vin_ascii {
+        used_key_positions(vbytes, matched_keys)
+    } else {
+        used_key_positions(
+            vin_chars_opt
+                .as_ref()
+                .expect("initialized for non-ASCII")
+                .as_slice(),
+            matched_keys,
+        )
+    };
     let ubound = 11.min(vlen);
     let unused = UNUSED_CHECKED
         .iter()
@@ -862,13 +919,45 @@ fn unused_positions_text(mask: u8) -> String {
     text
 }
 
+trait VinSeq {
+    fn char_at(&self, idx: usize) -> char;
+    fn has_pos(&self, idx: usize) -> bool;
+}
+
+impl VinSeq for [u8] {
+    #[inline]
+    fn char_at(&self, idx: usize) -> char {
+        char::from(self[idx])
+    }
+
+    #[inline]
+    fn has_pos(&self, idx: usize) -> bool {
+        idx < self.len()
+    }
+}
+
+impl VinSeq for [char] {
+    #[inline]
+    fn char_at(&self, idx: usize) -> char {
+        self[idx]
+    }
+
+    #[inline]
+    fn has_pos(&self, idx: usize) -> bool {
+        idx < self.len()
+    }
+}
+
 /// E6 examines VIN positions 4..8 and 11. Stop visiting pattern rows once
 /// all of those positions present in this VIN have a matching character.
-fn used_key_positions<'a>(vin: &[char], matched_keys: impl Iterator<Item = &'a str>) -> [bool; 8] {
+fn used_key_positions<'a>(
+    vin: &(impl VinSeq + ?Sized),
+    matched_keys: impl Iterator<Item = &'a str>,
+) -> [bool; 8] {
     let mut used = [false; 8];
     let mut remaining = 0u8;
     for i in [0, 1, 2, 3, 4, 7] {
-        if vin.get(i + 3).is_some() {
+        if vin.has_pos(i + 3) {
             remaining |= 1 << i;
         }
     }
@@ -890,7 +979,7 @@ fn used_key_positions<'a>(vin: &[char], matched_keys: impl Iterator<Item = &'a s
                 todo &= todo - 1;
                 if bytes
                     .get(i)
-                    .is_some_and(|&b| literal_allows(char::from(b), vin[i + 3]))
+                    .is_some_and(|&b| literal_allows(char::from(b), vin.char_at(i + 3)))
                 {
                     used[i] = true;
                     remaining &= !(1 << i);
@@ -909,10 +998,10 @@ fn used_key_positions<'a>(vin: &[char], matched_keys: impl Iterator<Item = &'a s
                     let Some(end) = rest.find(']') else { break };
                     let body = &rest[1..end];
                     rest = &rest[end + 1..];
-                    wanted && class_allows(body, vin[i + 3])
+                    wanted && class_allows(body, vin.char_at(i + 3))
                 } else {
                     rest = &rest[s.len_utf8()..];
-                    wanted && literal_allows(s, vin[i + 3])
+                    wanted && literal_allows(s, vin.char_at(i + 3))
                 };
                 if allowed {
                     used[i] = true;
@@ -1055,7 +1144,7 @@ mod tests {
         for key in keys {
             let expansion: IntSet<(i32, char)> = valid_chars_in_key(key).into_iter().collect();
             for &c in &probes {
-                let actual = used_key_positions(&[c; 11], std::iter::once(key));
+                let actual = used_key_positions([c; 11].as_slice(), std::iter::once(key));
                 for i in [0, 1, 2, 3, 4, 7] {
                     let expected = c != '|' && expansion.contains(&(i as i32 + 1, c));
                     assert_eq!(actual[i], expected, "key {key:?}, char {c:?}, position {i}");
@@ -1099,7 +1188,7 @@ mod tests {
                 "",
             ] {
                 let vin: Vec<char> = vin.chars().collect();
-                let actual = used_key_positions(&vin, keys.iter().copied());
+                let actual = used_key_positions(vin.as_slice(), keys.iter().copied());
                 for i in [0, 1, 2, 3, 4, 7] {
                     let used = actual[i];
                     assert_eq!(
@@ -1375,78 +1464,106 @@ pub(crate) fn compute_errors_with_context(
 
     let (start_pos, is_car_mpv_lt) = start_context(vin, is_car_mpv_lt);
 
-    // C5: invalid-char scan; stamps `!` into the corrected VIN AFTER the helper.
+    // C5 + C7 fast path: on a 17-byte VIN whose NEON/SSSE3 weighted sum
+    // succeeds, every character passes its C5 class check (once we confirm the
+    // WMI-dependent positions 12/13 and check-digit slot 9) and we compute C7
+    // from the same sum without running the scalar C5 loop.
     let vb = vin.as_bytes();
     let vlen = vb.len();
     let mut invalid_chars = String::new();
-    let mut stamped: Option<Vec<char>> = None;
-    let mut j = 0usize;
-    while j < vlen {
-        j += 1;
-        if j == 9 && (is_off_road || is_vin_exception) {
-            continue;
-        }
-        let c = vb[j - 1];
-        // Mirrors the four-way OR in spvindecode_core verbatim (positions vs
-        // char-class). Kept un-factored so it reads against the SQL.
-        #[allow(clippy::nonminimal_bool)]
-        let bad = (j != 9 && j < start_pos && !class1(c))
-            || (j != 9 && j >= start_pos && !class_digit(c))
-            || (j == 9 && !class_cd(c))
-            || (j == 10 && !class_my(c));
-        if bad {
-            let cv = stamped.get_or_insert_with(|| {
-                if corrected_vin.is_empty() {
-                    vin.chars().collect()
-                } else {
-                    corrected_vin.chars().collect()
-                }
-            });
-            let _ = std::fmt::Write::write_fmt(
-                &mut invalid_chars,
-                format_args!(", {}:{}", j, c as char),
-            );
-            // CorrectedVIN = left(cv, j-1) || '!' || substring(cv, j+1, 100).
-            // For a monotonically increasing `j` that prefix+'!'+suffix rebuild is
-            // exactly an in-place stamp of `!` at index j-1 — O(1) here instead of
-            // rebuilding the whole Vec per bad char (which was O(vlen^2) on a long
-            // all-invalid input). When j-1 is at or past the current end (a
-            // corrected VIN shorter than the input), `left(cv, j-1)` caps at the
-            // length, so the `!` lands at the end rather than at j-1 — an append.
-            let idx = j - 1;
-            if idx < cv.len() {
-                cv[idx] = '!';
-            } else {
-                cv.push('!');
-            }
-        }
-    }
-    if let Some(cv) = stamped {
-        corrected_vin = cv.into_iter().collect();
-    }
-
-    // C6: invalid chars (400), caller-year mismatch (12).
-    if !invalid_chars.is_empty() {
-        raw.insert(400);
-    }
-    if error12 {
-        raw.insert(12);
-    }
-
-    // C7: incomplete VIN (6) / check digit (1). DefaultValues already inserted.
     let mut check_digit_valid = false;
-    if vlen < 17 {
-        raw.insert(6);
-    } else if let Some(calc) = check_digit_with_flag(vin, is_car_mpv_lt) {
-        // Bug-for-bug parity, NOT a bug (do not "fix"): `check_digit_with_flag`
-        // (fVINCheckDigit2) returns '?' on any invalid char, so a VIN with a literal
-        // '?' at position 9 compares '?' == '?' here and reads as *valid*. The oracle
-        // does the same — spvindecode compares `cd <> calcCD`, '?' <> '?' is false, so
-        // it emits no code 1. Rejecting the '?' sentinel would diverge from the oracle
-        // (the spec) and force an answer-key rebuild. Frozen in the parity corpus.
-        check_digit_valid = vb[8] as char == calc;
+    let fused_sum = <&[u8; 17]>::try_from(vb).ok().and_then(|b_arr| {
+        let pos12_13_ok = b_arr[2] == b'9'
+            || (b_arr[13].is_ascii_digit() && (!is_car_mpv_lt || b_arr[12].is_ascii_digit()));
+        let pos9_ok = is_off_road || is_vin_exception || class_cd(b_arr[8]);
+        if pos12_13_ok && pos9_ok {
+            crate::simd::vin_weighted_sum_17(b_arr).map(|sum| (b_arr[8], sum))
+        } else {
+            None
+        }
+    });
+    if let Some((cd_byte, sum)) = fused_sum {
+        let rem = (sum % 11) as u8;
+        let calc = if rem == 10 { b'X' } else { b'0' + rem };
+        check_digit_valid = cd_byte == calc;
         if !check_digit_valid && !is_vin_exception {
             raw.insert(1);
+        }
+        if error12 {
+            raw.insert(12);
+        }
+    } else {
+        // C5: invalid-char scan; stamps `!` into the corrected VIN AFTER the helper.
+        let mut invalid_chars_buf = String::new();
+        let mut stamped: Option<Vec<char>> = None;
+        let mut j = 0usize;
+        while j < vlen {
+            j += 1;
+            if j == 9 && (is_off_road || is_vin_exception) {
+                continue;
+            }
+            let c = vb[j - 1];
+            // Mirrors the four-way OR in spvindecode_core verbatim (positions vs
+            // char-class). Kept un-factored so it reads against the SQL.
+            #[allow(clippy::nonminimal_bool)]
+            let bad = (j != 9 && j < start_pos && !class1(c))
+                || (j != 9 && j >= start_pos && !class_digit(c))
+                || (j == 9 && !class_cd(c))
+                || (j == 10 && !class_my(c));
+            if bad {
+                let cv = stamped.get_or_insert_with(|| {
+                    if corrected_vin.is_empty() {
+                        vin.chars().collect()
+                    } else {
+                        corrected_vin.chars().collect()
+                    }
+                });
+                let _ = std::fmt::Write::write_fmt(
+                    &mut invalid_chars_buf,
+                    format_args!(", {}:{}", j, c as char),
+                );
+                // CorrectedVIN = left(cv, j-1) || '!' || substring(cv, j+1, 100).
+                // For a monotonically increasing `j` that prefix+'!'+suffix rebuild is
+                // exactly an in-place stamp of `!` at index j-1 — O(1) here instead of
+                // rebuilding the whole Vec per bad char (which was O(vlen^2) on a long
+                // all-invalid input). When j-1 is at or past the current end (a
+                // corrected VIN shorter than the input), `left(cv, j-1)` caps at the
+                // length, so the `!` lands at the end rather than at j-1 — an append.
+                let idx = j - 1;
+                if idx < cv.len() {
+                    cv[idx] = '!';
+                } else {
+                    cv.push('!');
+                }
+            }
+        }
+        if let Some(cv) = stamped {
+            corrected_vin = cv.into_iter().collect();
+        }
+        invalid_chars = invalid_chars_buf;
+
+        // C6: invalid chars (400), caller-year mismatch (12).
+        if !invalid_chars.is_empty() {
+            raw.insert(400);
+        }
+        if error12 {
+            raw.insert(12);
+        }
+
+        // C7: incomplete VIN (6) / check digit (1). DefaultValues already inserted.
+        if vlen < 17 {
+            raw.insert(6);
+        } else if let Some(calc) = check_digit_with_flag(vin, is_car_mpv_lt) {
+            // Bug-for-bug parity, NOT a bug (do not "fix"): `check_digit_with_flag`
+            // (fVINCheckDigit2) returns '?' on any invalid char, so a VIN with a literal
+            // '?' at position 9 compares '?' == '?' here and reads as *valid*. The oracle
+            // does the same — spvindecode compares `cd <> calcCD`, '?' <> '?' is false, so
+            // it emits no code 1. Rejecting the '?' sentinel would diverge from the oracle
+            // (the spec) and force an answer-key rebuild. Frozen in the parity corpus.
+            check_digit_valid = vb[8] as char == calc;
+            if !check_digit_valid && !is_vin_exception {
+                raw.insert(1);
+            }
         }
     }
 
