@@ -198,38 +198,46 @@ fn source_to_python<'py>(py: Python<'py>, source: &str) -> Bound<'py, PyString> 
     }
 }
 
-fn elem_to_dict<'py>(py: Python<'py>, e: &DecodedElement<'static>) -> PyResult<Bound<'py, PyDict>> {
+fn elem_to_dict<'py>(
+    py: Python<'py>,
+    keys: &BatchKeys<'py>,
+    e: &DecodedElement<'static>,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = element_template(py, e)?;
-    let val = if e.value.as_ref() == "Not Applicable" {
-        intern!(py, "Not Applicable").clone()
+    let dp = d.as_ptr();
+    let val = if e.value.as_bytes() == b"Not Applicable" {
+        keys.not_applicable.clone()
     } else {
         PyString::new(py, e.value.as_ref())
     };
-    d.set_item(intern!(py, "value"), val)?;
-    let attr_id = if e.attribute_id.as_ref() == "0" {
-        intern!(py, "0").clone()
+    ffi_set_item(py, dp, keys.value, val.as_ptr())?;
+    let attr_id = if e.attribute_id.as_bytes() == b"0" {
+        keys.zero_str.clone()
     } else {
         PyString::new(py, e.attribute_id.as_ref())
     };
-    d.set_item(intern!(py, "attribute_id"), attr_id)?;
+    ffi_set_item(py, dp, keys.attribute_id, attr_id.as_ptr())?;
     // Pattern is the common source and is already in the private template.
-    if e.source != "Pattern" {
-        d.set_item(
-            intern!(py, "source"),
-            source_to_python(py, e.source.as_ref()),
-        )?;
+    if e.source.as_bytes() != b"Pattern" {
+        let src = source_to_python(py, e.source.as_ref());
+        ffi_set_item(py, dp, keys.source, src.as_ptr())?;
     }
-    d.set_item(intern!(py, "pattern_id"), e.pattern_id)?;
-    d.set_item(intern!(py, "vin_schema_id"), e.vin_schema_id)?;
+    let pattern_id = e.pattern_id.into_pyobject(py)?;
+    ffi_set_item(py, dp, keys.pattern_id, pattern_id.as_ptr())?;
+    let vin_schema_id = e.vin_schema_id.into_pyobject(py)?;
+    ffi_set_item(py, dp, keys.vin_schema_id, vin_schema_id.as_ptr())?;
     let keys_str = if e.keys.is_empty() {
-        intern!(py, "").clone()
+        keys.empty_str.clone()
     } else {
         PyString::new(py, e.keys.as_ref())
     };
-    d.set_item(intern!(py, "keys"), keys_str)?;
-    d.set_item(intern!(py, "created_on"), e.created_on)?;
-    d.set_item(intern!(py, "wmi_id"), e.wmi_id)?;
-    d.set_item(intern!(py, "to_be_qced"), e.to_be_qced)?;
+    ffi_set_item(py, dp, keys.keys, keys_str.as_ptr())?;
+    let created_on = e.created_on.into_pyobject(py)?;
+    ffi_set_item(py, dp, keys.created_on, created_on.as_ptr())?;
+    let wmi_id = e.wmi_id.into_pyobject(py)?;
+    ffi_set_item(py, dp, keys.wmi_id, wmi_id.as_ptr())?;
+    let to_be_qced = PyBool::new(py, e.to_be_qced);
+    ffi_set_item(py, dp, keys.to_be_qced, to_be_qced.as_ptr())?;
     Ok(d)
 }
 
@@ -311,12 +319,23 @@ struct BatchKeys<'py> {
     corrected_vin: *mut ffi::PyObject,
     attributes: *mut ffi::PyObject,
     elements: *mut ffi::PyObject,
+    value: *mut ffi::PyObject,
+    attribute_id: *mut ffi::PyObject,
+    source: *mut ffi::PyObject,
+    pattern_id: *mut ffi::PyObject,
+    vin_schema_id: *mut ffi::PyObject,
+    keys: *mut ffi::PyObject,
+    created_on: *mut ffi::PyObject,
+    wmi_id: *mut ffi::PyObject,
+    to_be_qced: *mut ffi::PyObject,
     not_applicable: Bound<'py, PyString>,
+    zero_str: Bound<'py, PyString>,
+    empty_str: Bound<'py, PyString>,
     zero: Bound<'py, PyAny>,
 }
 
 /// GIL-independent handle holding one call's [`BatchKeys`] so streaming
-/// callbacks do not repeat 11 TLS `intern!` lookups per 64-row batch.
+/// callbacks do not repeat TLS `intern!` lookups per 64-row batch.
 struct OwnedBatchKeys {
     vin: Py<PyString>,
     wmi: Py<PyString>,
@@ -327,7 +346,18 @@ struct OwnedBatchKeys {
     corrected_vin: Py<PyString>,
     attributes: Py<PyString>,
     elements: Py<PyString>,
+    value: Py<PyString>,
+    attribute_id: Py<PyString>,
+    source: Py<PyString>,
+    pattern_id: Py<PyString>,
+    vin_schema_id: Py<PyString>,
+    keys: Py<PyString>,
+    created_on: Py<PyString>,
+    wmi_id: Py<PyString>,
+    to_be_qced: Py<PyString>,
     not_applicable: Py<PyString>,
+    zero_str: Py<PyString>,
+    empty_str: Py<PyString>,
     zero: Py<PyAny>,
 }
 
@@ -343,7 +373,18 @@ impl OwnedBatchKeys {
             corrected_vin: intern!(py, "corrected_vin").clone().unbind(),
             attributes: intern!(py, "attributes").clone().unbind(),
             elements: intern!(py, "elements").clone().unbind(),
+            value: intern!(py, "value").clone().unbind(),
+            attribute_id: intern!(py, "attribute_id").clone().unbind(),
+            source: intern!(py, "source").clone().unbind(),
+            pattern_id: intern!(py, "pattern_id").clone().unbind(),
+            vin_schema_id: intern!(py, "vin_schema_id").clone().unbind(),
+            keys: intern!(py, "keys").clone().unbind(),
+            created_on: intern!(py, "created_on").clone().unbind(),
+            wmi_id: intern!(py, "wmi_id").clone().unbind(),
+            to_be_qced: intern!(py, "to_be_qced").clone().unbind(),
             not_applicable: intern!(py, "Not Applicable").clone().unbind(),
+            zero_str: intern!(py, "0").clone().unbind(),
+            empty_str: intern!(py, "").clone().unbind(),
             zero: 0i32.into_pyobject(py)?.into_any().unbind(),
         })
     }
@@ -359,7 +400,18 @@ impl OwnedBatchKeys {
             corrected_vin: self.corrected_vin.as_ptr(),
             attributes: self.attributes.as_ptr(),
             elements: self.elements.as_ptr(),
+            value: self.value.as_ptr(),
+            attribute_id: self.attribute_id.as_ptr(),
+            source: self.source.as_ptr(),
+            pattern_id: self.pattern_id.as_ptr(),
+            vin_schema_id: self.vin_schema_id.as_ptr(),
+            keys: self.keys.as_ptr(),
+            created_on: self.created_on.as_ptr(),
+            wmi_id: self.wmi_id.as_ptr(),
+            to_be_qced: self.to_be_qced.as_ptr(),
             not_applicable: self.not_applicable.bind(py).clone(),
+            zero_str: self.zero_str.bind(py).clone(),
+            empty_str: self.empty_str.bind(py).clone(),
             zero: self.zero.bind(py).clone(),
         }
     }
@@ -377,7 +429,18 @@ impl<'py> BatchKeys<'py> {
             corrected_vin: intern!(py, "corrected_vin").as_ptr(),
             attributes: intern!(py, "attributes").as_ptr(),
             elements: intern!(py, "elements").as_ptr(),
+            value: intern!(py, "value").as_ptr(),
+            attribute_id: intern!(py, "attribute_id").as_ptr(),
+            source: intern!(py, "source").as_ptr(),
+            pattern_id: intern!(py, "pattern_id").as_ptr(),
+            vin_schema_id: intern!(py, "vin_schema_id").as_ptr(),
+            keys: intern!(py, "keys").as_ptr(),
+            created_on: intern!(py, "created_on").as_ptr(),
+            wmi_id: intern!(py, "wmi_id").as_ptr(),
+            to_be_qced: intern!(py, "to_be_qced").as_ptr(),
             not_applicable: intern!(py, "Not Applicable").clone(),
+            zero_str: intern!(py, "0").clone(),
+            empty_str: intern!(py, "").clone(),
             zero: 0i32.into_pyobject(py)?.into_any(),
         })
     }
@@ -458,7 +521,7 @@ fn result_to_dict<'py>(
         Vec::new()
     };
     for (i, e) in r.elements.iter().enumerate() {
-        let ed = memo.element(py, e)?;
+        let ed = memo.element(py, keys, e)?;
         if memo.on {
             elem_refs.push(ed.clone().unbind());
         }
@@ -595,8 +658,10 @@ fn flat_value<'py>(
 struct Shape {
     names: Vec<&'static str>,
     keys: Vec<Py<PyString>>,
-    /// The first dict's single values by position (`None` for a list).
-    values: Vec<Option<Py<PyString>>>,
+    /// The first dict's single values packed in `text` (`None` for a list),
+    /// compared in pure Rust without calling `_PyUnicode_AsUTF8AndSize`.
+    text: String,
+    values: Vec<Option<(usize, usize)>>,
     dict: Py<PyDict>,
 }
 
@@ -681,12 +746,12 @@ impl Memo {
                 match value {
                     ultravin::Flat::One(v) => {
                         let text = r.text(v);
-                        if let Some(first) = first {
-                            if first.bind(py).to_str().is_ok_and(|first| first == text) {
+                        if let Some(span) = first {
+                            if &shape.text[span.0..span.1] == text {
                                 continue;
                             }
                         }
-                        if text == "Not Applicable" {
+                        if text.as_bytes() == b"Not Applicable" {
                             ffi_set_item(
                                 py,
                                 dict.as_ptr(),
@@ -710,19 +775,22 @@ impl Memo {
         let dict = PyDict::new(py);
         let mut keys = Vec::with_capacity(attributes.len());
         let mut values = Vec::with_capacity(attributes.len());
+        let mut shape_text = String::with_capacity(attributes.len() * 12);
         for (name, value) in attributes {
             let key = flat_key(py, name);
             match value {
                 ultravin::Flat::One(v) => {
                     let text = r.text(v);
-                    let val = if text == "Not Applicable" {
+                    let val = if text.as_bytes() == b"Not Applicable" {
                         batch_keys.not_applicable.clone()
                     } else {
                         PyString::new(py, text)
                     };
                     ffi_set_item(py, dict.as_ptr(), key.as_ptr(), val.as_ptr())?;
                     keys.push(key.unbind());
-                    values.push(Some(val.unbind()));
+                    let start = shape_text.len();
+                    shape_text.push_str(text);
+                    values.push(Some((start, shape_text.len())));
                 }
                 ultravin::Flat::Many(vs) => {
                     let list = PyList::new(py, vs.iter().map(|v| r.text(v)))?;
@@ -737,6 +805,7 @@ impl Memo {
             slot.insert(Shape {
                 names: attributes.iter().map(|&(name, _)| name).collect(),
                 keys,
+                text: shape_text,
                 values,
                 dict: dict.clone().unbind(),
             });
@@ -749,10 +818,11 @@ impl Memo {
     fn element<'py>(
         &mut self,
         py: Python<'py>,
+        keys: &BatchKeys<'py>,
         e: &DecodedElement<'static>,
     ) -> PyResult<Bound<'py, PyDict>> {
         if !self.on {
-            return elem_to_dict(py, e);
+            return elem_to_dict(py, keys, e);
         }
         use std::hash::{Hash, Hasher};
         let mut hash = Fx::default();
@@ -767,11 +837,11 @@ impl Memo {
                 if same_element(element, e) {
                     dict.bind(py).copy()
                 } else {
-                    elem_to_dict(py, e)
+                    elem_to_dict(py, keys, e)
                 }
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let dict = elem_to_dict(py, e)?;
+                let dict = elem_to_dict(py, keys, e)?;
                 slot.insert((e.clone(), dict.clone().unbind()));
                 Ok(dict)
             }
@@ -829,7 +899,7 @@ impl PyVins {
             )));
         }
         let py = vins.py();
-        let push_str = |s: &Bound<'_, PyString>,
+        let push_str = |s: pyo3::Borrowed<'_, '_, PyString>,
                         bytes: &mut Vec<u8>,
                         offsets: &mut Vec<usize>,
                         py_vins: &mut Vec<Option<Py<PyString>>>|
@@ -842,7 +912,7 @@ impl PyVins {
                 let clean = text
                     .bytes()
                     .all(|b| b > 0x20 && b < 0x7F && !b.is_ascii_lowercase());
-                py_vins.push(clean.then(|| s.clone().unbind()));
+                py_vins.push(clean.then(|| s.to_owned().unbind()));
             }
             Ok(())
         };
@@ -863,7 +933,7 @@ impl PyVins {
                 let ptr = unsafe { ffi::PyList_GetItem(list_ptr, i as isize) };
                 let item = unsafe { pyo3::Borrowed::from_ptr(py, ptr) };
                 let s = item.cast::<PyString>()?;
-                push_str(&s.to_owned(), &mut bytes, &mut offsets, &mut py_vins)?;
+                push_str(s, &mut bytes, &mut offsets, &mut py_vins)?;
             }
             return Ok(Self {
                 bytes,
@@ -887,7 +957,7 @@ impl PyVins {
                 let ptr = unsafe { ffi::PyTuple_GetItem(tuple_ptr, i as isize) };
                 let item = unsafe { pyo3::Borrowed::from_ptr(py, ptr) };
                 let s = item.cast::<PyString>()?;
-                push_str(&s.to_owned(), &mut bytes, &mut offsets, &mut py_vins)?;
+                push_str(s, &mut bytes, &mut offsets, &mut py_vins)?;
             }
             return Ok(Self {
                 bytes,
@@ -908,7 +978,7 @@ impl PyVins {
         for item in iter {
             let item = item?;
             let s = item.cast::<PyString>()?;
-            push_str(s, &mut bytes, &mut offsets, &mut py_vins)?;
+            push_str(s.as_borrowed(), &mut bytes, &mut offsets, &mut py_vins)?;
         }
         Ok(Self {
             bytes,
