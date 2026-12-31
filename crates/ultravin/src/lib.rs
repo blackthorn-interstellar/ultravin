@@ -1749,6 +1749,8 @@ struct Pass<'a> {
     defaults: Option<(i32, usize)>,
     err: errors::ErrorState,
     corrections_appended: bool,
+    cached_score: Option<Score>,
+    cached_default_mask: Option<u64>,
 }
 
 /// Normalize raw decode input into the byte-safe VIN the engine works on.
@@ -3061,7 +3063,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
         };
         let max_err3 = if e12 { tables::errorcode_weight(12) } else { 0 };
         let best_so_far = if prune && floor >= max_err3 && db.correction_elements_unweighted() {
-            best_pass_with_score(&passes, db, caller_year)
+            best_pass_with_score(&mut passes, db, caller_year)
         } else {
             None
         };
@@ -3093,7 +3095,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             };
             let max_err4 = if e12 { tables::errorcode_weight(12) } else { 0 };
             let best_so_far = if prune && floor >= max_err4 && db.correction_elements_unweighted() {
-                best_pass_with_score(&passes, db, caller_year)
+                best_pass_with_score(&mut passes, db, caller_year)
             } else {
                 None
             };
@@ -3118,7 +3120,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
         }
     }
 
-    let best_id = best_pass(&passes, db, caller_year);
+    let best_id = best_pass(&mut passes, db, caller_year);
     let best_index = passes
         .iter()
         .position(|pass| pass.id == best_id)
@@ -3133,7 +3135,9 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
     // Which defaults apply is fixed by the items before QC filtering.
     let defaults = best.defaults.map(|(vehicle_type, at)| Defaults {
         vehicle_type,
-        mask: decode::default_mask(db, vehicle_type, &items[..at]),
+        mask: best
+            .cached_default_mask
+            .unwrap_or_else(|| decode::default_mask(db, vehicle_type, &items[..at])),
         at: at - items[..at].iter().filter(|it| it.to_be_qced).count(),
     });
     if !best.corrections_appended {
@@ -3222,6 +3226,7 @@ fn run_pass<'a>(
         workspace.put_items(core.items);
         return None;
     }
+    let mut pre_score: Option<(i32, i32, Option<i32>, u64)> = None;
     if let Some((best_id, best_score)) = best_so_far {
         let max_possible_err = if error12 {
             tables::errorcode_weight(12)
@@ -3229,7 +3234,7 @@ fn run_pass<'a>(
             0
         };
         if best_score.0 >= max_possible_err {
-            let (ew, pat, my) = score_core(
+            let (ew, pat, my, dmask) = score_core(
                 &core.items,
                 core.defaults.map(|vt| (vt, core.items.len())),
                 db,
@@ -3240,6 +3245,7 @@ fn run_pass<'a>(
                 workspace.put_items(core.items);
                 return None;
             }
+            pre_score = Some((ew, pat, my, dmask));
         }
     }
     let err = errors::compute_errors_with_context(
@@ -3264,6 +3270,13 @@ fn run_pass<'a>(
         append_corrections(db, &mut items, &err, descriptor);
         true
     };
+    let (cached_score, cached_default_mask) = match pre_score {
+        Some((ew, pat, my, dmask)) if !corrections_appended => {
+            let err_value: i32 = err.codes.iter().map(|c| tables::errorcode_weight(*c)).sum();
+            (Some((err_value, ew, pat, my)), defaults.map(|_| dmask))
+        }
+        _ => (None, None),
+    };
 
     Some(Pass {
         id,
@@ -3272,6 +3285,8 @@ fn run_pass<'a>(
         defaults,
         err,
         corrections_appended,
+        cached_score,
+        cached_default_mask,
     })
 }
 
@@ -3284,23 +3299,46 @@ fn cmp_score(ida: i32, sa: Score, idb: i32, sb: Score) -> std::cmp::Ordering {
 }
 
 fn best_pass_with_score(
-    passes: &[Pass],
+    passes: &mut [Pass],
     db: &Db,
     caller_year: Option<i32>,
 ) -> Option<(i32, Score)> {
-    passes
-        .iter()
-        .map(|p| (p.id, score(p, db, caller_year)))
-        .max_by(|&(ida, sa), &(idb, sb)| cmp_score(ida, sa, idb, sb))
+    let mut best: Option<(i32, Score)> = None;
+    for pass in passes.iter_mut() {
+        let s = match pass.cached_score {
+            Some(cached) => cached,
+            None => {
+                let err_value: i32 = pass
+                    .err
+                    .codes
+                    .iter()
+                    .map(|c| tables::errorcode_weight(*c))
+                    .sum();
+                let (ew, pat, my, dmask) = score_core(&pass.items, pass.defaults, db, caller_year);
+                let s = (err_value, ew, pat, my);
+                pass.cached_score = Some(s);
+                if pass.defaults.is_some() {
+                    pass.cached_default_mask = Some(dmask);
+                }
+                s
+            }
+        };
+        if best
+            .is_none_or(|(bid, bs)| cmp_score(pass.id, s, bid, bs) == std::cmp::Ordering::Greater)
+        {
+            best = Some((pass.id, s));
+        }
+    }
+    best
 }
 
 /// Pick the best pass by the `x` scoring table: ErrorValue desc, ElementsWeight
 /// desc, Patterns desc, ModelYear desc (NULLs last), then lowest pass id.
-fn best_pass(passes: &[Pass], db: &Db, caller_year: Option<i32>) -> i32 {
+fn best_pass(passes: &mut [Pass], db: &Db, caller_year: Option<i32>) -> i32 {
     if let [pass] = passes {
         return pass.id;
     }
-    // Score each candidate once, without allocating a collection of scores.
+    // Score each candidate once, caching both score and default mask.
     best_pass_with_score(passes, db, caller_year)
         .map(|(id, _)| id)
         .unwrap_or(0)
@@ -3314,59 +3352,60 @@ fn score_core(
     defaults: Option<(i32, usize)>,
     db: &Db,
     caller_year: Option<i32>,
-) -> (i32, i32, Option<i32>) {
+) -> (i32, i32, Option<i32>, u64) {
+    let weights = db.element_weights();
     let mut weighted = hash::ElementSet::default();
-    let item_weight: i32 = items
-        .iter()
-        .filter(|it| !it.value.is_empty() && weighted.insert(it.element_id))
-        .filter_map(|it| db.element_by_id(it.element_id))
-        .map(|e| e.weight.to_native())
-        .filter(|w| *w != tables::NULL_I32)
-        .sum();
+    let mut item_weight = 0i32;
+    let mut patterns = 0i32;
+    let mut seen_year = false;
+    let mut model_year = None;
+    for it in items {
+        let id = it.element_id;
+        let val = it.value.as_ref();
+        if !val.is_empty() && weighted.insert(id) {
+            if let Some(&w) = weights.get(id as usize) {
+                item_weight += w;
+            }
+        }
+        let src = it.source.as_ref();
+        if (simd::eq_bytes_7(src, b"Pattern")
+            || simd::eq_bytes_15(src, b"Formula Pattern")
+            || simd::eq_bytes_18(src, b"EngineModelPattern"))
+            && !val.is_empty()
+            && !simd::eq_bytes_14(val, b"Not Applicable")
+        {
+            patterns += 1;
+        }
+        if !seen_year && id == 29 {
+            seen_year = true;
+            model_year = val
+                .parse::<i32>()
+                .ok()
+                .map(|y| y + if caller_year == Some(y) { 10000 } else { 0 });
+        }
+    }
     // Deferred defaults: each applying row has a non-empty value and an element
     // no item shares, so it adds exactly its element's weight.
-    let default_weight: i32 = defaults.map_or(0, |(vehicle_type, at)| {
-        let mask = decode::default_mask(db, vehicle_type, &items[..at]);
-        db.default_templates_for(vehicle_type)
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| mask >> i & 1 != 0)
-            .map(|(_, dv)| dv.weight)
-            .sum()
-    });
-    let elements_weight = item_weight + default_weight;
-
-    let patterns = items
-        .iter()
-        .filter(|it| {
-            let src = it.source.as_ref();
-            (simd::eq_bytes_7(src, b"Pattern")
-                || simd::eq_bytes_15(src, b"Formula Pattern")
-                || simd::eq_bytes_18(src, b"EngineModelPattern"))
-                && !it.value.is_empty()
-                && !simd::eq_bytes_14(&it.value, b"Not Applicable")
-        })
-        .count() as i32;
-
-    let model_year = items
-        .iter()
-        .find(|it| it.element_id == 29)
-        .and_then(|it| it.value.parse::<i32>().ok())
-        .map(|y| y + if caller_year == Some(y) { 10000 } else { 0 });
-
-    (elements_weight, patterns, model_year)
-}
-
-fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
-    let error_value: i32 = pass
-        .err
-        .codes
-        .iter()
-        .map(|c| tables::errorcode_weight(*c))
-        .sum();
-    let (elements_weight, patterns, model_year) =
-        score_core(&pass.items, pass.defaults, db, caller_year);
-    (error_value, elements_weight, patterns, model_year)
+    let (default_weight, default_mask) = match defaults {
+        Some((vehicle_type, at)) => {
+            let mask = decode::default_mask(db, vehicle_type, &items[..at]);
+            let w: i32 = db
+                .default_templates_for(vehicle_type)
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask >> i & 1 != 0)
+                .map(|(_, dv)| dv.weight)
+                .sum();
+            (w, mask)
+        }
+        None => (0, 0),
+    };
+    (
+        item_weight + default_weight,
+        patterns,
+        model_year,
+        default_mask,
+    )
 }
 
 /// DESC ordering with NULLs last: `Some` always beats `None`.

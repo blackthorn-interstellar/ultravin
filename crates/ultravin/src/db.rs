@@ -155,6 +155,8 @@ pub struct Db {
     /// True iff all correction elements (142,143,144,156,191,196) have NULL weight,
     /// letting losing passes skip building correction items.
     correction_elements_unweighted: OnceLock<bool>,
+    /// Dense `element_id -> scoring weight` (0 when missing or NULL_I32).
+    element_weights: OnceLock<Box<[i32]>>,
     /// 3-byte prefixes of 17-byte `vinexception` rows with `checkdigit = true`,
     /// letting the result cache skip `vinexception_checkdigit` for other WMIs.
     vinexception_prefixes: OnceLock<crate::hash::IntSet<[u8; 3]>>,
@@ -377,6 +379,7 @@ impl Db {
             vinexception_filter: OnceLock::new(),
             descriptor_years: OnceLock::new(),
             correction_elements_unweighted: OnceLock::new(),
+            element_weights: OnceLock::new(),
             vinexception_prefixes: OnceLock::new(),
             make_texts: OnceLock::new(),
             conversion_sources: OnceLock::new(),
@@ -1165,6 +1168,29 @@ impl Db {
                 self.element_by_id(id)
                     .is_none_or(|e| e.weight.to_native() == crate::tables::NULL_I32)
             })
+        })
+    }
+
+    /// Dense `element_id -> scoring weight` table (0 when absent or NULL).
+    #[inline]
+    pub(crate) fn element_weights(&self) -> &[i32] {
+        self.element_weights.get_or_init(|| {
+            let elems = self.elements();
+            let max_id = elems
+                .iter()
+                .map(|e| e.id.to_native())
+                .filter(|&id| id >= 0)
+                .max()
+                .unwrap_or(0) as usize;
+            let mut weights = vec![0i32; max_id + 1].into_boxed_slice();
+            for e in elems {
+                let id = e.id.to_native();
+                let w = e.weight.to_native();
+                if id >= 0 && w != crate::tables::NULL_I32 {
+                    weights[id as usize] = w;
+                }
+            }
+            weights
         })
     }
 
