@@ -1174,7 +1174,7 @@ pub(crate) unsafe fn copy_short_nonoverlapping(src: *const u8, dst: *mut u8, len
 /// `vlen > 0`, `count > 0`, `src` must be readable for `vlen` bytes, `dst`
 /// must be writable for `vlen * count` bytes, and the regions must not overlap.
 #[cfg(any(test, feature = "arrow"))]
-#[inline]
+#[inline(never)]
 pub(crate) unsafe fn fill_repeated_bytes_raw(
     dst: *mut u8,
     src: *const u8,
@@ -1209,13 +1209,20 @@ pub(crate) unsafe fn fill_repeated_bytes_raw(
             written += vlen;
         }
         let tile_len = *TILE_LEN.get_unchecked(vlen) as usize;
-        let limit = if full <= 512 { full } else { 256 + 16 };
         let mut pos = 0;
+        let step4 = tile_len * 4;
         #[cfg(target_arch = "aarch64")]
         {
             use std::arch::aarch64::*;
             let tile = vld1q_u8(buf_ptr);
-            while pos + 16 <= limit && pos + 16 <= full {
+            while pos + tile_len * 3 + 16 <= full {
+                vst1q_u8(dst.add(pos), tile);
+                vst1q_u8(dst.add(pos + tile_len), tile);
+                vst1q_u8(dst.add(pos + tile_len * 2), tile);
+                vst1q_u8(dst.add(pos + tile_len * 3), tile);
+                pos += step4;
+            }
+            while pos + 16 <= full {
                 vst1q_u8(dst.add(pos), tile);
                 pos += tile_len;
             }
@@ -1224,23 +1231,97 @@ pub(crate) unsafe fn fill_repeated_bytes_raw(
         {
             use std::arch::x86_64::*;
             let tile = _mm_loadu_si128(buf_ptr.cast());
-            while pos + 16 <= limit && pos + 16 <= full {
+            while pos + tile_len * 3 + 16 <= full {
+                _mm_storeu_si128(dst.add(pos).cast(), tile);
+                _mm_storeu_si128(dst.add(pos + tile_len).cast(), tile);
+                _mm_storeu_si128(dst.add(pos + tile_len * 2).cast(), tile);
+                _mm_storeu_si128(dst.add(pos + tile_len * 3).cast(), tile);
+                pos += step4;
+            }
+            while pos + 16 <= full {
                 _mm_storeu_si128(dst.add(pos).cast(), tile);
                 pos += tile_len;
             }
         }
-        if full <= 512 {
-            let tail = full - pos;
-            if tail != 0 {
-                copy_short_nonoverlapping(buf_ptr, dst.add(pos), tail);
-            }
-            return;
+        let tail = full - pos;
+        if tail != 0 {
+            copy_short_nonoverlapping(buf_ptr, dst.add(pos), tail);
         }
-        let mut copied = pos;
-        while copied < full {
-            let chunk = copied.min(full - copied);
-            std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
-            copied += chunk;
+        return;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if vlen <= 64 {
+        let mut p = dst;
+        let tail_off = vlen - 16;
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            if vlen <= 32 {
+                let v0 = vld1q_u8(src);
+                let v1 = vld1q_u8(src.add(tail_off));
+                for _ in 0..count {
+                    vst1q_u8(p, v0);
+                    vst1q_u8(p.add(tail_off), v1);
+                    p = p.add(vlen);
+                }
+            } else if vlen <= 48 {
+                let v0 = vld1q_u8(src);
+                let v1 = vld1q_u8(src.add(16));
+                let v2 = vld1q_u8(src.add(tail_off));
+                for _ in 0..count {
+                    vst1q_u8(p, v0);
+                    vst1q_u8(p.add(16), v1);
+                    vst1q_u8(p.add(tail_off), v2);
+                    p = p.add(vlen);
+                }
+            } else {
+                let v0 = vld1q_u8(src);
+                let v1 = vld1q_u8(src.add(16));
+                let v2 = vld1q_u8(src.add(32));
+                let v3 = vld1q_u8(src.add(tail_off));
+                for _ in 0..count {
+                    vst1q_u8(p, v0);
+                    vst1q_u8(p.add(16), v1);
+                    vst1q_u8(p.add(32), v2);
+                    vst1q_u8(p.add(tail_off), v3);
+                    p = p.add(vlen);
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::*;
+            if vlen <= 32 {
+                let v0 = _mm_loadu_si128(src.cast());
+                let v1 = _mm_loadu_si128(src.add(tail_off).cast());
+                for _ in 0..count {
+                    _mm_storeu_si128(p.cast(), v0);
+                    _mm_storeu_si128(p.add(tail_off).cast(), v1);
+                    p = p.add(vlen);
+                }
+            } else if vlen <= 48 {
+                let v0 = _mm_loadu_si128(src.cast());
+                let v1 = _mm_loadu_si128(src.add(16).cast());
+                let v2 = _mm_loadu_si128(src.add(tail_off).cast());
+                for _ in 0..count {
+                    _mm_storeu_si128(p.cast(), v0);
+                    _mm_storeu_si128(p.add(16).cast(), v1);
+                    _mm_storeu_si128(p.add(tail_off).cast(), v2);
+                    p = p.add(vlen);
+                }
+            } else {
+                let v0 = _mm_loadu_si128(src.cast());
+                let v1 = _mm_loadu_si128(src.add(16).cast());
+                let v2 = _mm_loadu_si128(src.add(32).cast());
+                let v3 = _mm_loadu_si128(src.add(tail_off).cast());
+                for _ in 0..count {
+                    _mm_storeu_si128(p.cast(), v0);
+                    _mm_storeu_si128(p.add(16).cast(), v1);
+                    _mm_storeu_si128(p.add(32).cast(), v2);
+                    _mm_storeu_si128(p.add(tail_off).cast(), v3);
+                    p = p.add(vlen);
+                }
+            }
         }
         return;
     }
@@ -1487,9 +1568,9 @@ mod tests {
 
     #[test]
     fn fill_repeated_bytes_matches_scalar_with_guard_bytes() {
-        let src: Vec<u8> = (0u8..32u8).map(|i| b'A' + (i % 26)).collect();
-        for vlen in [1, 2, 3, 4, 5, 7, 8, 9, 11, 15, 16, 17, 23] {
-            for count in [1, 2, 3, 7, 15, 16, 17, 32, 80, 300] {
+        let src: Vec<u8> = (0u8..80u8).map(|i| b'A' + (i % 26)).collect();
+        for vlen in 1..=80 {
+            for count in [1, 2, 3, 17, 64, 100] {
                 let full = vlen * count;
                 let mut actual = vec![0xAAu8; full + 32];
                 let mut expected = vec![0xAAu8; full + 32];
