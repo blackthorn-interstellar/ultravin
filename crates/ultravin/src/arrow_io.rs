@@ -528,6 +528,29 @@ impl RawStringColumn {
         }
     }
 
+    fn constant_value(&self) -> Option<&str> {
+        if self.nulls.is_some() || self.len == 0 {
+            return None;
+        }
+        let first_len = self.offsets[1] as usize;
+        if self.values.len() != first_len.checked_mul(self.len)? {
+            return None;
+        }
+        if self.len > 1 && (self.offsets[2] - self.offsets[1]) as usize != first_len {
+            return None;
+        }
+        let first = &self.values[..first_len];
+        for i in 1..self.len {
+            let lo = self.offsets[i] as usize;
+            let hi = self.offsets[i + 1] as usize;
+            if hi - lo != first_len || &self.values[lo..hi] != first {
+                return None;
+            }
+        }
+        // SAFETY: `RawStringColumn` only appends valid `&str` bytes.
+        Some(unsafe { std::str::from_utf8_unchecked(first) })
+    }
+
     #[cfg(any(test, feature = "parquet"))]
     fn finish(&mut self) -> arrow_array::StringArray {
         let len = std::mem::take(&mut self.len);
@@ -593,6 +616,13 @@ impl ArrowColumn {
 
     fn is_all_null(&self) -> bool {
         matches!(self, Self::Empty { .. })
+    }
+
+    fn constant_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(v) => v.constant_value(),
+            _ => None,
+        }
     }
 
     #[cfg(feature = "parquet")]
@@ -1127,6 +1157,13 @@ impl Runs {
         }
         let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let mut null_templates: Option<NullTemplates> = None;
+        let mut const_str_owners: [(&str, usize); 32] = [("", 0); 32];
+        let mut const_str_len = 0usize;
+        let mut const_i64_owners: [(u64, usize); 16] = [(0, 0); 16];
+        let mut const_i64_len = 0usize;
+        let mut const_f64_owners: [(u64, usize); 16] = [(0, 0); 16];
+        let mut const_f64_len = 0usize;
+        let mut const_followers: Vec<(usize, usize)> = Vec::new();
         let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
         let mut active: Vec<(usize, Space)> = Vec::with_capacity(columns.len());
         for (ci, column) in columns.iter().enumerate() {
@@ -1138,9 +1175,63 @@ impl Runs {
                     column.data_type()
                 };
                 out[ci] = Some(templates.array(dt));
-            } else {
-                active.push((ci, self.space(column, &counts, dictionary)));
+                continue;
             }
+            if !dictionary {
+                match column.data_type() {
+                    DataType::Utf8 => {
+                        if let Some(val) = constant_string_value(column.as_string::<i32>()) {
+                            if let Some(&(_, owner)) = const_str_owners[..const_str_len]
+                                .iter()
+                                .find(|&&(v, _)| v == val)
+                            {
+                                const_followers.push((ci, owner));
+                                continue;
+                            }
+                            if const_str_len < const_str_owners.len() {
+                                const_str_owners[const_str_len] = (val, ci);
+                                const_str_len += 1;
+                            }
+                        }
+                    }
+                    DataType::Int64 => {
+                        if let Some(bits) = constant_i64_bits(
+                            column.as_primitive::<arrow_array::types::Int64Type>(),
+                        ) {
+                            if let Some(&(_, owner)) = const_i64_owners[..const_i64_len]
+                                .iter()
+                                .find(|&&(b, _)| b == bits)
+                            {
+                                const_followers.push((ci, owner));
+                                continue;
+                            }
+                            if const_i64_len < const_i64_owners.len() {
+                                const_i64_owners[const_i64_len] = (bits, ci);
+                                const_i64_len += 1;
+                            }
+                        }
+                    }
+                    DataType::Float64 => {
+                        if let Some(bits) = constant_f64_bits(
+                            column.as_primitive::<arrow_array::types::Float64Type>(),
+                        ) {
+                            if let Some(&(_, owner)) = const_f64_owners[..const_f64_len]
+                                .iter()
+                                .find(|&&(b, _)| b == bits)
+                            {
+                                const_followers.push((ci, owner));
+                                continue;
+                            }
+                            if const_f64_len < const_f64_owners.len() {
+                                const_f64_owners[const_f64_len] = (bits, ci);
+                                const_f64_len += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            active.push((ci, self.space(column, &counts, dictionary)));
         }
         if !active.is_empty() {
             // Schedule widest string columns first so heavy columns never sit
@@ -1155,6 +1246,10 @@ impl Runs {
             for (ci, array) in filled {
                 out[ci] = Some(array);
             }
+        }
+        for (follower, owner) in const_followers {
+            let shared = Arc::clone(out[owner].as_ref().expect("constant owner was gathered"));
+            out[follower] = Some(shared);
         }
         out.into_iter()
             .map(|col| col.expect("every column is gathered"))
@@ -1562,6 +1657,89 @@ impl Runs {
     }
 }
 
+fn constant_string_value(column: &arrow_array::StringArray) -> Option<&str> {
+    if column.null_count() > 0 || column.is_empty() {
+        return None;
+    }
+    let offsets = column.value_offsets();
+    let len = column.len();
+    let first_lo = offsets[0] as usize;
+    let first_hi = offsets[1] as usize;
+    let first_len = first_hi - first_lo;
+    let source = column.values().as_slice();
+    let total_span = (offsets[len] - offsets[0]) as usize;
+    if total_span != first_len.checked_mul(len)? {
+        return None;
+    }
+    if len > 1 && (offsets[2] - offsets[1]) as usize != first_len {
+        return None;
+    }
+    let first = &source[first_lo..first_hi];
+    for i in 1..len {
+        let lo = offsets[i] as usize;
+        let hi = offsets[i + 1] as usize;
+        if hi - lo != first_len || &source[lo..hi] != first {
+            return None;
+        }
+    }
+    // SAFETY: `StringArray` values are valid UTF-8.
+    Some(unsafe { std::str::from_utf8_unchecked(first) })
+}
+
+fn constant_i64_bits(column: &arrow_array::Int64Array) -> Option<u64> {
+    if column.null_count() > 0 || column.is_empty() {
+        return None;
+    }
+    let values = column.values();
+    let first = values[0];
+    if values[1..].iter().all(|&v| v == first) {
+        Some(first as u64)
+    } else {
+        None
+    }
+}
+
+fn constant_f64_bits(column: &arrow_array::Float64Array) -> Option<u64> {
+    if column.null_count() > 0 || column.is_empty() {
+        return None;
+    }
+    let values = column.values();
+    let first = values[0].to_bits();
+    if values[1..].iter().all(|&v| v.to_bits() == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn build_constant_string_array(val: &str, total_rows: usize, dictionary: bool) -> ArrayRef {
+    if dictionary {
+        let values: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![val]));
+        let keys = Int32Array::from(vec![0i32; total_rows]);
+        // SAFETY: every key is 0 and `values` has length 1.
+        return Arc::new(unsafe {
+            arrow_array::DictionaryArray::<arrow_array::types::Int32Type>::new_unchecked(
+                keys, values,
+            )
+        });
+    }
+    let bytes = val.as_bytes();
+    let mut values = Vec::with_capacity(bytes.len().saturating_mul(total_rows));
+    let mut ends = Vec::with_capacity(total_rows + 1);
+    ends.push(0);
+    fill_repeated_bytes(&mut values, bytes, total_rows);
+    fill_linear_offsets(&mut ends, 0, bytes.len() as i32, total_rows);
+    // SAFETY: every row holds a copy of `val`, valid UTF-8, and `ends` marks
+    // each copy's exact end.
+    Arc::new(unsafe {
+        arrow_array::StringArray::new_unchecked(
+            arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
+            values.into(),
+            None,
+        )
+    })
+}
+
 /// Set `count` bits starting at `bit` in a little-endian Arrow validity bitmap.
 ///
 /// # Safety
@@ -1899,6 +2077,7 @@ fn decode_rows(
         return Ok(((model_year, columns), clean));
     }
     let mut null_templates: Option<NullTemplates> = None;
+    let mut const_str_arrays = HashMap::<String, ArrayRef, crate::hash::FxBuildHasher>::default();
     let mut out: Vec<Option<ArrayRef>> = vec![None; metas.len()];
     let mut active_cols: Vec<(usize, &IdMeta)> = Vec::new();
     for (ci, meta) in metas.iter().enumerate() {
@@ -1906,6 +2085,25 @@ fn decode_rows(
             let dt = projected_data_type(meta.dtype, dictionary);
             let templates = null_templates.get_or_insert_with(|| NullTemplates::new(total_rows));
             out[ci] = Some(templates.array(&dt));
+        } else if !dictionary && meta.dtype == IdsDType::Str {
+            let constant = chunks[0].columns[ci].constant_str().filter(|first| {
+                chunks[1..]
+                    .iter()
+                    .all(|c| c.columns[ci].constant_str() == Some(*first))
+            });
+            if let Some(val) = constant {
+                let arr = match const_str_arrays.get(val) {
+                    Some(shared) => Arc::clone(shared),
+                    None => {
+                        let built = build_constant_string_array(val, total_rows, dictionary);
+                        const_str_arrays.insert(val.to_owned(), Arc::clone(&built));
+                        built
+                    }
+                };
+                out[ci] = Some(arr);
+            } else {
+                active_cols.push((ci, meta));
+            }
         } else {
             active_cols.push((ci, meta));
         }
@@ -2960,6 +3158,103 @@ mod tests {
                 } else {
                     assert_eq!(da.as_ref(), fa.as_ref(), "column {}", df.name());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_columns_share_arrays_in_gather_and_decode_rows() {
+        if !loaded() {
+            return;
+        }
+        let distinct = 2_048usize;
+        let vins: Vec<String> = (0..distinct)
+            .map(|i| format!("1HGBH41JXMN{:06}", i))
+            .collect();
+        let specs: Vec<ColumnSpec> = all_columns().iter().map(|m| ColumnSpec::Id(m.id)).collect();
+        for dictionary in [false, true] {
+            // Repeating path (`Runs::gather`).
+            let rep_vins: Vec<Option<&str>> = (0..4_096).map(|_| Some(HONDA)).collect();
+            let rep_batch = batch(vec![utf8("vin", &rep_vins)]);
+            let rep_dec = ArrowDecoder::new_at(
+                &rep_batch.schema(),
+                &ArrowOpts {
+                    columns: specs.clone(),
+                    dictionary,
+                    ..Default::default()
+                },
+                NOW,
+            )
+            .expect("rep decoder");
+            let rep_out = rep_dec.decode_batch(&rep_batch).expect("rep decode");
+            // Verify constant string columns with identical values share one Arc.
+            let mut seen = HashMap::<String, ArrayRef>::new();
+            let mut shared_count = 0usize;
+            for ci in 2..rep_out.num_columns() {
+                let col = rep_out.column(ci);
+                col.to_data().validate_full().expect("valid gathered array");
+                if !dictionary && col.data_type() == &DataType::Utf8 && col.null_count() == 0 {
+                    let s = col.as_string::<i32>();
+                    if constant_string_value(s).is_some() {
+                        let key = s.value(0).to_owned();
+                        if let Some(prev) = seen.get(&key) {
+                            assert!(
+                                Arc::ptr_eq(prev, col),
+                                "constant column {} did not share ArrayRef",
+                                rep_out.schema().field(ci).name()
+                            );
+                            shared_count += 1;
+                        } else {
+                            seen.insert(key, Arc::clone(col));
+                        }
+                    }
+                }
+            }
+            if !dictionary {
+                assert!(shared_count > 0, "expected shared constant columns");
+            }
+
+            // Unsorted unique path (`decode_rows`).
+            let uniq_vins: Vec<Option<&str>> = vins.iter().map(|v| Some(v.as_str())).collect();
+            let uniq_batch = batch(vec![utf8("vin", &uniq_vins)]);
+            let uniq_dec = ArrowDecoder::new_at(
+                &uniq_batch.schema(),
+                &ArrowOpts {
+                    columns: specs.clone(),
+                    dictionary,
+                    ..Default::default()
+                },
+                NOW,
+            )
+            .expect("uniq decoder");
+            let uniq_out = uniq_dec.decode_batch(&uniq_batch).expect("uniq decode");
+            let mut seen_uniq = HashMap::<String, ArrayRef>::new();
+            let mut shared_uniq = 0usize;
+            for ci in 2..uniq_out.num_columns() {
+                let col = uniq_out.column(ci);
+                col.to_data().validate_full().expect("valid unique array");
+                if !dictionary && col.data_type() == &DataType::Utf8 && col.null_count() == 0 {
+                    let s = col.as_string::<i32>();
+                    if constant_string_value(s).is_some() {
+                        let key = s.value(0).to_owned();
+                        if let Some(prev) = seen_uniq.get(&key) {
+                            assert!(
+                                Arc::ptr_eq(prev, col),
+                                "unique constant column {} did not share ArrayRef",
+                                uniq_out.schema().field(ci).name()
+                            );
+                            shared_uniq += 1;
+                        } else {
+                            seen_uniq.insert(key, Arc::clone(col));
+                        }
+                    }
+                }
+            }
+            if !dictionary {
+                assert!(
+                    shared_uniq > 0,
+                    "expected shared constant columns in decode_rows"
+                );
             }
         }
     }
