@@ -735,6 +735,7 @@ fn errorcode<'a>(
     vin: &str,
     var_wmi: &str,
     model_year: Option<i32>,
+    precomputed_used: Option<[bool; 8]>,
     matched_keys: impl Iterator<Item = &'a str>,
 ) -> ErrorCodeOut {
     let vin_ascii = vin.is_ascii();
@@ -874,16 +875,16 @@ fn errorcode<'a>(
     // E6 only asks whether the VIN's own character is present at six positions.
     // Keep those membership answers, rather than allocating a set containing
     // every possible character from every matched key.
-    let used = if vin_ascii {
-        used_key_positions(vbytes, matched_keys)
-    } else {
-        used_key_positions(
+    let used = match precomputed_used {
+        Some(used) => used,
+        None if vin_ascii => used_key_positions(vbytes, matched_keys),
+        None => used_key_positions(
             vin_chars_opt
                 .as_ref()
                 .expect("initialized for non-ASCII")
                 .as_slice(),
             matched_keys,
-        )
+        ),
     };
     let ubound = 11.min(vlen);
     let unused = UNUSED_CHECKED
@@ -1005,6 +1006,79 @@ impl VinSeq for [char] {
     }
 }
 
+/// Build the bitmask of E6 positions (`4..=8, 11`) present in a VIN of `len`.
+#[inline]
+fn init_used_remaining(len: usize) -> u8 {
+    let mut remaining = 0u8;
+    for i in [0, 1, 2, 3, 4, 7] {
+        if i + 3 < len {
+            remaining |= 1 << i;
+        }
+    }
+    remaining
+}
+
+/// Update E6 position coverage for one matched key against `vin`.
+#[inline]
+fn update_used_key(
+    vin: &(impl VinSeq + ?Sized),
+    key: &str,
+    used: &mut [bool; 8],
+    remaining: &mut u8,
+) {
+    // A key cannot cover more positions than its byte length. In
+    // particular, common five-position keys cannot fill VIN position 11.
+    if key.len() <= remaining.trailing_zeros() as usize {
+        return;
+    }
+    let bytes = key.as_bytes();
+    if bytes.iter().all(|&b| b.is_ascii() && b != b'[') {
+        // One byte per index: visit only the positions still open.
+        let mut todo = *remaining;
+        while todo != 0 {
+            let i = todo.trailing_zeros() as usize;
+            todo &= todo - 1;
+            if bytes
+                .get(i)
+                .is_some_and(|&b| literal_allows(char::from(b), vin.char_at(i + 3)))
+            {
+                used[i] = true;
+                *remaining &= !(1 << i);
+            }
+        }
+    } else {
+        // Walk the key as `fValidCharsInKey` does: index `i` covers VIN
+        // position `i + 4`, a `[...]` group (closed by its first `]`) is
+        // one index, and an unclosed group ends the key.
+        let mut rest = key;
+        let mut i = 0;
+        while u32::from(*remaining) >> i != 0 {
+            let Some(s) = rest.chars().next() else { break };
+            let wanted = *remaining >> i & 1 != 0;
+            let allowed = if s == '[' {
+                let Some(end) = rest.find(']') else { break };
+                let body = &rest[1..end];
+                rest = &rest[end + 1..];
+                wanted && class_allows(body, vin.char_at(i + 3))
+            } else {
+                rest = &rest[s.len_utf8()..];
+                wanted && literal_allows(s, vin.char_at(i + 3))
+            };
+            if allowed {
+                used[i] = true;
+                *remaining &= !(1 << i);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Update E6 key-position coverage for one matched key against an ASCII VIN.
+#[inline]
+fn update_used_key_ascii(vbytes: &[u8], key: &str, used: &mut [bool; 8], remaining: &mut u8) {
+    update_used_key(vbytes, key, used, remaining);
+}
+
 /// E6 examines VIN positions 4..8 and 11. Stop visiting pattern rows once
 /// all of those positions present in this VIN have a matching character.
 fn used_key_positions<'a>(
@@ -1022,51 +1096,7 @@ fn used_key_positions<'a>(
         return used;
     }
     for key in matched_keys {
-        // A key cannot cover more positions than its byte length. In
-        // particular, common five-position keys cannot fill VIN position 11.
-        if key.len() <= remaining.trailing_zeros() as usize {
-            continue;
-        }
-        let bytes = key.as_bytes();
-        if bytes.iter().all(|&b| b.is_ascii() && b != b'[') {
-            // One byte per index: visit only the positions still open.
-            let mut todo = remaining;
-            while todo != 0 {
-                let i = todo.trailing_zeros() as usize;
-                todo &= todo - 1;
-                if bytes
-                    .get(i)
-                    .is_some_and(|&b| literal_allows(char::from(b), vin.char_at(i + 3)))
-                {
-                    used[i] = true;
-                    remaining &= !(1 << i);
-                }
-            }
-        } else {
-            // Walk the key as `fValidCharsInKey` does: index `i` covers VIN
-            // position `i + 4`, a `[...]` group (closed by its first `]`) is
-            // one index, and an unclosed group ends the key.
-            let mut rest = key;
-            let mut i = 0;
-            while u32::from(remaining) >> i != 0 {
-                let Some(s) = rest.chars().next() else { break };
-                let wanted = remaining >> i & 1 != 0;
-                let allowed = if s == '[' {
-                    let Some(end) = rest.find(']') else { break };
-                    let body = &rest[1..end];
-                    rest = &rest[end + 1..];
-                    wanted && class_allows(body, vin.char_at(i + 3))
-                } else {
-                    rest = &rest[s.len_utf8()..];
-                    wanted && literal_allows(s, vin.char_at(i + 3))
-                };
-                if allowed {
-                    used[i] = true;
-                    remaining &= !(1 << i);
-                }
-                i += 1;
-            }
-        }
+        update_used_key(vin, key, &mut used, &mut remaining);
         if remaining == 0 {
             break;
         }
@@ -1254,6 +1284,47 @@ mod tests {
                             .is_some_and(|c| expected.contains(&(i as i32 + 1, *c))),
                         "keys {keys:?}, VIN {vin:?}, position {i}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_ascii_used_key_matches_iter_and_handles_dedup_and_brackets() {
+        let key_sets: &[&[&str]] = &[
+            &["CM82[67]", "CM82[67]", "CM82633A"],
+            &["", "A", "[A-Z][0-9]#**X", "[A-Z][0-9]#**X"],
+            &["[*|#ab-é", "CM82[67]"],
+        ];
+        for keys in key_sets {
+            for vin in ["1HGCM82633A004352", "1HGCM82", "1HG", "1HGé82633A004352"] {
+                if vin.is_ascii() {
+                    let vbytes = vin.as_bytes();
+                    let mut used = [false; 8];
+                    let mut remaining = init_used_remaining(vbytes.len());
+                    let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
+                    for &k in *keys {
+                        if remaining == 0 {
+                            break;
+                        }
+                        if k.is_empty() {
+                            continue;
+                        }
+                        let tag = (k.as_ptr(), k.len());
+                        if tag != last_key {
+                            last_key = tag;
+                            update_used_key_ascii(vbytes, k, &mut used, &mut remaining);
+                        }
+                    }
+                    assert_eq!(
+                        used,
+                        used_key_positions(vbytes, keys.iter().copied()),
+                        "ascii vin={vin:?} keys={keys:?}"
+                    );
+                } else {
+                    let chars: Vec<char> = vin.chars().collect();
+                    let expected = used_key_positions(chars.as_slice(), keys.iter().copied());
+                    assert_eq!(expected.len(), 8);
                 }
             }
         }
@@ -1473,8 +1544,25 @@ pub(crate) fn compute_errors_with_context(
     let mut has_incomplete_body = false;
     let mut has_model = false;
     let mut vehicle_type: Option<&str> = None;
+    let vin_ascii = vin.is_ascii();
+    let vbytes = vin.as_bytes();
+    let mut used = [false; 8];
+    let mut remaining = if core.wmi_found && vin_ascii {
+        init_used_remaining(vbytes.len())
+    } else {
+        0
+    };
+    let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
     for it in items {
         has_pattern |= it.pattern_id != NULL_I32;
+        if remaining != 0 && !it.keys.is_empty() && pattern_source(it.source.as_ref()) {
+            let k = it.keys.as_ref();
+            let tag = (k.as_ptr(), k.len());
+            if tag != last_key {
+                last_key = tag;
+                update_used_key_ascii(vbytes, k, &mut used, &mut remaining);
+            }
+        }
         match it.element_id {
             5 => {
                 if let Some(code) = parse_elem5_id(it.attribute_id.as_ref()) {
@@ -1495,11 +1583,23 @@ pub(crate) fn compute_errors_with_context(
     } else if !has_pattern {
         raw.insert(8);
     } else {
-        let matched_keys = items
-            .iter()
-            .filter(|it| !it.keys.is_empty() && pattern_source(it.source.as_ref()))
-            .map(|it| it.keys.as_ref());
-        let ec = errorcode(db, vin, var_wmi, model_year, matched_keys);
+        let precomputed_used = vin_ascii.then_some(used);
+        let ec = if precomputed_used.is_some() {
+            errorcode(
+                db,
+                vin,
+                var_wmi,
+                model_year,
+                precomputed_used,
+                std::iter::empty(),
+            )
+        } else {
+            let matched_keys = items
+                .iter()
+                .filter(|it| !it.keys.is_empty() && pattern_source(it.source.as_ref()))
+                .map(|it| it.keys.as_ref());
+            errorcode(db, vin, var_wmi, model_year, None, matched_keys)
+        };
         raw.0 |= ec.codes.0;
         corrected_vin = ec.corrected_vin;
         error_bytes = ec.error_bytes;
