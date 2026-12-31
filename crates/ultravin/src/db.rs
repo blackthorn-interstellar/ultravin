@@ -131,10 +131,9 @@ pub struct Db {
     /// Packed WMI bytes -> archive row range. Year selection, core passes and
     /// error correction all consult the same WMI; avoid repeating string searches.
     wmi_index: OnceLock<Box<[OnceLock<WmiRangeIndex>]>>,
-    /// The spec join first selects by make and model; keep those candidates in
-    /// archive order so decoding need not scan every model of a manufacturer's
-    /// every schema. Vehicle type, year and QC checks still run on each pass.
-    spec_model_index: OnceLock<IntMap<(i32, i32), Vec<u32>>>,
+    /// The spec join selects by make, model, and vehicle type (excluding QC'd
+    /// schemas); a 256 B Bloom filter rejects the >98% miss path before hashing.
+    spec_model_index: OnceLock<SpecModelIndex>,
     /// Per `VehicleSpecSchema` slot, lazily compiled years and key/non-key
     /// pattern slices so `append_vehicle_specs` avoids repeated binary searches.
     vspec_compiled: OnceLock<Box<[OnceLock<CompiledVSpecSchema>]>>,
@@ -248,6 +247,38 @@ struct ConversionCacheEntry {
     value: Box<str>,
     result: Box<str>,
     source: Box<str>,
+}
+
+struct SpecModelIndex {
+    bloom: [u64; 32],
+    map: IntMap<(i32, i32, i32), Box<[u32]>>,
+}
+
+impl SpecModelIndex {
+    #[inline]
+    fn hash_key(key: (i32, i32, i32)) -> u64 {
+        use std::hash::Hasher;
+        let mut h = crate::hash::FxHasher::default();
+        h.write_i32(key.0);
+        h.write_i32(key.1);
+        h.write_i32(key.2);
+        h.finish()
+    }
+
+    #[inline]
+    fn bloom_set(bloom: &mut [u64; 32], h: u64) {
+        let b0 = (h & 2047) as usize;
+        let b1 = ((h >> 11) & 2047) as usize;
+        bloom[b0 >> 6] |= 1u64 << (b0 & 63);
+        bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+    }
+
+    #[inline]
+    fn bloom_may_contain(&self, h: u64) -> bool {
+        let b0 = (h & 2047) as usize;
+        let b1 = ((h >> 11) & 2047) as usize;
+        ((self.bloom[b0 >> 6] >> (b0 & 63)) & (self.bloom[b1 >> 6] >> (b1 & 63)) & 1) != 0
+    }
 }
 
 struct VinExceptionFilter {
@@ -1371,27 +1402,46 @@ impl Db {
             .collect()
     }
 
-    pub(crate) fn vspecschema_indices_for_make_model(&self, makeid: i32, modelid: i32) -> &[u32] {
+    pub(crate) fn vspecschema_indices_for_make_model(
+        &self,
+        makeid: i32,
+        modelid: i32,
+        veh_type: i32,
+    ) -> &[u32] {
         let index = self.spec_model_index.get_or_init(|| {
-            let mut index: IntMap<(i32, i32), Vec<u32>> = IntMap::default();
+            let mut map: IntMap<(i32, i32, i32), Vec<u32>> = IntMap::default();
             for (i, schema) in self.vspecschemas().iter().enumerate() {
+                if schema.tobeqced {
+                    continue;
+                }
+                let make = schema.makeid.to_native();
+                let vt = schema.vehicletypeid.to_native();
                 let mut previous_model = None;
                 for model in self.vspecschema_models_for(schema.id.to_native()) {
                     let id = model.modelid.to_native();
                     // The old join used `any`: duplicate model rows must not
                     // duplicate the schema. Model rows are sorted by model id.
                     if previous_model != Some(id) {
-                        index
-                            .entry((schema.makeid.to_native(), id))
-                            .or_default()
-                            .push(i as u32);
+                        map.entry((make, id, vt)).or_default().push(i as u32);
                         previous_model = Some(id);
                     }
                 }
             }
-            index
+            let mut bloom = [0u64; 32];
+            let map = map
+                .into_iter()
+                .map(|(k, v)| {
+                    SpecModelIndex::bloom_set(&mut bloom, SpecModelIndex::hash_key(k));
+                    (k, v.into_boxed_slice())
+                })
+                .collect();
+            SpecModelIndex { bloom, map }
         });
-        index.get(&(makeid, modelid)).map_or(&[], Vec::as_slice)
+        let key = (makeid, modelid, veh_type);
+        if !index.bloom_may_contain(SpecModelIndex::hash_key(key)) {
+            return &[];
+        }
+        index.map.get(&key).map_or(&[], Box::as_ref)
     }
 
     pub(crate) fn compiled_vspec_schema(&self, pos: usize) -> &CompiledVSpecSchema {
@@ -1462,8 +1512,9 @@ impl Db {
         &self,
         makeid: i32,
         modelid: i32,
+        veh_type: i32,
     ) -> impl Iterator<Item = &crate::tables::ArchivedVSpecSchema> {
-        self.vspecschema_indices_for_make_model(makeid, modelid)
+        self.vspecschema_indices_for_make_model(makeid, modelid, veh_type)
             .iter()
             .map(|&i| &self.vspecschemas()[i as usize])
     }
@@ -1528,7 +1579,7 @@ impl Db {
                     crate::has_line_control(self.s(name).as_bytes())
                 })
             })
-            .name(rows, id)
+            .name(id)
         } else {
             // Custom tags retain the original lower-bound lookup.
             lookup_name(rows, tag, id).map(|name| (name, false))
@@ -1573,11 +1624,11 @@ pub(crate) struct CorrectionText {
     pub messages: Box<str>,
 }
 
-/// Dense id ranges need one array load. Sparse external ids keep a binary
-/// search over their table; index memory is capped and proportional to rows.
+/// Dense id ranges need one array load. Sparse external ids use an FxHash
+/// map so no known lookup tag falls back to binary search.
 enum LookupIndex {
     Dense { first: i32, names: Box<[u64]> },
-    Sparse { start: usize, end: usize },
+    Hashed(IntMap<i32, u64>),
 }
 
 impl LookupIndex {
@@ -1596,7 +1647,7 @@ impl LookupIndex {
             let first = first.id.to_native();
             let span = usize::try_from(i64::from(last.id.to_native()) - i64::from(first) + 1).ok();
             if let Some(span) =
-                span.filter(|&n| n <= table.len().saturating_mul(2) && n <= 1_048_576)
+                span.filter(|&n| n <= table.len().saturating_mul(4).max(256) && n <= 65_536)
             {
                 // Zero means missing; widening before +1 preserves every u32 name
                 // id, including the arena's valid empty-string id zero.
@@ -1615,27 +1666,29 @@ impl LookupIndex {
                 };
             }
         }
-        Self::Sparse { start, end }
+        let mut map = IntMap::with_capacity_and_hasher(table.len(), Default::default());
+        for row in table {
+            let id = row.id.to_native();
+            map.entry(id).or_insert_with(|| {
+                let name = row.name.to_native();
+                (u64::from(name) + 1) | if dirty(name) { Self::DIRTY } else { 0 }
+            });
+        }
+        Self::Hashed(map)
     }
 
-    fn name(&self, rows: &[crate::tables::ArchivedLookupRow], id: i32) -> Option<(u32, bool)> {
-        match self {
+    fn name(&self, id: i32) -> Option<(u32, bool)> {
+        let packed = match self {
             Self::Dense { first, names } => {
                 let offset = usize::try_from(i64::from(id) - i64::from(*first)).ok()?;
-                names
-                    .get(offset)
-                    .copied()
-                    .filter(|&n| n != 0)
-                    .map(|n| (((n & !Self::DIRTY) - 1) as u32, n & Self::DIRTY == 0))
+                names.get(offset).copied().filter(|&n| n != 0)?
             }
-            Self::Sparse { start, end } => {
-                let rows = &rows[*start..*end];
-                let i = rows.partition_point(|r| r.id.to_native() < id);
-                rows.get(i)
-                    .filter(|r| r.id.to_native() == id)
-                    .map(|r| (r.name.to_native(), false))
-            }
-        }
+            Self::Hashed(map) => map.get(&id).copied()?,
+        };
+        Some((
+            ((packed & !Self::DIRTY) - 1) as u32,
+            packed & Self::DIRTY == 0,
+        ))
     }
 }
 
@@ -1927,7 +1980,7 @@ mod tests {
                     .find(|r| r.tag == tag && r.id == id)
                     .map(|r| r.name);
                 assert_eq!(
-                    index.name(rows, id).map(|(name, _)| name),
+                    index.name(id).map(|(name, _)| name),
                     expected,
                     "tag {tag}, id {id}"
                 );
@@ -1940,7 +1993,7 @@ mod tests {
         ));
         assert!(matches!(
             LookupIndex::build(rows, 1, |_| false),
-            LookupIndex::Sparse { .. }
+            LookupIndex::Hashed(..)
         ));
     }
 
@@ -2188,18 +2241,26 @@ mod tests {
     #[test]
     fn spec_model_index_preserves_the_original_join_and_order() {
         let Some(db) = Db::try_embedded() else { return };
-        let mut pairs = std::collections::BTreeSet::new();
+        let mut triples = std::collections::BTreeSet::new();
         for schema in db.vspecschemas() {
             for model in db.vspecschema_models_for(schema.id.to_native()) {
-                pairs.insert((schema.makeid.to_native(), model.modelid.to_native()));
+                triples.insert((
+                    schema.makeid.to_native(),
+                    model.modelid.to_native(),
+                    schema.vehicletypeid.to_native(),
+                ));
             }
         }
-        pairs.insert((-1, -1));
-        for (make, model) in pairs {
+        triples.insert((-1, -1, -1));
+        for (make, model, veh_type) in triples {
             let expected: Vec<i32> = db
                 .vspecschemas()
                 .iter()
-                .filter(|s| s.makeid.to_native() == make)
+                .filter(|s| {
+                    !s.tobeqced
+                        && s.makeid.to_native() == make
+                        && s.vehicletypeid.to_native() == veh_type
+                })
                 .filter(|s| {
                     db.vspecschema_models_for(s.id.to_native())
                         .iter()
@@ -2208,10 +2269,13 @@ mod tests {
                 .map(|s| s.id.to_native())
                 .collect();
             let actual: Vec<i32> = db
-                .vspecschemas_for_make_model(make, model)
+                .vspecschemas_for_make_model(make, model, veh_type)
                 .map(|s| s.id.to_native())
                 .collect();
-            assert_eq!(actual, expected, "make {make}, model {model}");
+            assert_eq!(
+                actual, expected,
+                "make {make}, model {model}, vt {veh_type}"
+            );
         }
     }
 

@@ -109,19 +109,103 @@ fn append_rows(hits: &mut Vec<u32>, rows: &[u32]) {
     // SAFETY: `reserve(n)` guarantees `len + n <= hits.capacity()`.
     unsafe {
         let dst = hits.as_mut_ptr().add(len);
-        if n <= 16 {
-            for (i, &r) in rows.iter().enumerate() {
-                dst.add(i).write(r);
+        match n {
+            0 => {}
+            1 => dst.write(rows[0]),
+            2 => {
+                dst.write(rows[0]);
+                dst.add(1).write(rows[1]);
             }
-        } else {
-            std::ptr::copy_nonoverlapping(rows.as_ptr(), dst, n);
+            3 => {
+                dst.write(rows[0]);
+                dst.add(1).write(rows[1]);
+                dst.add(2).write(rows[2]);
+            }
+            4 => {
+                dst.write(rows[0]);
+                dst.add(1).write(rows[1]);
+                dst.add(2).write(rows[2]);
+                dst.add(3).write(rows[3]);
+            }
+            _ => std::ptr::copy_nonoverlapping(rows.as_ptr(), dst, n),
         }
         hits.set_len(len + n);
     }
 }
 
+const MAX_BITSET_OVERFLOW: usize = 16;
+
+#[inline]
+fn has_non_vin_byte(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| char_class(b) >= 37)
+}
+
+fn group_fits_bitset(matcher: &GroupMatcher, active: &mut [bool; 14]) -> bool {
+    match matcher {
+        GroupMatcher::Plain16 { pat, mask, min_len } => {
+            if *min_len > 14 {
+                return false;
+            }
+            for pos in 0..usize::from(*min_len) {
+                if mask[pos] == 0xFF {
+                    if char_class(pat[pos]) >= 37 {
+                        return false;
+                    }
+                    active[pos] = true;
+                }
+            }
+            true
+        }
+        GroupMatcher::Bracket16(b) => {
+            if b.min_len > 14 {
+                return false;
+            }
+            for (pos, slot) in active.iter_mut().enumerate().take(usize::from(b.min_len)) {
+                if b.mask[pos] == 0xFF {
+                    if char_class(b.pat[pos]) >= 37 {
+                        return false;
+                    }
+                    *slot = true;
+                } else if b.any_mask & (1 << pos) != 0 {
+                    *slot = true;
+                }
+            }
+            for &(pos, set) in &*b.classes {
+                if pos >= 14 {
+                    return false;
+                }
+                if (0..4).any(|w| (set[w] & !VIN_BYTESET[w]) != 0) {
+                    return false;
+                }
+                active[usize::from(pos)] = true;
+            }
+            true
+        }
+        GroupMatcher::PlainLong(_) | GroupMatcher::Sets(_) | GroupMatcher::Fallback(_) => false,
+    }
+}
+
+/// Returns true only when matching this group requires at least one byte
+/// outside `[0-9A-Z|]` (so clean VIN keys can skip overflow entirely).
+fn group_requires_non_vin(matcher: &GroupMatcher) -> bool {
+    match matcher {
+        GroupMatcher::Plain16 { pat, mask, min_len } => {
+            (0..usize::from(*min_len)).any(|pos| mask[pos] == 0xFF && char_class(pat[pos]) >= 37)
+        }
+        GroupMatcher::Bracket16(b) => {
+            (0..usize::from(b.min_len))
+                .any(|pos| b.mask[pos] == 0xFF && char_class(b.pat[pos]) >= 37)
+                || b.classes
+                    .iter()
+                    .any(|&(_, set)| (0..4).all(|w| (set[w] & VIN_BYTESET[w]) == 0))
+        }
+        GroupMatcher::PlainLong(_) | GroupMatcher::Sets(_) | GroupMatcher::Fallback(_) => false,
+    }
+}
+
 /// Exact position-character bitset intersection for schemas with up to 256
-/// key groups constrained only over `[0-9A-Z|]` (and regex `.` excluding `\n`).
+/// key groups constrained only over `[0-9A-Z|]` (and regex `.` excluding `\n`),
+/// plus up to 16 overflow groups checked out-of-line.
 struct BitsetIndex {
     words: usize,
     active_positions: Box<[u8]>,
@@ -129,63 +213,39 @@ struct BitsetIndex {
     len_masks: Box<[u64]>,
     /// `active_positions.len() * NUM_CLASSES * words` masks.
     pos_masks: Box<[u64]>,
-    /// `(row_start, row_len)` per group, 8 B/entry instead of 64 B `KeyGroup`.
+    /// `(row_start, row_len)` per bitset group, 8 B/entry instead of 64 B `KeyGroup`.
     spans: Box<[(u32, u32)]>,
+    /// Non-VIN/long/fallback groups split out so schemas stay on the bitset path.
+    overflow: Box<[KeyGroup]>,
+    /// True iff every overflow group requires at least one byte outside `[0-9A-Z|]`.
+    overflow_requires_non_vin: bool,
 }
 
 impl BitsetIndex {
     fn try_build(groups: &[KeyGroup]) -> Option<Self> {
-        let n = groups.len();
-        if n == 0 || n > MAX_BITSET_GROUPS {
+        let mut active = [false; 14];
+        let mut bitset_groups: Vec<&KeyGroup> = Vec::new();
+        let mut overflow_groups: Vec<KeyGroup> = Vec::new();
+        for group in groups {
+            let mut candidate_active = active;
+            if group_fits_bitset(&group.matcher, &mut candidate_active) {
+                active = candidate_active;
+                bitset_groups.push(group);
+                if bitset_groups.len() > MAX_BITSET_GROUPS {
+                    return None;
+                }
+            } else {
+                if overflow_groups.len() >= MAX_BITSET_OVERFLOW {
+                    return None;
+                }
+                overflow_groups.push(group.clone());
+            }
+        }
+        let n = bitset_groups.len();
+        if n == 0 {
             return None;
         }
         let words = n.div_ceil(64);
-        let mut active = [false; 14];
-        // Validate every group fits the VIN-key alphabet and mark active positions.
-        for group in groups {
-            match &group.matcher {
-                GroupMatcher::Plain16 { pat, mask, min_len } => {
-                    if *min_len > 14 {
-                        return None;
-                    }
-                    for pos in 0..usize::from(*min_len) {
-                        if mask[pos] == 0xFF {
-                            if char_class(pat[pos]) >= 37 {
-                                return None;
-                            }
-                            active[pos] = true;
-                        }
-                    }
-                }
-                GroupMatcher::Bracket16(b) => {
-                    if b.min_len > 14 {
-                        return None;
-                    }
-                    for (pos, slot) in active.iter_mut().enumerate().take(usize::from(b.min_len)) {
-                        if b.mask[pos] == 0xFF {
-                            if char_class(b.pat[pos]) >= 37 {
-                                return None;
-                            }
-                            *slot = true;
-                        } else if b.any_mask & (1 << pos) != 0 {
-                            *slot = true;
-                        }
-                    }
-                    for &(pos, set) in &*b.classes {
-                        if pos >= 14 {
-                            return None;
-                        }
-                        if (0..4).any(|w| (set[w] & !VIN_BYTESET[w]) != 0) {
-                            return None;
-                        }
-                        active[usize::from(pos)] = true;
-                    }
-                }
-                GroupMatcher::PlainLong(_) | GroupMatcher::Sets(_) | GroupMatcher::Fallback(_) => {
-                    return None;
-                }
-            }
-        }
         let active_positions: Box<[u8]> = (0..14u8)
             .filter(|&p| active[usize::from(p)])
             .collect::<Vec<_>>()
@@ -194,7 +254,7 @@ impl BitsetIndex {
         let mut pos_masks =
             vec![0u64; active_positions.len() * NUM_CLASSES * words].into_boxed_slice();
 
-        for (gi, group) in groups.iter().enumerate() {
+        for (gi, group) in bitset_groups.iter().enumerate() {
             let (word, bit) = (gi / 64, 1u64 << (gi & 63));
             let min_len = match &group.matcher {
                 GroupMatcher::Plain16 { min_len, .. } => usize::from(*min_len),
@@ -250,135 +310,185 @@ impl BitsetIndex {
                 }
             }
         }
-        let spans: Box<[(u32, u32)]> = groups.iter().map(|g| (g.row_start, g.row_len)).collect();
+        let spans: Box<[(u32, u32)]> = bitset_groups
+            .iter()
+            .map(|g| (g.row_start, g.row_len))
+            .collect();
+        let overflow_requires_non_vin = !overflow_groups.is_empty()
+            && overflow_groups
+                .iter()
+                .all(|g| group_requires_non_vin(&g.matcher));
         Some(Self {
             words,
             active_positions,
             len_masks,
             pos_masks,
             spans,
+            overflow: overflow_groups.into_boxed_slice(),
+            overflow_requires_non_vin,
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    fn match_overflow(
+        &self,
+        db: &Db,
+        keys: &str,
+        rows: &[u32],
+        key_bytes: &[u8],
+        hits: &mut Vec<u32>,
+    ) {
+        let copy_len = key_bytes.len().min(16);
+        let mut padded = [0u8; 16];
+        // SAFETY: copy_len <= 16 == padded.len() and copy_len <= key_bytes.len().
+        unsafe {
+            crate::simd::copy_short_nonoverlapping(
+                key_bytes.as_ptr(),
+                padded.as_mut_ptr(),
+                copy_len,
+            );
+        }
+        let key_vec = u128::from_ne_bytes(padded);
+        let nl_mask = crate::simd::newline_mask_16(&padded);
+        for group in &*self.overflow {
+            if group
+                .matcher
+                .is_match(db, keys, key_bytes, key_vec, nl_mask)
+            {
+                let start = group.row_start as usize;
+                append_rows(hits, &rows[start..start + group.row_len as usize]);
+            }
+        }
+    }
+
     #[inline]
-    fn hits_into(&self, rows: &[u32], key_bytes: &[u8], hits: &mut Vec<u32>) {
+    fn hits_into(&self, db: &Db, keys: &str, rows: &[u32], key_bytes: &[u8], hits: &mut Vec<u32>) {
         let klen = key_bytes.len();
         let lidx = klen.min(14);
-        if self.words == 1 {
-            let mut mask = self.len_masks[lidx];
-            if mask == 0 {
-                return;
-            }
-            debug_assert_eq!(
-                self.pos_masks.len(),
-                self.active_positions.len() * NUM_CLASSES
-            );
-            let (pos_rows, _) = self.pos_masks.as_chunks::<NUM_CLASSES>();
-            for (&pos, row) in self.active_positions.iter().zip(pos_rows) {
-                let p = usize::from(pos);
-                if p >= klen {
-                    break;
-                }
-                let cls = char_class(key_bytes[p]);
-                // SAFETY: the compile-time assertion above proves every
-                // CHAR_CLASS entry is strictly less than NUM_CLASSES.
-                mask &= unsafe { *row.get_unchecked(cls) };
+        'bitset: {
+            if self.words == 1 {
+                let mut mask = self.len_masks[lidx];
                 if mask == 0 {
-                    return;
+                    break 'bitset;
                 }
-            }
-            while mask != 0 {
-                let gi = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let (start, len) = self.spans[gi];
-                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
-            }
-            return;
-        }
-        if self.words == 2 {
-            let mut m0 = self.len_masks[lidx * 2];
-            let mut m1 = self.len_masks[lidx * 2 + 1];
-            if (m0 | m1) == 0 {
-                return;
-            }
-            debug_assert_eq!(
-                self.pos_masks.len(),
-                self.active_positions.len() * NUM_CLASSES * 2
-            );
-            let (pos_rows, _) = self.pos_masks.as_chunks::<{ NUM_CLASSES * 2 }>();
-            for (&pos, row) in self.active_positions.iter().zip(pos_rows) {
-                let p = usize::from(pos);
-                if p >= klen {
-                    break;
+                debug_assert_eq!(
+                    self.pos_masks.len(),
+                    self.active_positions.len() * NUM_CLASSES
+                );
+                let (pos_rows, _) = self.pos_masks.as_chunks::<NUM_CLASSES>();
+                for (&pos, row) in self.active_positions.iter().zip(pos_rows) {
+                    let p = usize::from(pos);
+                    if p >= klen {
+                        break;
+                    }
+                    let cls = char_class(key_bytes[p]);
+                    // SAFETY: the compile-time assertion above proves every
+                    // CHAR_CLASS entry is strictly less than NUM_CLASSES.
+                    mask &= unsafe { *row.get_unchecked(cls) };
+                    if mask == 0 {
+                        break 'bitset;
+                    }
                 }
-                let cls = char_class(key_bytes[p]);
-                // SAFETY: the compile-time assertion above proves every
-                // CHAR_CLASS entry is strictly less than NUM_CLASSES.
-                m0 &= unsafe { *row.get_unchecked(cls * 2) };
-                m1 &= unsafe { *row.get_unchecked(cls * 2 + 1) };
+                while mask != 0 {
+                    let gi = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let (start, len) = self.spans[gi];
+                    append_rows(hits, &rows[start as usize..start as usize + len as usize]);
+                }
+                break 'bitset;
+            }
+            if self.words == 2 {
+                let mut m0 = self.len_masks[lidx * 2];
+                let mut m1 = self.len_masks[lidx * 2 + 1];
                 if (m0 | m1) == 0 {
-                    return;
+                    break 'bitset;
                 }
+                debug_assert_eq!(
+                    self.pos_masks.len(),
+                    self.active_positions.len() * NUM_CLASSES * 2
+                );
+                let (pos_rows, _) = self.pos_masks.as_chunks::<{ NUM_CLASSES * 2 }>();
+                for (&pos, row) in self.active_positions.iter().zip(pos_rows) {
+                    let p = usize::from(pos);
+                    if p >= klen {
+                        break;
+                    }
+                    let cls = char_class(key_bytes[p]);
+                    // SAFETY: the compile-time assertion above proves every
+                    // CHAR_CLASS entry is strictly less than NUM_CLASSES.
+                    m0 &= unsafe { *row.get_unchecked(cls * 2) };
+                    m1 &= unsafe { *row.get_unchecked(cls * 2 + 1) };
+                    if (m0 | m1) == 0 {
+                        break 'bitset;
+                    }
+                }
+                while m0 != 0 {
+                    let gi = m0.trailing_zeros() as usize;
+                    m0 &= m0 - 1;
+                    let (start, len) = self.spans[gi];
+                    append_rows(hits, &rows[start as usize..start as usize + len as usize]);
+                }
+                while m1 != 0 {
+                    let gi = 64 + m1.trailing_zeros() as usize;
+                    m1 &= m1 - 1;
+                    let (start, len) = self.spans[gi];
+                    append_rows(hits, &rows[start as usize..start as usize + len as usize]);
+                }
+                break 'bitset;
             }
-            while m0 != 0 {
-                let gi = m0.trailing_zeros() as usize;
-                m0 &= m0 - 1;
-                let (start, len) = self.spans[gi];
-                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
-            }
-            while m1 != 0 {
-                let gi = 64 + m1.trailing_zeros() as usize;
-                m1 &= m1 - 1;
-                let (start, len) = self.spans[gi];
-                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
-            }
-            return;
-        }
-        let words = self.words;
-        let mut masks = [0u64; 4];
-        let lbase = lidx * words;
-        let mut any = 0u64;
-        for (dst, &src) in masks[..words]
-            .iter_mut()
-            .zip(&self.len_masks[lbase..lbase + words])
-        {
-            *dst = src;
-            any |= src;
-        }
-        if any == 0 {
-            return;
-        }
-        for (pi, &pos) in self.active_positions.iter().enumerate() {
-            let p = usize::from(pos);
-            if p >= klen {
-                break;
-            }
-            let cls = char_class(key_bytes[p]);
-            let base = (pi * NUM_CLASSES + cls) * words;
-            any = 0;
-            for (slot, &word_mask) in masks[..words]
+            let words = self.words;
+            let mut masks = [0u64; 4];
+            let lbase = lidx * words;
+            let mut any = 0u64;
+            for (dst, &src) in masks[..words]
                 .iter_mut()
-                .zip(&self.pos_masks[base..base + words])
+                .zip(&self.len_masks[lbase..lbase + words])
             {
-                *slot &= word_mask;
-                any |= *slot;
+                *dst = src;
+                any |= src;
             }
             if any == 0 {
-                return;
+                break 'bitset;
+            }
+            for (pi, &pos) in self.active_positions.iter().enumerate() {
+                let p = usize::from(pos);
+                if p >= klen {
+                    break;
+                }
+                let cls = char_class(key_bytes[p]);
+                let base = (pi * NUM_CLASSES + cls) * words;
+                any = 0;
+                for (slot, &word_mask) in masks[..words]
+                    .iter_mut()
+                    .zip(&self.pos_masks[base..base + words])
+                {
+                    *slot &= word_mask;
+                    any |= *slot;
+                }
+                if any == 0 {
+                    break 'bitset;
+                }
+            }
+            for (w, &word_mask) in masks[..words].iter().enumerate() {
+                let mut m = word_mask;
+                while m != 0 {
+                    let gi = w * 64 + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let (start, len) = self.spans[gi];
+                    append_rows(hits, &rows[start as usize..start as usize + len as usize]);
+                }
             }
         }
-        for (w, &word_mask) in masks[..words].iter().enumerate() {
-            let mut m = word_mask;
-            while m != 0 {
-                let gi = w * 64 + m.trailing_zeros() as usize;
-                m &= m - 1;
-                let (start, len) = self.spans[gi];
-                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
-            }
+        if !self.overflow.is_empty()
+            && (!self.overflow_requires_non_vin || has_non_vin_byte(key_bytes))
+        {
+            self.match_overflow(db, keys, rows, key_bytes, hits);
         }
     }
 }
 
+#[derive(Clone)]
 struct KeyGroup {
     matcher: GroupMatcher,
     row_start: u32,
@@ -387,6 +497,7 @@ struct KeyGroup {
 
 const _: () = assert!(std::mem::size_of::<KeyGroup>() <= 64);
 
+#[derive(Clone)]
 struct Bracket16Data {
     pat: [u8; 16],
     mask: [u8; 16],
@@ -395,6 +506,7 @@ struct Bracket16Data {
     classes: Box<[(u8, ByteSet)]>,
 }
 
+#[derive(Clone)]
 enum GroupMatcher {
     Plain16 {
         pat: [u8; 16],
@@ -638,7 +750,7 @@ impl PatternIndex {
         }
         let key_bytes = keys.as_bytes();
         match &self.plan {
-            MatchPlan::Bitset(bitset) => bitset.hits_into(&self.rows, key_bytes, hits),
+            MatchPlan::Bitset(bitset) => bitset.hits_into(db, keys, &self.rows, key_bytes, hits),
             MatchPlan::Literals {
                 literals,
                 positions,
@@ -1423,7 +1535,7 @@ mod tests {
             let mut hits = Vec::new();
             for &key in &probes {
                 hits.clear();
-                bitset.hits_into(&rows, key.as_bytes(), &mut hits);
+                bitset.hits_into(db, key, &rows, key.as_bytes(), &mut hits);
                 hits.sort_unstable();
                 let key_bytes = key.as_bytes();
                 let mut padded = [0u8; 16];
@@ -1504,5 +1616,43 @@ mod tests {
             }
         }
         assert!(checked_schemas > 32, "expected real bitset schemas");
+    }
+
+    #[test]
+    fn bitset_with_overflow_matches_normal_and_non_vin_keys() {
+        let Some(db) = Db::try_embedded() else { return };
+        let groups = vec![
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"AB12"),
+                row_start: 0,
+                row_len: 1,
+            },
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"ZZ#9"),
+                row_start: 1,
+                row_len: 1,
+            },
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"ab12"),
+                row_start: 2,
+                row_len: 1,
+            },
+        ];
+        let bitset = BitsetIndex::try_build(&groups).expect("splits into bitset + overflow");
+        assert_eq!(bitset.overflow.len(), 2);
+        assert!(bitset.overflow_requires_non_vin);
+        let rows = [10u32, 20, 30];
+        let mut hits = Vec::new();
+        for (key, expected) in [
+            ("AB12|34", vec![10]),
+            ("ZZ#9|00", vec![20]),
+            ("ab12|34", vec![30]),
+            ("NONE|00", vec![]),
+        ] {
+            hits.clear();
+            bitset.hits_into(db, key, &rows, key.as_bytes(), &mut hits);
+            hits.sort_unstable();
+            assert_eq!(hits, expected, "key={key:?}");
+        }
     }
 }

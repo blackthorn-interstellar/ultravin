@@ -1323,12 +1323,11 @@ fn append_vehicle_specs<'a>(
     let mut decoded_nonexempt: Option<ElementSet> = None;
     let mut tbl1: Vec<Tbl1> = Vec::new();
     for &makeid in makeids {
-        for &pos_u32 in db.vspecschema_indices_for_make_model(makeid, model_id) {
+        for &pos_u32 in db.vspecschema_indices_for_make_model(makeid, model_id, vt) {
             let pos = pos_u32 as usize;
             let s = &schemas[pos];
-            if s.vehicletypeid.to_native() != vt || s.tobeqced {
-                continue;
-            }
+            debug_assert_eq!(s.vehicletypeid.to_native(), vt);
+            debug_assert!(!s.tobeqced);
             let compiled = db.compiled_vspec_schema(pos);
             let year_ok = match (compiled.years.is_empty(), model_year) {
                 (true, _) => true,
