@@ -454,25 +454,62 @@ impl Drop for Worker<'_> {
 }
 
 impl<'a> Worker<'a> {
+    #[inline(always)]
     fn sync_table(&mut self, table: &Table<'a>) {
         let ptr = std::ptr::from_ref(table) as usize;
         if self.local_table_ptr != ptr {
-            if self.worker_id == 0 {
-                self.worker_id = NEXT_WORKER_ID.fetch_add(1, Relaxed);
-            }
-            table.register_worker(self.worker_id);
-            self.local_table_ptr = ptr;
-            if !self.seen_shared.is_empty() {
-                self.seen_shared.fill((u64::MAX, 0));
-            }
-            if !self.local.is_empty() {
-                self.local.iter_mut().for_each(|slot| *slot = None);
-            }
-            self.last_id = (Key([0; 3]), 0);
-            if let Some(local_ids) = self.local_ids.as_deref_mut() {
-                local_ids.fill((Key([0; 3]), 0));
-            }
+            self.sync_table_slow(table, ptr);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_table_slow(&mut self, table: &Table<'a>, ptr: usize) {
+        if self.worker_id == 0 {
+            self.worker_id = NEXT_WORKER_ID.fetch_add(1, Relaxed);
+        }
+        table.register_worker(self.worker_id);
+        self.local_table_ptr = ptr;
+        if !self.seen_shared.is_empty() {
+            self.seen_shared.fill((u64::MAX, 0));
+        }
+        if !self.local.is_empty() {
+            self.local.iter_mut().for_each(|slot| *slot = None);
+        }
+        self.last_id = (Key([0; 3]), 0);
+        if let Some(local_ids) = self.local_ids.as_deref_mut() {
+            local_ids.fill((Key([0; 3]), 0));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_local(
+        &mut self,
+        local_slot: usize,
+        pkey: Key,
+        pid: u64,
+        stored: &DecodeResult<'a>,
+    ) -> &Entry<'a> {
+        let promoted = DecodeResult {
+            vin: String::new(),
+            wmi: stored.wmi.clone(),
+            descriptor: stored.descriptor.clone(),
+            model_year: stored.model_year,
+            error_codes: stored.error_codes.clone(),
+            check_digit_valid: stored.check_digit_valid,
+            corrected_vin: String::new(),
+            elements: stored.elements.clone_private(),
+        };
+        if self.local.is_empty() {
+            self.local = (0..LOCAL_ENTRIES).map(|_| None).collect();
+        }
+        self.local[local_slot] = Some(Entry {
+            key: pkey,
+            id: pid,
+            result: promoted,
+        });
+        self.local[local_slot].as_ref().expect("just inserted")
     }
 
     /// Hits this worker has made.
@@ -558,30 +595,9 @@ impl<'a> Worker<'a> {
                         *seen = (pid, 1);
                     }
                     if seen.1 > PROMOTE_AFTER_HITS {
-                        let promoted = {
-                            let stored = &entry.as_ref().expect("checked Some").result;
-                            DecodeResult {
-                                vin: String::new(),
-                                wmi: stored.wmi.clone(),
-                                descriptor: stored.descriptor.clone(),
-                                model_year: stored.model_year,
-                                error_codes: stored.error_codes.clone(),
-                                check_digit_valid: stored.check_digit_valid,
-                                corrected_vin: String::new(),
-                                elements: stored.elements.clone_private(),
-                            }
-                        };
-                        drop(entry);
-                        if self.local.is_empty() {
-                            self.local = (0..LOCAL_ENTRIES).map(|_| None).collect();
-                        }
-                        self.local[local_slot] = Some(Entry {
-                            key: pkey,
-                            id: pid,
-                            result: promoted,
-                        });
+                        let stored = &entry.as_ref().expect("checked Some").result;
                         return Probe::Hit(Hit::Local(
-                            self.local[local_slot].as_ref().expect("just inserted"),
+                            self.promote_local(local_slot, pkey, pid, stored),
                         ));
                     }
                 }

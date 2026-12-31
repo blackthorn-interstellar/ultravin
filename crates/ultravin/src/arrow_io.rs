@@ -1477,6 +1477,14 @@ impl Runs {
                         v_pos += vlen;
                         *e_base.add(e_pos) = v_pos as i32;
                         e_pos += 1;
+                    } else if count == 2 && vlen <= 32 {
+                        let dst = v_base.add(v_pos);
+                        crate::simd::copy_short_nonoverlapping(src, dst, vlen);
+                        crate::simd::copy_short_nonoverlapping(src, dst.add(vlen), vlen);
+                        *e_base.add(e_pos) = (v_pos + vlen) as i32;
+                        *e_base.add(e_pos + 1) = (v_pos + 2 * vlen) as i32;
+                        v_pos += 2 * vlen;
+                        e_pos += 2;
                     } else {
                         let dst = v_base.add(v_pos);
                         let full = vlen * count;
@@ -1517,6 +1525,14 @@ impl Runs {
                         v_pos += vlen;
                         *e_base.add(e_pos) = v_pos as i32;
                         e_pos += 1;
+                    } else if count == 2 && vlen <= 32 {
+                        let dst = v_base.add(v_pos);
+                        crate::simd::copy_short_nonoverlapping(src, dst, vlen);
+                        crate::simd::copy_short_nonoverlapping(src, dst.add(vlen), vlen);
+                        *e_base.add(e_pos) = (v_pos + vlen) as i32;
+                        *e_base.add(e_pos + 1) = (v_pos + 2 * vlen) as i32;
+                        v_pos += 2 * vlen;
+                        e_pos += 2;
                     } else {
                         let dst = v_base.add(v_pos);
                         let full = vlen * count;

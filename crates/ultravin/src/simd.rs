@@ -1260,11 +1260,15 @@ pub(crate) unsafe fn fill_repeated_bytes_scalar(
         std::ptr::write_bytes(dst, *src, count);
         return;
     }
-    std::ptr::copy_nonoverlapping(src, dst, vlen);
+    copy_short_nonoverlapping(src, dst, vlen);
     let mut copied = vlen;
     while copied < full {
         let chunk = copied.min(full - copied);
-        std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+        if chunk <= 32 {
+            copy_short_nonoverlapping(dst, dst.add(copied), chunk);
+        } else {
+            std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
+        }
         copied += chunk;
     }
 }
