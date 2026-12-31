@@ -1846,13 +1846,50 @@ fn decode_rows(
     dictionary: bool,
 ) -> Result<(Decoded, Vec<bool>), ArrowError> {
     use rayon::prelude::*;
-    let mut chunks = decode_chunks_at(vins, years, metas, ArrowColumn::new, now_micros);
+    let order = if vins.len() >= 1_024 {
+        crate::install_batch_work(|| crate::locality_order(vins))
+    } else {
+        None
+    };
+    let (ordered_vins, ordered_years, inv_indices) = match order {
+        Some(ref order) => {
+            let ov: Vec<_> = order.iter().map(|&i| vins[i as usize]).collect();
+            let oy: Option<Vec<_>> =
+                years.map(|ys| order.iter().map(|&i| ys[i as usize]).collect());
+            let mut inv = vec![0u32; order.len()];
+            for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+                inv[orig_idx as usize] = sorted_pos as u32;
+            }
+            (Some(ov), oy, Some(arrow_array::UInt32Array::from(inv)))
+        }
+        None => (None, None, None),
+    };
+    let decode_vins = ordered_vins.as_deref().unwrap_or(vins);
+    let decode_years = if ordered_vins.is_some() {
+        ordered_years.as_deref()
+    } else {
+        years
+    };
+    let mut chunks = decode_chunks_at(
+        decode_vins,
+        decode_years,
+        metas,
+        ArrowColumn::new,
+        now_micros,
+    );
     let total_rows = vins.len();
     let mut clean = Vec::with_capacity(total_rows);
     let mut model_year = Vec::with_capacity(total_rows);
     for c in &mut chunks {
         clean.extend(std::mem::take(&mut c.clean));
         model_year.extend(std::mem::take(&mut c.model_year));
+    }
+    if let Some(ref inv) = inv_indices {
+        let inv_slice = inv.values();
+        let clean_orig = inv_slice.iter().map(|&i| clean[i as usize]).collect();
+        let year_orig = inv_slice.iter().map(|&i| model_year[i as usize]).collect();
+        clean = clean_orig;
+        model_year = year_orig;
     }
     if chunks.is_empty() {
         let columns = metas
@@ -1884,6 +1921,7 @@ fn decode_rows(
                 list.push(std::mem::replace(&mut c.columns[*ci], placeholder));
             }
         }
+        let inv_ref = inv_indices.as_ref();
         let built: Vec<Result<(usize, ArrayRef), ArrowError>> = crate::install_batch_work(|| {
             by_col
                 .into_par_iter()
@@ -1901,6 +1939,13 @@ fn decode_rows(
                         concat(&refs).map_err(|e| {
                             ArrowError::Io(format!("assembling decoded column {}: {e}", meta.name))
                         })?
+                    };
+                    let arr = if let Some(inv) = inv_ref {
+                        arrow_select::take::take(&arr, inv, None).map_err(|e| {
+                            ArrowError::Io(format!("reordering decoded column {}: {e}", meta.name))
+                        })?
+                    } else {
+                        arr
                     };
                     Ok((ci, arr))
                 })
