@@ -468,6 +468,25 @@ impl RawStringColumn {
         col
     }
 
+    fn new_repeated(capacity: usize, count: usize, value: &str) -> Self {
+        let bytes = value.as_bytes();
+        let cap = capacity.max(count);
+        let mut offsets = Vec::with_capacity(cap.saturating_add(1));
+        offsets.push(0);
+        let mut values = Vec::with_capacity(cap.saturating_mul(bytes.len()));
+        if count > 0 {
+            fill_repeated_bytes(&mut values, bytes, count);
+            fill_linear_offsets(&mut offsets, 0, bytes.len() as i32, count);
+        }
+        Self {
+            values,
+            offsets,
+            nulls: None,
+            len: count,
+            capacity: cap,
+        }
+    }
+
     fn ensure_nulls(&mut self, rows: usize) {
         let need_bytes = rows.div_ceil(8);
         if let Some(bits) = &mut self.nulls {
@@ -600,6 +619,11 @@ enum ArrowColumn {
         capacity: usize,
         rows: usize,
     },
+    ConstStr {
+        value: &'static str,
+        capacity: usize,
+        rows: usize,
+    },
     Str(RawStringColumn),
     Int(Int64Builder),
     Float(Float64Builder),
@@ -620,6 +644,7 @@ impl ArrowColumn {
 
     fn constant_str(&self) -> Option<&str> {
         match self {
+            Self::ConstStr { value, rows, .. } if *rows > 0 => Some(*value),
             Self::Str(v) => v.constant_value(),
             _ => None,
         }
@@ -639,6 +664,14 @@ impl ArrowColumn {
                     new_empty_array(&dt)
                 } else {
                     NullTemplates::new(n).array(&dt)
+                }
+            }
+            Self::ConstStr { value, rows, .. } => {
+                let n = std::mem::take(rows);
+                if n == 0 {
+                    new_empty_array(&DataType::Utf8)
+                } else {
+                    build_constant_string_array(value, n, false)
                 }
             }
             Self::Str(v) => Arc::new(v.finish()),
@@ -661,6 +694,13 @@ impl ArrowColumn {
                     NullTemplates::new(rows).array(&dt)
                 }
             }
+            Self::ConstStr { value, rows, .. } => {
+                if rows == 0 {
+                    new_empty_array(&DataType::Utf8)
+                } else {
+                    build_constant_string_array(value, rows, false)
+                }
+            }
             Self::Str(v) => Arc::new(v.into_array()),
             Self::Int(mut v) => Arc::new(v.finish()),
             Self::Float(mut v) => Arc::new(v.finish()),
@@ -679,7 +719,15 @@ impl ColumnWriter for ArrowColumn {
                 let cap = *capacity;
                 match *dtype {
                     IdsDType::Str => {
-                        *self = Self::Str(RawStringColumn::new(cap, row, value.as_ref()));
+                        if row == 0 && crate::simd::eq_bytes_14(value.as_ref(), b"Not Applicable") {
+                            *self = Self::ConstStr {
+                                value: "Not Applicable",
+                                capacity: cap,
+                                rows: 1,
+                            };
+                        } else {
+                            *self = Self::Str(RawStringColumn::new(cap, row, value.as_ref()));
+                        }
                     }
                     IdsDType::Int => match value.parse::<i64>() {
                         Ok(n) => {
@@ -701,6 +749,20 @@ impl ColumnWriter for ArrowColumn {
                     },
                 }
             }
+            Self::ConstStr {
+                value: cval,
+                capacity,
+                rows,
+            } => {
+                debug_assert_eq!(*cval, "Not Applicable");
+                if row == *rows && crate::simd::eq_bytes_14(value.as_ref(), b"Not Applicable") {
+                    *rows += 1;
+                } else {
+                    let mut col = RawStringColumn::new_repeated(*capacity, *rows, cval);
+                    col.push(row, value.as_ref());
+                    *self = Self::Str(col);
+                }
+            }
             Self::Str(v) => v.push(row, value.as_ref()),
             Self::Int(v) => {
                 v.append_nulls(row - v.len());
@@ -716,6 +778,17 @@ impl ColumnWriter for ArrowColumn {
     fn finish_rows(&mut self, rows: usize) {
         match self {
             Self::Empty { rows: cur, .. } => *cur = rows,
+            Self::ConstStr {
+                value,
+                capacity,
+                rows: cur,
+            } => {
+                if rows > *cur {
+                    let mut col = RawStringColumn::new_repeated(*capacity, *cur, value);
+                    col.finish_rows(rows);
+                    *self = Self::Str(col);
+                }
+            }
             Self::Str(v) => v.finish_rows(rows),
             Self::Int(v) => v.append_nulls(rows - v.len()),
             Self::Float(v) => v.append_nulls(rows - v.len()),
@@ -733,7 +806,7 @@ mod results {
     impl ArrowColumn {
         fn len(&self) -> usize {
             match self {
-                Self::Empty { rows, .. } => *rows,
+                Self::Empty { rows, .. } | Self::ConstStr { rows, .. } => *rows,
                 Self::Str(v) => v.len,
                 Self::Int(v) => v.len(),
                 Self::Float(v) => v.len(),
@@ -2016,13 +2089,18 @@ fn chunks_to_dict(
 }
 
 fn fused_gather_strings(
-    col_chunks: Vec<ArrowColumn>,
+    mut col_chunks: Vec<ArrowColumn>,
     total_rows: usize,
     chunk_rows: usize,
     inv: &[u32],
     col_name: &str,
 ) -> Result<ArrayRef, ArrowError> {
     assert_eq!(inv.len(), total_rows);
+    for chunk in &mut col_chunks {
+        if let ArrowColumn::ConstStr { value, rows, .. } = *chunk {
+            *chunk = ArrowColumn::Str(RawStringColumn::new_repeated(rows, rows, value));
+        }
+    }
     let any_nulls = col_chunks.iter().any(|c| match c {
         ArrowColumn::Empty { rows, .. } => *rows > 0,
         ArrowColumn::Str(s) => s.nulls.is_some(),
@@ -2163,6 +2241,7 @@ fn fused_scatter_dict_strings(
     assert_eq!(order.len(), total_rows);
     let any_nulls = col_chunks.iter().any(|c| match c {
         ArrowColumn::Empty { rows, .. } => *rows > 0,
+        ArrowColumn::ConstStr { .. } => false,
         ArrowColumn::Str(s) => s.nulls.is_some(),
         _ => unreachable!("string column chunk"),
     });
@@ -2181,6 +2260,29 @@ fn fused_scatter_dict_strings(
         match chunk {
             ArrowColumn::Empty { rows, .. } => {
                 sorted_pos += *rows;
+            }
+            ArrowColumn::ConstStr { value, rows, .. } => {
+                let key = match dict.entry(value) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let k = i32::try_from(dict_offsets.len() - 1)
+                            .expect("a decoded dictionary column exceeds i32::MAX unique values");
+                        dict_values.extend_from_slice(value.as_bytes());
+                        let next_off = i32::try_from(dict_values.len())
+                            .expect("a decoded dictionary column holds over 2 GiB of unique text");
+                        dict_offsets.push(next_off);
+                        *entry.insert(k)
+                    }
+                };
+                for _ in 0..*rows {
+                    let orig_idx = order[sorted_pos] as usize;
+                    sorted_pos += 1;
+                    if let Some(bits) = &mut dst_nulls {
+                        bits[orig_idx >> 3] |= 1 << (orig_idx & 7);
+                        valid_count += 1;
+                    }
+                    keys[orig_idx] = key;
+                }
             }
             ArrowColumn::Str(s) => {
                 let src_vals = s.values.as_slice();
@@ -3601,6 +3703,55 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn arrow_column_const_str_transitions_match_raw_string_column() {
+        use std::borrow::Cow;
+        let cases: &[(&[Option<&str>], usize)] = &[
+            (
+                &[
+                    Some("Not Applicable"),
+                    Some("Not Applicable"),
+                    Some("Not Applicable"),
+                ],
+                3,
+            ),
+            (
+                &[
+                    Some("Not Applicable"),
+                    Some("Not Applicable"),
+                    Some("Other"),
+                ],
+                3,
+            ),
+            (&[Some("Not Applicable"), None, Some("Not Applicable")], 3),
+            (
+                &[Some("Not Applicable"), Some("Not Applicable"), None, None],
+                4,
+            ),
+            (&[None, Some("Not Applicable")], 2),
+        ];
+        for (rows, total) in cases {
+            let mut col = ArrowColumn::new(IdsDType::Str, *total);
+            let mut raw: Option<RawStringColumn> = None;
+            for (r, val) in rows.iter().enumerate() {
+                if let Some(s) = val {
+                    col.push_value(r, Cow::Borrowed(*s));
+                    match &mut raw {
+                        None => raw = Some(RawStringColumn::new(*total, r, s)),
+                        Some(rc) => rc.push(r, s),
+                    }
+                }
+            }
+            col.finish_rows(*total);
+            let mut rc = raw.expect("at least one non-null row");
+            rc.finish_rows(*total);
+            let got = col.into_array();
+            let expected: ArrayRef = Arc::new(rc.into_array());
+            got.to_data().validate_full().expect("valid array");
+            assert_eq!(got.as_ref(), expected.as_ref(), "mismatch for {rows:?}");
         }
     }
 
