@@ -159,11 +159,14 @@ unsafe fn vin_weighted_sum_17_neon(b: &[u8; 17]) -> Option<u16> {
     if vminvq_u8(val_p1) == 0 {
         return None;
     }
-    if !b[16].is_ascii_digit()
-        || !b[14].is_ascii_digit()
-        || !b[15].is_ascii_digit()
-        || !crate::checkdigit::is_my_char(b[9])
-    {
+    if !b[16].is_ascii_digit() || !b[14].is_ascii_digit() || !b[15].is_ascii_digit() {
+        return None;
+    }
+    // `val_p1 > 0` guarantees every byte in `b[0..16]` is in `[0-9A-HJ-NPR-Z]`,
+    // so `b[9] - b'0'` is in `0..=42` and the only invalid model-year chars left
+    // are `'0'`, `'U'`, and `'Z'`.
+    const MY_INVALID_MASK: u64 = (1u64 << 0) | (1u64 << (b'U' - b'0')) | (1u64 << (b'Z' - b'0'));
+    if ((MY_INVALID_MASK >> (b[9] - b'0')) & 1) != 0 {
         return None;
     }
     let vals = vsubq_u8(val_p1, vdupq_n_u8(1));
@@ -204,11 +207,14 @@ unsafe fn vin_weighted_sum_17_ssse3(b: &[u8; 17]) -> Option<u16> {
     if _mm_movemask_epi8(_mm_cmpeq_epi8(val_p1, _mm_setzero_si128())) != 0 {
         return None;
     }
-    if !b[16].is_ascii_digit()
-        || !b[14].is_ascii_digit()
-        || !b[15].is_ascii_digit()
-        || !crate::checkdigit::is_my_char(b[9])
-    {
+    if !b[16].is_ascii_digit() || !b[14].is_ascii_digit() || !b[15].is_ascii_digit() {
+        return None;
+    }
+    // `val_p1 > 0` guarantees every byte in `b[0..16]` is in `[0-9A-HJ-NPR-Z]`,
+    // so `b[9] - b'0'` is in `0..=42` and the only invalid model-year chars left
+    // are `'0'`, `'U'`, and `'Z'`.
+    const MY_INVALID_MASK: u64 = (1u64 << 0) | (1u64 << (b'U' - b'0')) | (1u64 << (b'Z' - b'0'));
+    if ((MY_INVALID_MASK >> (b[9] - b'0')) & 1) != 0 {
         return None;
     }
     let vals = _mm_sub_epi8(val_p1, _mm_set1_epi8(1));

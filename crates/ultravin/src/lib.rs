@@ -1514,9 +1514,88 @@ pub(crate) fn decode_full_cached<'a>(
     workspace: &mut DecodeWorkspace<'a>,
 ) -> (u64, bool) {
     let out = slot.get_or_insert_with(empty_result);
-    let mut miss = None;
     if workspace.results.wants_probe(table) {
-        out.vin = sanitize_into(input, std::mem::take(&mut out.vin));
+        if input.len() == 17 {
+            match workspace.results.probe(table, db, input, caller_year) {
+                result_cache::Probe::Hit(hit) => {
+                    let id = hit.id();
+                    let displaced = hit.fill(out);
+                    drop(hit);
+                    // `compute_key` already proved all 17 bytes are uppercase
+                    // valid VIN characters, so no `sanitize_into` scan is needed.
+                    out.vin.clear();
+                    out.vin.push_str(input);
+                    match displaced {
+                        Some(displaced) => workspace.park_elements(displaced),
+                        None => workspace.results.uncopied += 1,
+                    }
+                    #[cfg(debug_assertions)]
+                    assert_eq!(
+                        *out,
+                        decode_full(db, input, now_micros, current_year, caller_year),
+                        "result cache hit differs from a full decode of {input:?}"
+                    );
+                    return (id, false);
+                }
+                result_cache::Probe::Miss(index, key) => {
+                    out.vin.clear();
+                    out.vin.push_str(input);
+                    return decode_full_cached_miss(
+                        db,
+                        input,
+                        now_micros,
+                        current_year,
+                        caller_year,
+                        slot,
+                        table,
+                        workspace,
+                        Some((index, key)),
+                    );
+                }
+                result_cache::Probe::Skip => {}
+            }
+        }
+        return decode_full_cached_dirty_or_skip(
+            db,
+            input,
+            now_micros,
+            current_year,
+            caller_year,
+            slot,
+            table,
+            workspace,
+        );
+    }
+    decode_full_cached_miss(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        slot,
+        table,
+        workspace,
+        None,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_full_cached_dirty_or_skip<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    slot: &mut Option<DecodeResult<'a>>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+) -> (u64, bool) {
+    let out = slot.get_or_insert_with(empty_result);
+    out.vin = sanitize_into(input, std::mem::take(&mut out.vin));
+    let mut miss = None;
+    if out.vin != input {
         match workspace.results.probe(table, db, &out.vin, caller_year) {
             result_cache::Probe::Hit(hit) => {
                 let id = hit.id();
