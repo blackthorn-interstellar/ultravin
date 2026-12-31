@@ -641,7 +641,7 @@ impl Db {
         years: Option<&[Option<i32>]>,
         now_micros: i64,
         convert: C,
-        consume: F,
+        mut consume: F,
     ) -> Result<(), NativeStreamError>
     where
         S: AsRef<str> + Sync,
@@ -650,16 +650,25 @@ impl Db {
         F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T),
     {
         let order = install_batch_work(|| locality_order(inputs));
-        self.stream_at(
+        let already_sorted = order.is_none();
+        self.stream_with_table_at_try(
             inputs,
             order.as_deref(),
+            already_sorted,
             native_stream::Years::each(years),
             now_micros,
             native_auto::batch_config(inputs.len()),
-            result_cache::configured_entries(),
+            &result_cache::Table::new(result_cache::configured_entries().min(inputs.len())),
             convert,
-            consume,
+            |batch, output| {
+                consume(batch, output);
+                Ok::<(), std::convert::Infallible>(())
+            },
         )
+        .map_err(|err| match err {
+            native_stream::StreamConsumerError::Stream(err) => err,
+            native_stream::StreamConsumerError::Consumer(never) => match never {},
+        })
     }
 
     /// [`Self::batch_stream_at`] reusing a caller-owned result table across chunks.
@@ -680,9 +689,11 @@ impl Db {
         F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T),
     {
         let order = install_batch_work(|| locality_order(inputs));
+        let already_sorted = order.is_none();
         match self.stream_with_table_at_try(
             inputs,
             order.as_deref(),
+            already_sorted,
             native_stream::Years::each(years),
             now_micros,
             native_auto::batch_config(inputs.len()),
@@ -1182,11 +1193,14 @@ fn locality_order<S: AsRef<str> + Sync>(inputs: &[S]) -> Option<Vec<u32>> {
     Some(order)
 }
 
+#[inline]
 fn locality_key(input: &str) -> u64 {
     let bytes = input.as_bytes();
+    if let Some(first8) = bytes.first_chunk::<8>() {
+        return u64::from_be_bytes(*first8);
+    }
     let mut key = [0u8; 8];
-    let len = bytes.len().min(8);
-    key[..len].copy_from_slice(&bytes[..len]);
+    key[..bytes.len()].copy_from_slice(bytes);
     u64::from_be_bytes(key)
 }
 

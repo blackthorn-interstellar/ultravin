@@ -511,6 +511,8 @@ struct Job<'a, 'db, S, C> {
     inputs: &'a [S],
     /// The input index of each stream row, or input order.
     order: Option<&'a [u32]>,
+    /// True when the caller already proved `inputs` is sorted by `locality_key`.
+    already_sorted: bool,
     years: Years<'a>,
     now_micros: i64,
     current_year: i32,
@@ -582,7 +584,7 @@ fn worker<'db, S, T, C>(
                 }
                 let hits = decode_workspace.results.hits();
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let need_sort = if job.order.is_some() {
+                    let need_sort = if job.order.is_some() || job.already_sorted {
                         false
                     } else {
                         let mut prev = 0u64;
@@ -859,6 +861,7 @@ impl Db {
         self.stream_with_table_at_try(
             inputs,
             order,
+            false,
             years,
             now_micros,
             config,
@@ -875,6 +878,7 @@ impl Db {
         &'db self,
         inputs: &[S],
         order: Option<&[u32]>,
+        already_sorted: bool,
         years: Years<'_>,
         now_micros: i64,
         config: NativeStreamConfig,
@@ -928,6 +932,7 @@ impl Db {
             db: self,
             inputs,
             order,
+            already_sorted,
             years,
             now_micros,
             current_year: current_year_at(now_micros),

@@ -82,6 +82,7 @@ impl Db {
         self.stream_with_table_at_try(
             inputs,
             None,
+            false,
             Years::each(years),
             now_micros,
             config,
