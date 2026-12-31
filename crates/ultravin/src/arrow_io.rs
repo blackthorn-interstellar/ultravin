@@ -528,6 +528,7 @@ impl RawStringColumn {
         }
     }
 
+    #[cfg(any(test, feature = "parquet"))]
     fn finish(&mut self) -> arrow_array::StringArray {
         let len = std::mem::take(&mut self.len);
         let values = std::mem::take(&mut self.values);
@@ -545,6 +546,25 @@ impl RawStringColumn {
             arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
                 values.into(),
+                nulls,
+            )
+        }
+    }
+
+    fn into_array(self) -> arrow_array::StringArray {
+        let nulls = self.nulls.map(|bits| {
+            arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
+                arrow_buffer::Buffer::from_vec(bits),
+                0,
+                self.len,
+            ))
+        });
+        // SAFETY: `offsets` starts at 0, grows monotonically by valid UTF-8 byte
+        // lengths, and `nulls` (when present) has length `self.len`.
+        unsafe {
+            arrow_array::StringArray::new_unchecked(
+                arrow_buffer::OffsetBuffer::new_unchecked(self.offsets.into()),
+                self.values.into(),
                 nulls,
             )
         }
@@ -575,6 +595,7 @@ impl ArrowColumn {
         matches!(self, Self::Empty { .. })
     }
 
+    #[cfg(feature = "parquet")]
     fn finish(&mut self) -> ArrayRef {
         match self {
             Self::Empty { dtype, rows, .. } => {
@@ -593,6 +614,26 @@ impl ArrowColumn {
             Self::Str(v) => Arc::new(v.finish()),
             Self::Int(v) => Arc::new(v.finish()),
             Self::Float(v) => Arc::new(v.finish()),
+        }
+    }
+
+    fn into_array(self) -> ArrayRef {
+        match self {
+            Self::Empty { dtype, rows, .. } => {
+                let dt = match dtype {
+                    IdsDType::Str => DataType::Utf8,
+                    IdsDType::Int => DataType::Int64,
+                    IdsDType::Float => DataType::Float64,
+                };
+                if rows == 0 {
+                    new_empty_array(&dt)
+                } else {
+                    NullTemplates::new(rows).array(&dt)
+                }
+            }
+            Self::Str(v) => Arc::new(v.into_array()),
+            Self::Int(mut v) => Arc::new(v.finish()),
+            Self::Float(mut v) => Arc::new(v.finish()),
         }
     }
 }
@@ -1041,16 +1082,28 @@ struct Runs {
 
 impl Runs {
     fn of(slot: &[u32], distinct: usize) -> Self {
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for &s in slot {
+        let mut runs: Vec<(u32, u32)> = Vec::with_capacity(distinct.min(slot.len()));
+        if let Some((&first, rest)) = slot.split_first() {
             assert!(
-                (s as usize) < distinct,
-                "run index {s} out of bounds for {distinct} distinct rows"
+                (first as usize) < distinct,
+                "run index {first} out of bounds for {distinct} distinct rows"
             );
-            match runs.last_mut() {
-                Some((last, n)) if *last == s => *n += 1,
-                _ => runs.push((s, 1)),
+            let mut cur = first;
+            let mut n = 1u32;
+            for &s in rest {
+                assert!(
+                    (s as usize) < distinct,
+                    "run index {s} out of bounds for {distinct} distinct rows"
+                );
+                if s == cur {
+                    n += 1;
+                } else {
+                    runs.push((cur, n));
+                    cur = s;
+                    n = 1;
+                }
             }
+            runs.push((cur, n));
         }
         Self {
             runs,
@@ -1114,16 +1167,17 @@ impl Runs {
             DataType::Utf8 if dictionary => Values::Dict(Vec::with_capacity(self.rows)),
             DataType::Utf8 => {
                 let offsets = column.as_string::<i32>().value_offsets();
-                let bytes: usize = offsets
+                let bytes: u64 = offsets
                     .windows(2)
                     .zip(counts)
-                    .map(|(w, &c)| (w[1] - w[0]) as usize * c as usize)
+                    .map(|(w, &c)| u64::from((w[1] - w[0]) as u32) * u64::from(c))
                     .sum();
                 // As a `StringBuilder` would, refuse what `i32` offsets cannot hold.
-                assert!(
-                    i32::try_from(bytes).is_ok(),
-                    "a decoded text column holds over 2 GiB in one batch"
-                );
+                let bytes = usize::try_from(
+                    i32::try_from(bytes)
+                        .expect("a decoded text column holds over 2 GiB in one batch"),
+                )
+                .expect("non-negative i32 fits in usize");
                 Values::Str(Vec::with_capacity(bytes), Vec::with_capacity(self.rows + 1))
             }
             DataType::Int64 => Values::Int(Vec::with_capacity(self.rows)),
@@ -1220,17 +1274,16 @@ impl Runs {
                 continue;
             }
             let val = column.value(s);
-            let key = match dict.get(val) {
-                Some(&k) => k,
-                None => {
-                    let k = i32::try_from(dict.len())
+            let key = match dict.entry(val) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let k = i32::try_from(dict_offsets.len() - 1)
                         .expect("a decoded dictionary column exceeds i32::MAX unique values");
                     dict_values.extend_from_slice(val.as_bytes());
                     let next_off = i32::try_from(dict_values.len())
                         .expect("a decoded dictionary column holds over 2 GiB of unique text");
                     dict_offsets.push(next_off);
-                    dict.insert(val, k);
-                    k
+                    *entry.insert(k)
                 }
             };
             remap.push(key);
@@ -1733,17 +1786,16 @@ fn chunks_to_dict(
                 bits[row >> 3] |= 1 << (row & 7);
             }
             let val = arr.value(i);
-            let key = match dict.get(val) {
-                Some(&k) => k,
-                None => {
-                    let k = i32::try_from(dict.len())
+            let key = match dict.entry(val) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let k = i32::try_from(dict_offsets.len() - 1)
                         .expect("a decoded dictionary column exceeds i32::MAX unique values");
                     dict_values.extend_from_slice(val.as_bytes());
                     let next_off = i32::try_from(dict_values.len())
                         .expect("a decoded dictionary column holds over 2 GiB of unique text");
                     dict_offsets.push(next_off);
-                    dict.insert(val, k);
-                    k
+                    *entry.insert(k)
                 }
             };
             keys.push(key);
@@ -1819,9 +1871,9 @@ fn decode_rows(
         let built: Vec<Result<(usize, ArrayRef), ArrowError>> = crate::install_batch_work(|| {
             by_col
                 .into_par_iter()
-                .map(|(ci, meta, mut col_chunks)| {
+                .map(|(ci, meta, col_chunks)| {
                     let parts: Vec<ArrayRef> =
-                        col_chunks.iter_mut().map(ArrowColumn::finish).collect();
+                        col_chunks.into_iter().map(ArrowColumn::into_array).collect();
                     let arr = if dictionary && meta.dtype == IdsDType::Str {
                         Arc::new(chunks_to_dict(&parts, total_rows)) as ArrayRef
                     } else if parts.len() == 1 {

@@ -27,11 +27,21 @@ impl FxHasher {
 impl Hasher for FxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let (words, rest) = bytes.as_chunks::<8>();
+        let (words, mut rest) = bytes.as_chunks::<8>();
         for word in words {
             self.add(u64::from_ne_bytes(*word));
         }
-        for &b in rest {
+        if rest.len() >= 4 {
+            let (head, tail) = rest.split_at(4);
+            self.add(u32::from_ne_bytes(head.try_into().unwrap()) as u64);
+            rest = tail;
+        }
+        if rest.len() >= 2 {
+            let (head, tail) = rest.split_at(2);
+            self.add(u16::from_ne_bytes(head.try_into().unwrap()) as u64);
+            rest = tail;
+        }
+        if let Some(&b) = rest.first() {
             self.add(b as u64);
         }
     }

@@ -305,14 +305,13 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
         inputs
             .par_chunks(chunk_rows)
             .enumerate()
-            .map(|(chunk_index, vins)| {
+            .map_init(crate::DecodeWorkspace::default, |workspace, (chunk_index, vins)| {
                 let mut columns: Vec<_> = metas
                     .iter()
                     .map(|m| make_column(m.dtype, vins.len()))
                     .collect();
                 let mut model_year = Vec::with_capacity(vins.len());
                 let mut clean = Vec::with_capacity(vins.len());
-                let mut workspace = crate::DecodeWorkspace::default();
                 for (row, vin) in vins.iter().enumerate() {
                     let input_index = chunk_index * chunk_rows + row;
                     let mut r = crate::decode_items_with_workspace(
@@ -321,7 +320,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                         now_micros,
                         current_year,
                         crate::year_at(years, input_index),
-                        &mut workspace,
+                        workspace,
                     );
                     let defaults = r.default_records();
                     model_year.push(r.model_year);
