@@ -1405,9 +1405,9 @@ pub fn seeded(db: &Db, current_year: i32, limit: usize) -> Vec<String> {
 
 /// One VIN per descriptor `vpic.VinDescriptor` pins to a model year.
 pub(crate) fn pinned_vins(db: &Db) -> Vec<String> {
-    let mut descriptors: Vec<_> = db.descriptor_years().keys().collect();
+    let mut descriptors = db.descriptor_years().keys();
     descriptors.sort_unstable();
-    let vin = |descriptor: &String| {
+    let vin = |descriptor: String| {
         let mut vin = [FILL_SERIAL; 17];
         for (slot, byte) in vin.iter_mut().zip(descriptor.bytes()) {
             *slot = byte;

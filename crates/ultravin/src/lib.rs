@@ -1378,9 +1378,8 @@ struct Pass<'a> {
     /// Default rows left out of `items`: the vehicle type, and the item count
     /// they would have followed (before the correction items).
     defaults: Option<(i32, usize)>,
-    codes: Vec<i32>,
-    corrected_vin: String,
-    check_digit_valid: bool,
+    err: errors::ErrorState,
+    corrections_appended: bool,
 }
 
 /// Normalize raw decode input into the byte-safe VIN the engine works on.
@@ -2260,7 +2259,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
     let mut do3and4 = true;
 
     // Pass 1: a year pinned to the descriptor replaces every other pass.
-    let dmy = db.descriptor_years().get(&descriptor).copied();
+    let dmy = db.descriptor_years().get(&descriptor);
     let dmy = dmy.filter(|y| (1980..=v_limit).contains(y));
     if let Some(dmy) = dmy {
         do3and4 = false;
@@ -2307,7 +2306,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                     workspace,
                 )
                 .expect("the first pass is never pruned");
-                do3and4 = p.codes.contains(&8) && plan.rmy.is_some();
+                do3and4 = p.err.codes.contains(&8) && plan.rmy.is_some();
                 passes.push(p);
             }
         }
@@ -2382,6 +2381,9 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
         mask: decode::default_mask(db, vehicle_type, &items[..at]),
         at: at - items[..at].iter().filter(|it| it.to_be_qced).count(),
     });
+    if !best.corrections_appended {
+        append_corrections(db, &mut items, &best.err, &descriptor);
+    }
     // QC filtering belongs after scoring, before every output shape.
     items.retain(|it| !it.to_be_qced);
 
@@ -2391,9 +2393,9 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
         wmi: var_wmi,
         descriptor,
         model_year: best.model_year,
-        error_codes: best.codes,
-        check_digit_valid: best.check_digit_valid,
-        corrected_vin: best.corrected_vin,
+        error_codes: best.err.codes,
+        check_digit_valid: best.err.check_digit_valid,
+        corrected_vin: best.err.corrected_vin,
         items,
         defaults,
     }
@@ -2404,7 +2406,13 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
 fn best_error_value(passes: &[Pass]) -> i32 {
     passes
         .iter()
-        .map(|p| p.codes.iter().map(|c| tables::errorcode_weight(*c)).sum())
+        .map(|p| {
+            p.err
+                .codes
+                .iter()
+                .map(|c| tables::errorcode_weight(*c))
+                .sum()
+        })
         .max()
         .unwrap_or(i32::MIN)
 }
@@ -2431,6 +2439,12 @@ fn run_pass<'a>(
     // additional code weights are non-positive, so this bounds either score.
     let ceiling = tables::errorcode_weight(7).max(tables::errorcode_weight(8));
     if error_floor > ceiling && !db.may_have_pattern_rows_for(context.public_wmi, model_year) {
+        return None;
+    }
+    if error12 && error_floor > tables::errorcode_weight(12) {
+        return None;
+    }
+    if error_floor > -100 && errors::has_charset_error(db, vin, var_wmi, model_year) {
         return None;
     }
     let core = decode::decode_core_into(
@@ -2467,22 +2481,20 @@ fn run_pass<'a>(
         .defaults
         .map(|vehicle_type| (vehicle_type, core.items.len()));
     let mut items = core.items;
-    let (codes_csv, error_text) = correction_text(db, &err);
-    append_correction(&mut items, 142, err.corrected_vin.clone());
-    append_correction(&mut items, 143, codes_csv);
-    append_correction(&mut items, 144, err.error_bytes);
-    append_correction(&mut items, 156, err.additional_info);
-    append_correction(&mut items, 191, error_text);
-    append_correction(&mut items, 196, descriptor.to_string());
+    let corrections_appended = if db.correction_elements_unweighted() {
+        false
+    } else {
+        append_corrections(db, &mut items, &err, descriptor);
+        true
+    };
 
     Some(Pass {
         id,
         model_year,
         items,
         defaults,
-        codes: err.codes,
-        corrected_vin: err.corrected_vin,
-        check_digit_valid: err.check_digit_valid,
+        err,
+        corrections_appended,
     })
 }
 
@@ -2513,6 +2525,7 @@ type Score = (i32, i32, i32, Option<i32>);
 
 fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
     let error_value: i32 = pass
+        .err
         .codes
         .iter()
         .map(|c| tables::errorcode_weight(*c))
@@ -2948,12 +2961,45 @@ fn correction_text<'a>(
     )
 }
 
+fn append_corrections<'a>(
+    db: &'a Db,
+    items: &mut Vec<decode::DecodingItem<'a>>,
+    err: &errors::ErrorState,
+    descriptor: &str,
+) {
+    let (codes_csv, error_text) = correction_text(db, err);
+    append_correction_str(items, 142, err.corrected_vin.as_str());
+    append_correction(items, 143, codes_csv);
+    append_correction_str(items, 144, err.error_bytes.as_str());
+    append_correction(items, 156, err.additional_info.clone());
+    append_correction(items, 191, error_text);
+    append_correction_str(items, 196, descriptor);
+}
+
+fn append_correction_str<'a>(
+    items: &mut Vec<decode::DecodingItem<'a>>,
+    element_id: i32,
+    value: &str,
+) {
+    let cow = if value.is_empty() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::borrow::Cow::Owned(value.to_owned())
+    };
+    append_correction(items, element_id, cow);
+}
+
 fn append_correction<'a>(
     items: &mut Vec<decode::DecodingItem<'a>>,
     element_id: i32,
     value: impl Into<std::borrow::Cow<'a, str>>,
 ) {
     let value = value.into();
+    let attribute_id = if value.is_empty() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        value.clone()
+    };
     items.push(decode::DecodingItem {
         created_on: tables::NULL_I64,
         pattern_id: tables::NULL_I32,
@@ -2961,7 +3007,7 @@ fn append_correction<'a>(
         vin_schema_id: tables::NULL_I32,
         wmi_id: tables::NULL_I32,
         element_id,
-        attribute_id: value.clone(),
+        attribute_id,
         value,
         source: std::borrow::Cow::Borrowed("Corrections"),
         priority: 999,

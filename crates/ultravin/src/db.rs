@@ -147,9 +147,12 @@ pub struct Db {
     /// a hash set, so crafted VINs can at worst saturate it (every lookup then
     /// takes the exact search), never build probe chains.
     vinexception_filter: OnceLock<VinExceptionFilter>,
-    /// `vpic.VinDescriptor`: descriptor -> model year. Randomly seeded, like
-    /// `engine_name_index`.
-    descriptor_years: OnceLock<std::collections::HashMap<String, i32>>,
+    /// `vpic.VinDescriptor`: descriptor -> model year, keyed by raw 8-byte
+    /// descriptor words with FxHash instead of SipHash.
+    descriptor_years: OnceLock<DescriptorYears>,
+    /// True iff all correction elements (142,143,144,156,191,196) have NULL weight,
+    /// letting losing passes skip building correction items.
+    correction_elements_unweighted: OnceLock<bool>,
     /// 3-byte prefixes of 17-byte `vinexception` rows with `checkdigit = true`,
     /// letting the result cache skip `vinexception_checkdigit` for other WMIs.
     vinexception_prefixes: OnceLock<crate::hash::IntSet<[u8; 3]>>,
@@ -174,6 +177,38 @@ pub struct Db {
     pattern_lookups: std::sync::atomic::AtomicU32,
     /// `vinschemaid -> pattern` slice bounds, built lazily on batch workloads.
     pattern_ranges: OnceLock<Option<RowIndex>>,
+}
+
+pub(crate) struct DescriptorYears {
+    fixed8: IntMap<u64, i32>,
+    other: IntMap<Box<str>, i32>,
+}
+
+impl DescriptorYears {
+    #[inline]
+    pub(crate) fn get(&self, descriptor: &str) -> Option<i32> {
+        if descriptor.len() == 8 {
+            if let Some(&bytes) = descriptor.as_bytes().first_chunk::<8>() {
+                return self.fixed8.get(&u64::from_ne_bytes(bytes)).copied();
+            }
+        }
+        if self.other.is_empty() {
+            None
+        } else {
+            self.other.get(descriptor).copied()
+        }
+    }
+
+    pub(crate) fn keys(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.fixed8.len() + self.other.len());
+        for &k in self.fixed8.keys() {
+            if let Ok(s) = std::str::from_utf8(&k.to_ne_bytes()) {
+                out.push(s.to_owned());
+            }
+        }
+        out.extend(self.other.keys().map(|k| k.as_ref().to_owned()));
+        out
+    }
 }
 
 struct VinExceptionFilter {
@@ -270,6 +305,7 @@ impl Db {
             default_templates: OnceLock::new(),
             vinexception_filter: OnceLock::new(),
             descriptor_years: OnceLock::new(),
+            correction_elements_unweighted: OnceLock::new(),
             vinexception_prefixes: OnceLock::new(),
             make_texts: OnceLock::new(),
             conversion_sources: OnceLock::new(),
@@ -1024,13 +1060,39 @@ impl Db {
     }
 
     /// Every VIN descriptor `vpic.VinDescriptor` pins, with its model year.
-    pub(crate) fn descriptor_years(&self) -> &std::collections::HashMap<String, i32> {
+    pub(crate) fn descriptor_years(&self) -> &DescriptorYears {
         self.descriptor_years.get_or_init(|| {
             let tag = crate::tables::tag_of_table(crate::tables::VIN_DESCRIPTOR);
-            let rows = self.a().lookups.iter();
-            rows.filter(|r| Some(r.tag.to_native()) == tag)
-                .map(|r| (self.s(r.name.to_native()).to_string(), r.id.to_native()))
-                .collect()
+            let mut fixed8 = IntMap::default();
+            let mut other = IntMap::default();
+            for r in self
+                .a()
+                .lookups
+                .iter()
+                .filter(|r| Some(r.tag.to_native()) == tag)
+            {
+                let name = self.s(r.name.to_native());
+                let year = r.id.to_native();
+                if name.len() == 8 {
+                    if let Some(&bytes) = name.as_bytes().first_chunk::<8>() {
+                        fixed8.insert(u64::from_ne_bytes(bytes), year);
+                        continue;
+                    }
+                }
+                other.insert(name.into(), year);
+            }
+            DescriptorYears { fixed8, other }
+        })
+    }
+
+    /// True iff none of the correction elements (142,143,144,156,191,196) carry
+    /// a scoring weight, so losing passes can skip appending correction items.
+    pub(crate) fn correction_elements_unweighted(&self) -> bool {
+        *self.correction_elements_unweighted.get_or_init(|| {
+            [142, 143, 144, 156, 191, 196].into_iter().all(|id| {
+                self.element_by_id(id)
+                    .is_none_or(|e| e.weight.to_native() == crate::tables::NULL_I32)
+            })
         })
     }
 

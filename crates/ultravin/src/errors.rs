@@ -551,6 +551,63 @@ pub(crate) fn valid_charset<'a>(
     db.valid_charset_cache().get(db, wmi, year)
 }
 
+/// Zero-allocation check matching `errorcode`'s E1/E2 scan: returns `true` iff
+/// at least one position in `4..=min(n, vlen)` (skipping 9 and 10) fails the
+/// WMI/year correction charset, guaranteeing ErrorValue <= -100 (code 2/3/4/5).
+pub(crate) fn has_charset_error(
+    db: &Db,
+    vin: &str,
+    var_wmi: &str,
+    model_year: Option<i32>,
+) -> bool {
+    let wmi_len = if var_wmi.is_ascii() {
+        var_wmi.len()
+    } else {
+        var_wmi.chars().count()
+    };
+    if wmi_len < 3 {
+        return false;
+    }
+    let Some(chars) = valid_charset(db, var_wmi, model_year) else {
+        return false;
+    };
+    let vin_ascii = vin.is_ascii();
+    let vbytes = vin.as_bytes();
+    let vin_chars = (!vin_ascii).then(|| VinChars::new(vin));
+    let vlen = if vin_ascii {
+        vbytes.len() as i32
+    } else {
+        vin_chars
+            .as_ref()
+            .expect("initialized for non-ASCII")
+            .as_slice()
+            .len() as i32
+    };
+    let n: i32 = if wmi_len == 6 { 11 } else { 14 };
+    let mut i = 3i32;
+    while i < n && i < vlen {
+        i += 1;
+        if i == 9 || i == 10 {
+            continue;
+        }
+        let slot = (i - 4) as usize;
+        if slot < 11 && !chars.is_empty(slot) {
+            let var_c = if vin_ascii {
+                char::from(vbytes[(i - 1) as usize])
+            } else {
+                vin_chars
+                    .as_ref()
+                    .expect("initialized for non-ASCII")
+                    .as_slice()[(i - 1) as usize]
+            };
+            if !chars.contains(slot, var_c) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `substring(vin,1,pos-1) || rep || substring(vin, pos+1, 17-pos)`.
 fn build_replace(vb: &[char], pos: i32, rep: &str) -> String {
     let p = pos as usize;
