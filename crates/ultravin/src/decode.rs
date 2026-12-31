@@ -150,8 +150,25 @@ impl PatternScan {
         let hits = &mut self.storage.hit_vectors[slot];
         index.hits_into(db, keys, hits);
         let sorted = index.rows_sorted_by_id;
-        if sorted && !hits.is_sorted() {
-            hits.sort_unstable();
+        if sorted {
+            let n = hits.len();
+            if n <= 32 {
+                // Inline insertion sort avoids `sort_unstable` overhead and a
+                // separate `is_sorted` pass when 2-4 matched groups interleave.
+                for i in 1..n {
+                    let key = hits[i];
+                    if key < hits[i - 1] {
+                        let mut j = i;
+                        while j > 0 && hits[j - 1] > key {
+                            hits[j] = hits[j - 1];
+                            j -= 1;
+                        }
+                        hits[j] = key;
+                    }
+                }
+            } else if !hits.is_sorted() {
+                hits.sort_unstable();
+            }
         }
         if self.storage.inline_len < self.storage.inline_schemas.len() {
             self.storage.inline_schemas[self.storage.inline_len] = (schema_id, slot as u16, sorted);

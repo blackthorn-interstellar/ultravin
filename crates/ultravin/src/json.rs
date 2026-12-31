@@ -475,8 +475,11 @@ pub(crate) fn encode_raw_flat_into<'a>(
     }
     let defaults = raw.default_records();
     const RANK_WORDS: usize = 4;
+    const MAX_INLINE_DUPS: usize = 8;
     let mut ranked = [0u64; RANK_WORDS];
     let mut item_at = [std::mem::MaybeUninit::<u16>::uninit(); RANK_WORDS * 64];
+    let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
+    let mut dup_len = 0usize;
     let ranks = db.output_ranks();
     let mut placed_count = 0usize;
     let placed = raw.items.len() <= usize::from(u16::MAX)
@@ -489,8 +492,16 @@ pub(crate) fn encode_raw_flat_into<'a>(
                 return true;
             }
             let (word, bit) = (usize::from(rank / 64), rank % 64);
-            if word >= RANK_WORDS || ranked[word] >> bit & 1 != 0 {
+            if word >= RANK_WORDS {
                 return false;
+            }
+            if ranked[word] >> bit & 1 != 0 {
+                if dup_len >= MAX_INLINE_DUPS {
+                    return false;
+                }
+                dups[dup_len] = (rank, index as u16);
+                dup_len += 1;
+                return true;
             }
             ranked[word] |= 1 << bit;
             // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
@@ -570,23 +581,48 @@ pub(crate) fn encode_raw_flat_into<'a>(
             }
             // SAFETY: bit set in `ranked` guarantees `item_at[rank]` was written with `< items.len()`.
             let index = usize::from(unsafe { *item_at[rank as usize].assume_init_ref() });
-            let it = &mut items[index];
-            let id = it.element_id;
-            if templates
-                .get(id as usize)
-                .and_then(Option::as_ref)
-                .is_some()
-            {
-                let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-                    crate::resolve::felement_attribute_value(
-                        db,
-                        id,
-                        std::mem::take(&mut it.attribute_id),
-                    )
-                } else {
-                    crate::scrub_value(std::mem::take(&mut it.value))
+            let id = items[index].element_id;
+            if let Some(template) = templates.get(id as usize).and_then(Option::as_ref) {
+                let first = {
+                    let it = &mut items[index];
+                    if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+                        crate::resolve::felement_attribute_value(
+                            db,
+                            id,
+                            std::mem::take(&mut it.attribute_id),
+                        )
+                    } else {
+                        crate::scrub_value(std::mem::take(&mut it.value))
+                    }
                 };
-                write_pair_cursor(&mut cursor, templates, &mut first_attr, id, value.as_ref());
+                if crate::tables::is_exempt(id) && dup_len != 0 {
+                    if !first_attr {
+                        cursor.push_byte(b',');
+                    }
+                    first_attr = false;
+                    cursor.push_bytes(&template.flat_key);
+                    cursor.push_byte(b'[');
+                    cursor.push_string(first.as_ref());
+                    for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                        if u32::from(dup_rank) == rank {
+                            let dit = &mut items[usize::from(dup_idx)];
+                            let dval = if crate::simd::eq_bytes_3(&dit.value, b"XXX") {
+                                crate::resolve::felement_attribute_value(
+                                    db,
+                                    id,
+                                    std::mem::take(&mut dit.attribute_id),
+                                )
+                            } else {
+                                crate::scrub_value(std::mem::take(&mut dit.value))
+                            };
+                            cursor.push_byte(b',');
+                            cursor.push_string(dval.as_ref());
+                        }
+                    }
+                    cursor.push_byte(b']');
+                } else {
+                    write_pair_cursor(&mut cursor, templates, &mut first_attr, id, first.as_ref());
+                }
             }
         }
     }

@@ -2364,8 +2364,11 @@ impl<'a> RawResult<'a> {
         }
         let defaults = self.default_records();
         const RANK_WORDS: usize = 4;
+        const MAX_INLINE_DUPS: usize = 8;
         let mut ranked = [0u64; RANK_WORDS];
         let mut item_at = [std::mem::MaybeUninit::<u16>::uninit(); RANK_WORDS * 64];
+        let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
+        let mut dup_len = 0usize;
         let ranks = self.db.output_ranks();
         let mut placed_count = 0usize;
         let placed = self.items.len() <= usize::from(u16::MAX)
@@ -2378,8 +2381,16 @@ impl<'a> RawResult<'a> {
                     return true;
                 }
                 let (word, bit) = (usize::from(rank / 64), rank % 64);
-                if word >= RANK_WORDS || ranked[word] >> bit & 1 != 0 {
+                if word >= RANK_WORDS {
                     return false;
+                }
+                if ranked[word] >> bit & 1 != 0 {
+                    if dup_len >= MAX_INLINE_DUPS {
+                        return false;
+                    }
+                    dups[dup_len] = (rank, index as u16);
+                    dup_len += 1;
+                    return true;
                 }
                 ranked[word] |= 1 << bit;
                 // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
@@ -2428,26 +2439,45 @@ impl<'a> RawResult<'a> {
                 }
                 // SAFETY: bit set in `ranked` guarantees `item_at[rank]` was written with `< self.items.len()`.
                 let index = usize::from(unsafe { *item_at[rank as usize].assume_init_ref() });
-                let it = &mut self.items[index];
-                if let Some(meta) = projection_meta(it.element_id) {
-                    let value = if simd::eq_bytes_3(&it.value, b"XXX") {
-                        resolve::felement_attribute_value(
-                            db,
-                            it.element_id,
-                            std::mem::take(&mut it.attribute_id),
-                        )
-                    } else {
-                        scrub_value(std::mem::take(&mut it.value))
-                    }
-                    .into_owned();
-                    attributes.push((
-                        &meta.variable,
-                        if tables::is_exempt(it.element_id) {
-                            FlatValue::Many(vec![value])
+                let id = self.items[index].element_id;
+                if let Some(meta) = projection_meta(id) {
+                    let first = {
+                        let it = &mut self.items[index];
+                        if simd::eq_bytes_3(&it.value, b"XXX") {
+                            resolve::felement_attribute_value(
+                                db,
+                                id,
+                                std::mem::take(&mut it.attribute_id),
+                            )
                         } else {
-                            FlatValue::One(value)
-                        },
-                    ));
+                            scrub_value(std::mem::take(&mut it.value))
+                        }
+                        .into_owned()
+                    };
+                    if tables::is_exempt(id) {
+                        let mut values = vec![first];
+                        if dup_len != 0 {
+                            for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                                if u32::from(dup_rank) == rank {
+                                    let dit = &mut self.items[usize::from(dup_idx)];
+                                    let dval = if simd::eq_bytes_3(&dit.value, b"XXX") {
+                                        resolve::felement_attribute_value(
+                                            db,
+                                            id,
+                                            std::mem::take(&mut dit.attribute_id),
+                                        )
+                                    } else {
+                                        scrub_value(std::mem::take(&mut dit.value))
+                                    }
+                                    .into_owned();
+                                    values.push(dval);
+                                }
+                            }
+                        }
+                        attributes.push((&meta.variable, FlatValue::Many(values)));
+                    } else {
+                        attributes.push((&meta.variable, FlatValue::One(first)));
+                    }
                 }
             }
         }
@@ -2604,6 +2634,8 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             caller_year.is_some_and(|yc| yc != dmy),
             &mut scan,
             i32::MIN,
+            None,
+            caller_year,
             &context,
             workspace,
         ));
@@ -2630,6 +2662,8 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                     true,
                     &mut scan,
                     i32::MIN,
+                    None,
+                    caller_year,
                     &context,
                     workspace,
                 )
@@ -2648,6 +2682,12 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
         } else {
             i32::MIN
         };
+        let max_err3 = if e12 { tables::errorcode_weight(12) } else { 0 };
+        let best_so_far = if prune && floor >= max_err3 && db.correction_elements_unweighted() {
+            best_pass_with_score(&passes, db, caller_year)
+        } else {
+            None
+        };
         passes.extend(run_pass(
             db,
             &vin,
@@ -2661,6 +2701,8 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             e12,
             &mut scan,
             floor,
+            best_so_far,
+            caller_year,
             &context,
             workspace,
         ));
@@ -2671,6 +2713,12 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                 best_error_value(&passes)
             } else {
                 i32::MIN
+            };
+            let max_err4 = if e12 { tables::errorcode_weight(12) } else { 0 };
+            let best_so_far = if prune && floor >= max_err4 && db.correction_elements_unweighted() {
+                best_pass_with_score(&passes, db, caller_year)
+            } else {
+                None
             };
             passes.extend(run_pass(
                 db,
@@ -2685,6 +2733,8 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                 e12,
                 &mut scan,
                 floor,
+                best_so_far,
+                caller_year,
                 &context,
                 workspace,
             ));
@@ -2760,6 +2810,8 @@ fn run_pass<'a>(
     error12: bool,
     scan: &mut decode::PatternScan,
     error_floor: i32,
+    best_so_far: Option<(i32, Score)>,
+    caller_year: Option<i32>,
     context: &VinPassContext<'a>,
     workspace: &mut DecodeWorkspace<'a>,
 ) -> Option<Pass<'a>> {
@@ -2792,6 +2844,26 @@ fn run_pass<'a>(
     {
         workspace.put_items(core.items);
         return None;
+    }
+    if let Some((best_id, best_score)) = best_so_far {
+        let max_possible_err = if error12 {
+            tables::errorcode_weight(12)
+        } else {
+            0
+        };
+        if best_score.0 >= max_possible_err {
+            let (ew, pat, my) = score_core(
+                &core.items,
+                core.defaults.map(|vt| (vt, core.items.len())),
+                db,
+                caller_year,
+            );
+            let optimistic = (max_possible_err, ew, pat, my);
+            if cmp_score(id, optimistic, best_id, best_score) != std::cmp::Ordering::Greater {
+                workspace.put_items(core.items);
+                return None;
+            }
+        }
     }
     let err = errors::compute_errors_with_context(
         db,
@@ -2826,6 +2898,25 @@ fn run_pass<'a>(
     })
 }
 
+fn cmp_score(ida: i32, sa: Score, idb: i32, sb: Score) -> std::cmp::Ordering {
+    sa.0.cmp(&sb.0)
+        .then(sa.1.cmp(&sb.1))
+        .then(sa.2.cmp(&sb.2))
+        .then(cmp_year_nulls_last(sa.3, sb.3))
+        .then(idb.cmp(&ida)) // lower id wins ties
+}
+
+fn best_pass_with_score(
+    passes: &[Pass],
+    db: &Db,
+    caller_year: Option<i32>,
+) -> Option<(i32, Score)> {
+    passes
+        .iter()
+        .map(|p| (p.id, score(p, db, caller_year)))
+        .max_by(|&(ida, sa), &(idb, sb)| cmp_score(ida, sa, idb, sb))
+}
+
 /// Pick the best pass by the `x` scoring table: ErrorValue desc, ElementsWeight
 /// desc, Patterns desc, ModelYear desc (NULLs last), then lowest pass id.
 fn best_pass(passes: &[Pass], db: &Db, caller_year: Option<i32>) -> i32 {
@@ -2833,17 +2924,7 @@ fn best_pass(passes: &[Pass], db: &Db, caller_year: Option<i32>) -> i32 {
         return pass.id;
     }
     // Score each candidate once, without allocating a collection of scores.
-    passes
-        .iter()
-        .map(|p| (p.id, score(p, db, caller_year)))
-        .max_by(|(ida, sa), (idb, sb)| {
-            // a is "greater" (preferred) when its tuple ranks higher.
-            sa.0.cmp(&sb.0)
-                .then(sa.1.cmp(&sb.1))
-                .then(sa.2.cmp(&sb.2))
-                .then(cmp_year_nulls_last(sa.3, sb.3))
-                .then(idb.cmp(ida)) // lower id wins ties
-        })
+    best_pass_with_score(passes, db, caller_year)
         .map(|(id, _)| id)
         .unwrap_or(0)
 }
@@ -2851,17 +2932,14 @@ fn best_pass(passes: &[Pass], db: &Db, caller_year: Option<i32>) -> i32 {
 /// (ErrorValue, ElementsWeight, Patterns, ModelYear+bonus) for a pass.
 type Score = (i32, i32, i32, Option<i32>);
 
-fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
-    let error_value: i32 = pass
-        .err
-        .codes
-        .iter()
-        .map(|c| tables::errorcode_weight(*c))
-        .sum();
-
+fn score_core(
+    items: &[decode::DecodingItem<'_>],
+    defaults: Option<(i32, usize)>,
+    db: &Db,
+    caller_year: Option<i32>,
+) -> (i32, i32, Option<i32>) {
     let mut weighted = hash::ElementSet::default();
-    let item_weight: i32 = pass
-        .items
+    let item_weight: i32 = items
         .iter()
         .filter(|it| !it.value.is_empty() && weighted.insert(it.element_id))
         .filter_map(|it| db.element_by_id(it.element_id))
@@ -2870,8 +2948,8 @@ fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
         .sum();
     // Deferred defaults: each applying row has a non-empty value and an element
     // no item shares, so it adds exactly its element's weight.
-    let default_weight: i32 = pass.defaults.map_or(0, |(vehicle_type, at)| {
-        let mask = decode::default_mask(db, vehicle_type, &pass.items[..at]);
+    let default_weight: i32 = defaults.map_or(0, |(vehicle_type, at)| {
+        let mask = decode::default_mask(db, vehicle_type, &items[..at]);
         db.default_templates_for(vehicle_type)
             .iter()
             .enumerate()
@@ -2881,8 +2959,7 @@ fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
     });
     let elements_weight = item_weight + default_weight;
 
-    let patterns = pass
-        .items
+    let patterns = items
         .iter()
         .filter(|it| {
             let src = it.source.as_ref();
@@ -2894,13 +2971,24 @@ fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
         })
         .count() as i32;
 
-    let model_year = pass
-        .items
+    let model_year = items
         .iter()
         .find(|it| it.element_id == 29)
         .and_then(|it| it.value.parse::<i32>().ok())
         .map(|y| y + if caller_year == Some(y) { 10000 } else { 0 });
 
+    (elements_weight, patterns, model_year)
+}
+
+fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
+    let error_value: i32 = pass
+        .err
+        .codes
+        .iter()
+        .map(|c| tables::errorcode_weight(*c))
+        .sum();
+    let (elements_weight, patterns, model_year) =
+        score_core(&pass.items, pass.defaults, db, caller_year);
     (error_value, elements_weight, patterns, model_year)
 }
 
@@ -3050,8 +3138,11 @@ fn project_into<'a>(
     elements: &mut Vec<DecodedElement<'a>>,
 ) {
     const RANK_WORDS: usize = 4;
+    const MAX_INLINE_DUPS: usize = 8;
     let mut ranked = [0u64; RANK_WORDS];
     let mut item_at = [std::mem::MaybeUninit::<u16>::uninit(); RANK_WORDS * 64];
+    let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
+    let mut dup_len = 0usize;
     let ranks = db.output_ranks();
     let mut placed_count = 0usize;
     let placed = items.len() <= usize::from(u16::MAX)
@@ -3064,8 +3155,17 @@ fn project_into<'a>(
                 return true;
             }
             let (word, bit) = (usize::from(rank / 64), rank % 64);
-            if word >= RANK_WORDS || ranked[word] >> bit & 1 != 0 {
+            if word >= RANK_WORDS {
                 return false;
+            }
+            if ranked[word] >> bit & 1 != 0 {
+                if dup_len >= MAX_INLINE_DUPS {
+                    return false;
+                }
+                dups[dup_len] = (rank, index as u16);
+                dup_len += 1;
+                placed_count += 1;
+                return true;
             }
             ranked[word] |= 1 << bit;
             // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
@@ -3107,6 +3207,15 @@ fn project_into<'a>(
                 if let Some(meta) = projection_meta(it.element_id) {
                     out.write(projected_item(meta, it));
                     out = out.add(1);
+                    if dup_len != 0 {
+                        for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                            if u32::from(dup_rank) == rank {
+                                let dit = items.get_unchecked_mut(usize::from(dup_idx));
+                                out.write(projected_item(meta, dit));
+                                out = out.add(1);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3765,6 +3874,97 @@ mod tests {
     }
 
     #[test]
+    fn inline_duplicate_ranks_match_slow_projection_and_flat_encoders() {
+        let Some(db) = Db::try_embedded() else { return };
+        let make_item = |element_id: i32, val: &'static str| decode::DecodingItem {
+            created_on: tables::NULL_I64,
+            pattern_id: tables::NULL_I32,
+            keys: std::borrow::Cow::Borrowed(""),
+            vin_schema_id: tables::NULL_I32,
+            wmi_id: tables::NULL_I32,
+            element_id,
+            attribute_id: std::borrow::Cow::Borrowed("0"),
+            value: std::borrow::Cow::Borrowed(val),
+            source: std::borrow::Cow::Borrowed("Pattern"),
+            priority: 0,
+            to_be_qced: false,
+        };
+        for dup_count in [0usize, 1, 8, 9] {
+            let mut items = vec![make_item(26, "HONDA"), make_item(29, "2020")];
+            // Exempt element 114 (note) repeated `dup_count` extra times, plus
+            // non-exempt element 26 repeated once (first value must win).
+            items.push(make_item(114, "n0"));
+            for i in 1..=dup_count {
+                items.push(make_item(114, Box::leak(format!("n{i}").into_boxed_str())));
+            }
+            if dup_count > 0 {
+                items.push(make_item(26, "OTHER_MAKE"));
+            }
+            let mut fast = Vec::new();
+            let mut slow = Vec::new();
+            let mut items_fast = items.clone();
+            let mut items_slow = items.clone();
+            project_into(db, &mut items_fast, None, &mut fast);
+            project_into_slow(db, &mut items_slow, &[], &[], 0, &mut slow);
+            assert_eq!(
+                fast, slow,
+                "project_into mismatch for dup_count={dup_count}"
+            );
+
+            let raw = RawResult {
+                db,
+                vin: "1HGCM82633A004352".into(),
+                wmi: "1HG".into(),
+                descriptor: "1HGCM8263A".into(),
+                model_year: Some(2020),
+                error_codes: vec![0],
+                check_digit_valid: true,
+                corrected_vin: String::new(),
+                items: items.clone(),
+                defaults: None,
+            };
+            let mut ws = DecodeWorkspace::default();
+            let flat_fast = raw.into_flat_with_workspace(&mut ws);
+            let full_ref = DecodeResult {
+                vin: "1HGCM82633A004352".into(),
+                wmi: "1HG".into(),
+                descriptor: "1HGCM8263A".into(),
+                model_year: Some(2020),
+                error_codes: vec![0],
+                check_digit_valid: true,
+                corrected_vin: String::new(),
+                elements: slow.into(),
+            };
+            assert_eq!(
+                flat_fast,
+                db.flatten(&full_ref),
+                "into_flat mismatch for dup_count={dup_count}"
+            );
+
+            let raw_json = RawResult {
+                db,
+                vin: "1HGCM82633A004352".into(),
+                wmi: "1HG".into(),
+                descriptor: "1HGCM8263A".into(),
+                model_year: Some(2020),
+                error_codes: vec![0],
+                check_digit_valid: true,
+                corrected_vin: String::new(),
+                items,
+                defaults: None,
+            };
+            let mut fast_json = Vec::new();
+            let mut ref_json = Vec::new();
+            json::encode_raw_flat_into(db, raw_json, &mut fast_json, &mut ws);
+            json::encode_flat_into(db, &full_ref, &mut ref_json);
+            assert_eq!(
+                fast_json, ref_json,
+                "encode_raw_flat_into mismatch for dup_count={dup_count}"
+            );
+        }
+    }
+
+    #[test]
     fn decode_flat_matches_flattening_a_full_decode() {
         let d = db();
         if !d.is_loaded() {
@@ -3913,6 +4113,8 @@ mod tests {
                 false,
                 &mut decode::PatternScan::default(),
                 floor,
+                None,
+                None,
                 &context,
                 &mut workspace,
             )
