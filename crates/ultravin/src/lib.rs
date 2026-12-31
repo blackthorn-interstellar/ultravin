@@ -2333,6 +2333,9 @@ type DefaultElements = hash::IntMap<i32, DefaultGroup>;
 pub(crate) struct DefaultGroup {
     pub(crate) keys: Box<[(u32, u64)]>,
     pub(crate) records: Box<[DecodedElement<'static>]>,
+    /// Pre-escaped flat JSON attribute fragments (`"<var>":<json_val>`), aligned
+    /// with `keys`/`records` so flat JSON skips template lookups and 240 B record reads.
+    pub(crate) flat_json: Box<[Box<[u8]>]>,
 }
 
 /// One vehicle type's finished default records and the mask of those that apply.
@@ -2414,7 +2417,13 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                 rows.sort_by_key(|row| row.0);
                 let mut keys = Vec::with_capacity(rows.len());
                 let mut records = Vec::with_capacity(rows.len());
+                let mut flat_json = Vec::with_capacity(rows.len());
                 for (rank, bit, record) in rows {
+                    flat_json.push(json::precompute_flat_fragment(
+                        record.variable,
+                        record.element_id,
+                        record.value.as_ref(),
+                    ));
                     keys.push((rank, bit));
                     records.push(record);
                 }
@@ -2423,6 +2432,7 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                     DefaultGroup {
                         keys: keys.into_boxed_slice(),
                         records: records.into_boxed_slice(),
+                        flat_json: flat_json.into_boxed_slice(),
                     },
                 )
             })

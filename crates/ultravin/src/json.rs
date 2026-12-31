@@ -347,6 +347,22 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
     out.extend_from_slice(b"}}");
 }
 
+/// Pre-render a single flat JSON attribute fragment (`"<var>":<value>` or
+/// `"<var>":[<value>]` for exempt elements) for cached default records.
+pub(crate) fn precompute_flat_fragment(variable: &str, element_id: i32, val: &str) -> Box<[u8]> {
+    let mut out = Vec::with_capacity(variable.len() + val.len() + 8);
+    string(&mut out, variable);
+    out.push(b':');
+    if crate::tables::is_exempt(element_id) {
+        out.push(b'[');
+        string(&mut out, val);
+        out.push(b']');
+    } else {
+        string(&mut out, val);
+    }
+    out.into_boxed_slice()
+}
+
 /// Fast append cursor over a `Vec<u8>` that keeps `cur`/`end` in registers so
 /// consecutive JSON writes avoid reloading `len`/`cap` or calling libc `memmove`.
 struct JsonCursor<'a> {
@@ -514,8 +530,8 @@ pub(crate) fn encode_raw_flat_into<'a>(
         encode_flat_into(db, &result, out);
         return;
     }
-    let (keys, records, mask) = match defaults {
-        Some((group, mask)) => (&*group.keys, &*group.records, mask),
+    let (keys, flat_json, mask) = match defaults {
+        Some((group, mask)) => (&*group.keys, &*group.flat_json, mask),
         None => (&[][..], &[][..], 0),
     };
     let templates = db.json_elements();
@@ -568,14 +584,11 @@ pub(crate) fn encode_raw_flat_into<'a>(
             bits &= bits - 1;
             while next < keys.len() && keys[next].0 < rank {
                 if mask & keys[next].1 != 0 {
-                    let rec = &records[next];
-                    write_pair_cursor(
-                        &mut cursor,
-                        templates,
-                        &mut first_attr,
-                        rec.element_id,
-                        rec.value.as_ref(),
-                    );
+                    if !first_attr {
+                        cursor.push_byte(b',');
+                    }
+                    first_attr = false;
+                    cursor.push_bytes(&flat_json[next]);
                 }
                 next += 1;
             }
@@ -628,14 +641,11 @@ pub(crate) fn encode_raw_flat_into<'a>(
     }
     while next < keys.len() {
         if mask & keys[next].1 != 0 {
-            let rec = &records[next];
-            write_pair_cursor(
-                &mut cursor,
-                templates,
-                &mut first_attr,
-                rec.element_id,
-                rec.value.as_ref(),
-            );
+            if !first_attr {
+                cursor.push_byte(b',');
+            }
+            first_attr = false;
+            cursor.push_bytes(&flat_json[next]);
         }
         next += 1;
     }
@@ -1210,41 +1220,84 @@ pub(crate) fn join(mut batches: Vec<BatchRows>, lines: bool) -> String {
 
     // General path (unsorted input or single batch): compute exact offset per row.
     let mut at = vec![usize::MAX; rows];
+    let mut total_bytes = open;
     for batch in &batches {
         for &(index, ref row) in &batch.rows {
             assert_eq!(at[index], usize::MAX, "input {index} has two rows");
-            at[index] = row.len() + 1;
+            let row_len = row.len() + 1;
+            at[index] = row_len;
+            total_bytes += row_len;
         }
     }
+    let destination_partitioned = batches.len() > 1 && total_bytes >= rows.saturating_mul(6_000);
+    let mut row_map = if destination_partitioned {
+        let mut map = vec![(0u32, 0u32); rows];
+        for (bi, batch) in batches.iter().enumerate() {
+            for (ei, &(index, _)) in batch.rows.iter().enumerate() {
+                map[index] = (bi as u32, ei as u32);
+            }
+        }
+        map
+    } else {
+        Vec::new()
+    };
     let mut len = open;
     for offset in &mut at {
         len += std::mem::replace(offset, len);
     }
     let mut out = Vec::<u8>::with_capacity(len);
     let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
-    let write_row = |texts: &[Arc<Vec<u8>>], index: usize, row: &RowEntry| {
-        let end = match (lines, index + 1 == rows) {
-            (true, _) => b'\n',
-            (false, false) => b',',
-            (false, true) => b']',
-        };
-        // SAFETY: every index below `rows` has one row (checked above), so
-        // the spans `at[index]..at[index] + row.len() + 1` tile `open..len`
-        // without overlap, inside the capacity, and nothing else uses them.
-        let _ = unsafe { row.write_to(texts, base.at(at[index]), end) };
-    };
     crate::install_batch_work(|| {
         if batches.len() == 1 {
             let batch = &batches[0];
             batch.rows.par_chunks(64).for_each(|chunk| {
                 for (index, row) in chunk {
-                    write_row(&batch.texts, *index, row);
+                    let end = match (lines, *index + 1 == rows) {
+                        (true, _) => b'\n',
+                        (false, false) => b',',
+                        (false, true) => b']',
+                    };
+                    // SAFETY: every index below `rows` has one row (checked above),
+                    // so spans tile `open..len` without overlap.
+                    let _ = unsafe { row.write_to(&batch.texts, base.at(at[*index]), end) };
                 }
             });
+        } else if destination_partitioned {
+            // Destination-partitioned writes win on large full-JSON rows where
+            // scattered writes across gigabyte buffers thrash TLB/DRAM.
+            const DST_CHUNK: usize = 2_048;
+            row_map
+                .par_chunks_mut(DST_CHUNK)
+                .enumerate()
+                .for_each(|(chunk_idx, chunk)| {
+                    let start_index = chunk_idx * DST_CHUNK;
+                    let mut dst = base.at(at[start_index]);
+                    for (offset, &(bi, ei)) in chunk.iter().enumerate() {
+                        let index = start_index + offset;
+                        let end = match (lines, index + 1 == rows) {
+                            (true, _) => b'\n',
+                            (false, false) => b',',
+                            (false, true) => b']',
+                        };
+                        let batch = &batches[bi as usize];
+                        let row = &batch.rows[ei as usize].1;
+                        // SAFETY: `start_index..start_index + chunk.len()` owns a
+                        // disjoint contiguous byte span inside `open..len`.
+                        dst = unsafe { row.write_to(&batch.texts, dst, end) };
+                    }
+                });
         } else {
+            // Smaller flat-JSON rows prefer sequential source reads per batch.
             batches.into_par_iter().for_each(|batch| {
                 for (index, row) in &batch.rows {
-                    write_row(&batch.texts, *index, row);
+                    let end = match (lines, *index + 1 == rows) {
+                        (true, _) => b'\n',
+                        (false, false) => b',',
+                        (false, true) => b']',
+                    };
+                    // SAFETY: every index below `rows` has one row (checked above),
+                    // so spans tile `open..len` without overlap.
+                    let _ = unsafe { row.write_to(&batch.texts, base.at(at[*index]), end) };
                 }
             });
         }
