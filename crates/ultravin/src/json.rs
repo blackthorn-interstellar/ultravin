@@ -189,23 +189,48 @@ const NULL_PROVENANCE: &[u8] =
     b",\"pattern_id\":null,\"vin_schema_id\":null,\"keys\":\"\",\"created_on\":";
 const NULL_WMI: &[u8] = b",\"wmi_id\":null,\"to_be_qced\":false}";
 
+/// Write the shared header prefix from raw fields, ending right before
+/// `,"elements":[` or `,"attributes":{`.
+#[allow(clippy::too_many_arguments)]
+fn write_header_fields(
+    vin: &str,
+    wmi: &str,
+    descriptor: &str,
+    model_year: Option<i32>,
+    error_codes: &[i32],
+    check_digit_valid: bool,
+    corrected_vin: &str,
+    out: &mut Vec<u8>,
+) {
+    out.extend_from_slice(VIN_KEY);
+    string(out, vin);
+    out.extend_from_slice(b",\"wmi\":");
+    string(out, wmi);
+    out.extend_from_slice(b",\"descriptor\":");
+    string(out, descriptor);
+    out.extend_from_slice(b",\"model_year\":");
+    write_opt_i32(out, model_year);
+    out.extend_from_slice(b",\"error_codes\":");
+    write_i32_slice(out, error_codes);
+    out.extend_from_slice(b",\"check_digit_valid\":");
+    write_bool(out, check_digit_valid);
+    out.extend_from_slice(b",\"corrected_vin\":");
+    string(out, corrected_vin);
+}
+
 /// Write the shared header prefix of a full or flat result object, ending right
 /// before `,"elements":[` or `,"attributes":{`.
 fn write_header(result: &DecodeResult<'_>, out: &mut Vec<u8>) {
-    out.extend_from_slice(VIN_KEY);
-    string(out, &result.vin);
-    out.extend_from_slice(b",\"wmi\":");
-    string(out, &result.wmi);
-    out.extend_from_slice(b",\"descriptor\":");
-    string(out, &result.descriptor);
-    out.extend_from_slice(b",\"model_year\":");
-    write_opt_i32(out, result.model_year);
-    out.extend_from_slice(b",\"error_codes\":");
-    write_i32_slice(out, &result.error_codes);
-    out.extend_from_slice(b",\"check_digit_valid\":");
-    write_bool(out, result.check_digit_valid);
-    out.extend_from_slice(b",\"corrected_vin\":");
-    string(out, &result.corrected_vin);
+    write_header_fields(
+        &result.vin,
+        &result.wmi,
+        &result.descriptor,
+        result.model_year,
+        &result.error_codes,
+        result.check_digit_valid,
+        &result.corrected_vin,
+        out,
+    );
 }
 
 /// Append `result` to `out` as the JSON object `serde_json` writes for it.
@@ -322,6 +347,133 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
     out.extend_from_slice(b"}}");
 }
 
+/// Encode a [`crate::RawResult`] directly in flat JSON shape, bypassing
+/// `DecodedElement` construction and `project_into` on the common unique-element path.
+pub(crate) fn encode_raw_flat_into<'a>(
+    db: &'a Db,
+    mut raw: crate::RawResult<'a>,
+    out: &mut Vec<u8>,
+    workspace: &mut crate::DecodeWorkspace<'a>,
+) {
+    if !db.unique_public_variables() {
+        let result = raw.full_into_workspace(Vec::new(), workspace);
+        encode_flat_fallback(db, &result, out);
+        return;
+    }
+    let defaults = raw.default_records();
+    const RANK_WORDS: usize = 4;
+    let mut ranked = [0u64; RANK_WORDS];
+    let mut item_at = [std::mem::MaybeUninit::<u16>::uninit(); RANK_WORDS * 64];
+    let ranks = db.output_ranks();
+    let mut placed_count = 0usize;
+    let placed = raw.items.len() <= usize::from(u16::MAX)
+        && raw.items.iter().enumerate().all(|(index, it)| {
+            let rank = usize::try_from(it.element_id)
+                .ok()
+                .and_then(|id| ranks.get(id).copied())
+                .unwrap_or(u16::MAX);
+            if rank == u16::MAX {
+                return true;
+            }
+            let (word, bit) = (usize::from(rank / 64), rank % 64);
+            if word >= RANK_WORDS || ranked[word] >> bit & 1 != 0 {
+                return false;
+            }
+            ranked[word] |= 1 << bit;
+            // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
+            unsafe { item_at.get_unchecked_mut(usize::from(rank)) }.write(index as u16);
+            placed_count += 1;
+            true
+        });
+    if !placed {
+        let result = raw.full_with_defaults_into_workspace(defaults, Vec::new(), workspace);
+        encode_flat_into(db, &result, out);
+        return;
+    }
+    let (keys, records, mask) = match defaults {
+        Some((group, mask)) => (&*group.keys, &*group.records, mask),
+        None => (&[][..], &[][..], 0),
+    };
+    let templates = db.json_elements();
+    let mut items = raw.items;
+    out.reserve((placed_count + mask.count_ones() as usize) * 48 + 256);
+    write_header_fields(
+        &raw.vin,
+        &raw.wmi,
+        &raw.descriptor,
+        raw.model_year,
+        &raw.error_codes,
+        raw.check_digit_valid,
+        &raw.corrected_vin,
+        out,
+    );
+    out.extend_from_slice(b",\"attributes\":{");
+    let mut first_attr = true;
+    let mut next = 0usize;
+    let write_pair = |out: &mut Vec<u8>, first_attr: &mut bool, id: i32, val: &str| {
+        let Some(template) = templates.get(id as usize).and_then(Option::as_ref) else {
+            return;
+        };
+        if !*first_attr {
+            out.push(b',');
+        }
+        *first_attr = false;
+        if crate::tables::is_exempt(id) {
+            out.extend_from_slice(&template.flat_key);
+            out.push(b'[');
+            string(out, val);
+            out.push(b']');
+        } else if crate::simd::eq_bytes_14(val, b"Not Applicable") {
+            out.extend_from_slice(&template.flat_not_applicable);
+        } else {
+            out.extend_from_slice(&template.flat_key);
+            string(out, val);
+        }
+    };
+    for (word, mut bits) in ranked.into_iter().enumerate() {
+        while bits != 0 {
+            let rank = (word * 64 + bits.trailing_zeros() as usize) as u32;
+            bits &= bits - 1;
+            while next < keys.len() && keys[next].0 < rank {
+                if mask & keys[next].1 != 0 {
+                    let rec = &records[next];
+                    write_pair(out, &mut first_attr, rec.element_id, rec.value.as_ref());
+                }
+                next += 1;
+            }
+            // SAFETY: bit set in `ranked` guarantees `item_at[rank]` was written with `< items.len()`.
+            let index = usize::from(unsafe { *item_at[rank as usize].assume_init_ref() });
+            let it = &mut items[index];
+            let id = it.element_id;
+            if templates
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .is_some()
+            {
+                let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+                    crate::resolve::felement_attribute_value(
+                        db,
+                        id,
+                        std::mem::take(&mut it.attribute_id),
+                    )
+                } else {
+                    crate::scrub_value(std::mem::take(&mut it.value))
+                };
+                write_pair(out, &mut first_attr, id, value.as_ref());
+            }
+        }
+    }
+    while next < keys.len() {
+        if mask & keys[next].1 != 0 {
+            let rec = &records[next];
+            write_pair(out, &mut first_attr, rec.element_id, rec.value.as_ref());
+        }
+        next += 1;
+    }
+    out.extend_from_slice(b"}}");
+    workspace.put_items(items);
+}
+
 /// [`encode_into`] a new string.
 pub(crate) fn encode(db: &Db, result: &DecodeResult<'_>) -> String {
     let mut out = Vec::with_capacity(result.elements.len() * 400 + 512);
@@ -364,6 +516,37 @@ pub(crate) struct BatchRows {
 
 impl BatchRows {
     /// Wrap independently encoded direct-path rows as a single `BatchRows`.
+    pub(crate) fn from_spans(buf: Vec<u8>, spans: Vec<(usize, std::ops::Range<usize>)>) -> Self {
+        let mut entries = Vec::with_capacity(spans.len());
+        let mut total_bytes = 0usize;
+        let first = spans.first().map(|&(idx, _)| idx);
+        let mut contiguous = first.is_some();
+        for (pos, (index, span)) in spans.into_iter().enumerate() {
+            if let Some(start) = first {
+                if index != start + pos {
+                    contiguous = false;
+                }
+            }
+            total_bytes += (span.end - span.start) + 1;
+            entries.push((
+                index,
+                RowEntry {
+                    vin: None,
+                    text_idx: 0,
+                    start: span.start,
+                    rest: span.start,
+                    end: span.end,
+                },
+            ));
+        }
+        Self {
+            texts: vec![Arc::new(buf)],
+            rows: entries,
+            total_bytes,
+            contiguous_start: contiguous.then_some(first).flatten(),
+        }
+    }
+
     pub(crate) fn from_whole(rows: Vec<(usize, Vec<u8>)>) -> Self {
         let mut texts = Vec::with_capacity(rows.len());
         let mut entries = Vec::with_capacity(rows.len());
@@ -1126,6 +1309,46 @@ mod tests {
                 })
                 .collect(),
             defaults: None,
+        }
+    }
+
+    #[test]
+    fn encode_raw_flat_into_matches_encode_flat_into_across_diverse_vins() {
+        let Some(db) = Db::try_embedded() else {
+            eprintln!("skip: artifact not built");
+            return;
+        };
+        let now = 1_767_139_200_000_000;
+        let cy = crate::current_year_at(now);
+        for vin in [
+            "1HGCM82633A004352",
+            "SAL00000000000000",
+            "ZZZCM82633A004352",
+            "5UXWX7C5XBA123456",
+            "1FTFW1ET5DFC10312",
+            "JH4KA8260MC000000",
+            "SCFAAAAA7BA111111",
+            "1HGCM82633A00435é",
+            "",
+        ]
+        .into_iter()
+        .chain(db.cover().iter().map(String::as_str))
+        {
+            for year in [None, Some(2003), Some(2028)] {
+                let mut ws = crate::DecodeWorkspace::default();
+                let raw = crate::decode_items_with_workspace(db, vin, now, cy, year, &mut ws);
+                let mut got = Vec::new();
+                encode_raw_flat_into(db, raw, &mut got, &mut ws);
+
+                let full = crate::decode_full(db, vin, now, cy, year);
+                let mut want = Vec::new();
+                encode_flat_into(db, &full, &mut want);
+                assert_eq!(
+                    String::from_utf8(got).unwrap(),
+                    String::from_utf8(want).unwrap(),
+                    "vin={vin:?} year={year:?}"
+                );
+            }
         }
     }
 
