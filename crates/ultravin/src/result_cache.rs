@@ -196,6 +196,24 @@ impl<'a> Table<'a> {
     }
 }
 
+impl Drop for Table<'_> {
+    fn drop(&mut self) {
+        use rayon::prelude::*;
+        let Some(slots) = self.slots.take() else {
+            return;
+        };
+        if slots.len() >= 256
+            && !std::thread::panicking()
+            && crate::batch_pool().current_thread_index().is_none()
+        {
+            let slots = slots.into_vec();
+            crate::install_batch_work(|| {
+                slots.into_par_iter().for_each(drop);
+            });
+        }
+    }
+}
+
 /// A probe's answer: either a borrowed shared entry or a worker-private L1 entry.
 pub(crate) enum Hit<'w, 'a> {
     Shared(Guard<Option<Arc<Entry<'a>>>>),

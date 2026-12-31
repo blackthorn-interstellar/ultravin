@@ -123,12 +123,14 @@ impl Db {
                 &inputs[offset]
             })
             .collect();
-        // Populate lazy database caches before timing the same sample. Include
-        // full-result construction and destruction in the serial speed input.
+        // Populate lazy database caches and measure row width in one pass before
+        // timing the same sample. Include full-result construction and destruction
+        // in the serial speed input.
+        let mut width = BatchFormat::Native.default_bytes_per_row();
         for vin in &sample {
-            drop(std::hint::black_box(
-                self.decode_at(vin, model_year, now_micros),
-            ));
+            let result = self.decode_at(vin, model_year, now_micros);
+            width = width.max(owned_row_bytes(&result) as f64);
+            drop(std::hint::black_box(result));
         }
         let started = Instant::now();
         for vin in &sample {
@@ -137,12 +139,6 @@ impl Db {
             ));
         }
         let speed = sample.len() as f64 / started.elapsed().as_secs_f64().max(1e-9);
-        // Measure width outside the timer, retaining the conservative corpus
-        // reference for narrow samples. This is an estimate, not a byte allocator.
-        let mut width = BatchFormat::Native.default_bytes_per_row();
-        for vin in &sample {
-            width = width.max(owned_row_bytes(&self.decode_at(vin, model_year, now_micros)) as f64);
-        }
         let prediction = predict_batch(
             workers,
             speed,
