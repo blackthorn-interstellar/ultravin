@@ -2015,6 +2015,360 @@ fn chunks_to_dict(
     }
 }
 
+fn fused_gather_strings(
+    col_chunks: Vec<ArrowColumn>,
+    total_rows: usize,
+    chunk_rows: usize,
+    inv: &[u32],
+    col_name: &str,
+) -> Result<ArrayRef, ArrowError> {
+    assert_eq!(inv.len(), total_rows);
+    let any_nulls = col_chunks.iter().any(|c| match c {
+        ArrowColumn::Empty { rows, .. } => *rows > 0,
+        ArrowColumn::Str(s) => s.nulls.is_some(),
+        _ => unreachable!("string column chunk"),
+    });
+    let total_bytes: usize = col_chunks
+        .iter()
+        .map(|c| match c {
+            ArrowColumn::Str(s) => s.values.len(),
+            ArrowColumn::Empty { .. } => 0,
+            _ => unreachable!("string column chunk"),
+        })
+        .sum();
+    if i32::try_from(total_bytes).is_err() {
+        return Err(ArrowError::Io(format!(
+            "decoded column {col_name} exceeds 2 GiB in one batch"
+        )));
+    }
+    let mut values = Vec::<u8>::with_capacity(total_bytes);
+    let mut offsets = Vec::<i32>::with_capacity(total_rows + 1);
+    offsets.push(0);
+    let pow2_256 = chunk_rows == 256;
+    if !any_nulls {
+        let slices: Vec<(&[u8], &[i32])> = col_chunks
+            .iter()
+            .map(|c| match c {
+                ArrowColumn::Str(s) => (s.values.as_slice(), s.offsets.as_slice()),
+                _ => (&[][..], &[0i32][..]),
+            })
+            .collect();
+        // SAFETY: `values` holds exact `total_bytes`, `offsets` holds `total_rows + 1`,
+        // and `inv` is a bijection onto valid `(chunk_idx, local)` entries.
+        unsafe {
+            let v_base = values.as_mut_ptr();
+            let o_base = offsets.as_mut_ptr();
+            let mut v_pos = 0usize;
+            for (orig_idx, &pos) in inv.iter().enumerate() {
+                let pos = pos as usize;
+                let (ci, local) = if pow2_256 {
+                    (pos >> 8, pos & 255)
+                } else {
+                    (pos / chunk_rows, pos % chunk_rows)
+                };
+                let (src_vals, src_offs) = *slices.get_unchecked(ci);
+                let lo = *src_offs.get_unchecked(local) as usize;
+                let hi = *src_offs.get_unchecked(local + 1) as usize;
+                let vlen = hi - lo;
+                if vlen != 0 {
+                    crate::simd::copy_short_nonoverlapping(
+                        src_vals.as_ptr().add(lo),
+                        v_base.add(v_pos),
+                        vlen,
+                    );
+                    v_pos += vlen;
+                }
+                *o_base.add(orig_idx + 1) = v_pos as i32;
+            }
+            debug_assert_eq!(v_pos, total_bytes);
+            values.set_len(v_pos);
+            offsets.set_len(total_rows + 1);
+            return Ok(Arc::new(arrow_array::StringArray::new_unchecked(
+                arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
+                values.into(),
+                None,
+            )));
+        }
+    }
+    type StrChunkView<'a> = (&'a [u8], &'a [i32], Option<&'a [u8]>);
+    let slices: Vec<Option<StrChunkView<'_>>> = col_chunks
+        .iter()
+        .map(|c| match c {
+            ArrowColumn::Str(s) => Some((
+                s.values.as_slice(),
+                s.offsets.as_slice(),
+                s.nulls.as_deref(),
+            )),
+            ArrowColumn::Empty { .. } => None,
+            _ => unreachable!("string column chunk"),
+        })
+        .collect();
+    let mut bits = vec![0u8; total_rows.div_ceil(8)];
+    let mut valid_count = 0usize;
+    // SAFETY: `values` holds exact `total_bytes`, `offsets` holds `total_rows + 1`,
+    // `bits` holds `total_rows.div_ceil(8)` zeroed bytes, and `inv` is a bijection.
+    unsafe {
+        let v_base = values.as_mut_ptr();
+        let o_base = offsets.as_mut_ptr();
+        let b_base = bits.as_mut_ptr();
+        let mut v_pos = 0usize;
+        for (orig_idx, &pos) in inv.iter().enumerate() {
+            let pos = pos as usize;
+            let (ci, local) = if pow2_256 {
+                (pos >> 8, pos & 255)
+            } else {
+                (pos / chunk_rows, pos % chunk_rows)
+            };
+            if let Some((src_vals, src_offs, src_nulls)) = *slices.get_unchecked(ci) {
+                let valid = src_nulls
+                    .is_none_or(|nb| (*nb.get_unchecked(local >> 3) >> (local & 7)) & 1 != 0);
+                if valid {
+                    *b_base.add(orig_idx >> 3) |= 1 << (orig_idx & 7);
+                    valid_count += 1;
+                    let lo = *src_offs.get_unchecked(local) as usize;
+                    let hi = *src_offs.get_unchecked(local + 1) as usize;
+                    let vlen = hi - lo;
+                    if vlen != 0 {
+                        crate::simd::copy_short_nonoverlapping(
+                            src_vals.as_ptr().add(lo),
+                            v_base.add(v_pos),
+                            vlen,
+                        );
+                        v_pos += vlen;
+                    }
+                }
+            }
+            *o_base.add(orig_idx + 1) = v_pos as i32;
+        }
+        debug_assert!(v_pos <= total_bytes);
+        values.set_len(v_pos);
+        offsets.set_len(total_rows + 1);
+        let nulls = arrow_buffer::NullBuffer::new_unchecked(
+            arrow_buffer::BooleanBuffer::new(arrow_buffer::Buffer::from_vec(bits), 0, total_rows),
+            total_rows - valid_count,
+        );
+        Ok(Arc::new(arrow_array::StringArray::new_unchecked(
+            arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
+            values.into(),
+            Some(nulls),
+        )))
+    }
+}
+
+fn fused_scatter_dict_strings(
+    col_chunks: Vec<ArrowColumn>,
+    total_rows: usize,
+    order: &[u32],
+) -> ArrayRef {
+    assert_eq!(order.len(), total_rows);
+    let any_nulls = col_chunks.iter().any(|c| match c {
+        ArrowColumn::Empty { rows, .. } => *rows > 0,
+        ArrowColumn::Str(s) => s.nulls.is_some(),
+        _ => unreachable!("string column chunk"),
+    });
+    let mut dict = HashMap::<&str, i32, crate::hash::FxBuildHasher>::with_capacity_and_hasher(
+        total_rows.min(64),
+        Default::default(),
+    );
+    let mut dict_values = Vec::<u8>::new();
+    let mut dict_offsets = Vec::<i32>::with_capacity(total_rows.min(64) + 1);
+    dict_offsets.push(0);
+    let mut keys = vec![0i32; total_rows];
+    let mut dst_nulls = any_nulls.then(|| vec![0u8; total_rows.div_ceil(8)]);
+    let mut valid_count = 0usize;
+    let mut sorted_pos = 0usize;
+    for chunk in &col_chunks {
+        match chunk {
+            ArrowColumn::Empty { rows, .. } => {
+                sorted_pos += *rows;
+            }
+            ArrowColumn::Str(s) => {
+                let src_vals = s.values.as_slice();
+                let src_offs = s.offsets.as_slice();
+                let src_nulls = s.nulls.as_deref();
+                for local in 0..s.len {
+                    let orig_idx = order[sorted_pos] as usize;
+                    sorted_pos += 1;
+                    let valid = src_nulls.is_none_or(|nb| (nb[local >> 3] >> (local & 7)) & 1 != 0);
+                    if !valid {
+                        continue;
+                    }
+                    if let Some(bits) = &mut dst_nulls {
+                        bits[orig_idx >> 3] |= 1 << (orig_idx & 7);
+                        valid_count += 1;
+                    }
+                    let lo = src_offs[local] as usize;
+                    let hi = src_offs[local + 1] as usize;
+                    // SAFETY: `RawStringColumn` only stores valid UTF-8 slices.
+                    let val = unsafe { std::str::from_utf8_unchecked(&src_vals[lo..hi]) };
+                    let key = match dict.entry(val) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let k = i32::try_from(dict_offsets.len() - 1).expect(
+                                "a decoded dictionary column exceeds i32::MAX unique values",
+                            );
+                            dict_values.extend_from_slice(val.as_bytes());
+                            let next_off = i32::try_from(dict_values.len()).expect(
+                                "a decoded dictionary column holds over 2 GiB of unique text",
+                            );
+                            dict_offsets.push(next_off);
+                            *entry.insert(k)
+                        }
+                    };
+                    keys[orig_idx] = key;
+                }
+            }
+            _ => unreachable!("string column chunk"),
+        }
+    }
+    debug_assert_eq!(sorted_pos, total_rows);
+    // SAFETY: `dict_offsets` starts at 0 and grows monotonically by valid UTF-8
+    // byte lengths; every non-null key is in `0..dict.len()`.
+    unsafe {
+        let values: ArrayRef = Arc::new(arrow_array::StringArray::new_unchecked(
+            arrow_buffer::OffsetBuffer::new_unchecked(dict_offsets.into()),
+            dict_values.into(),
+            None,
+        ));
+        let nulls = dst_nulls.map(|bits| {
+            arrow_buffer::NullBuffer::new_unchecked(
+                arrow_buffer::BooleanBuffer::new(
+                    arrow_buffer::Buffer::from_vec(bits),
+                    0,
+                    total_rows,
+                ),
+                total_rows - valid_count,
+            )
+        });
+        Arc::new(arrow_array::DictionaryArray::new_unchecked(
+            Int32Array::new(keys.into(), nulls),
+            values,
+        ))
+    }
+}
+
+fn fused_scatter_i64(col_chunks: Vec<ArrowColumn>, total_rows: usize, order: &[u32]) -> ArrayRef {
+    assert_eq!(order.len(), total_rows);
+    let mut out_values = vec![0i64; total_rows];
+    let mut bits = vec![0u8; total_rows.div_ceil(8)];
+    let mut valid_count = 0usize;
+    let mut any_nulls = false;
+    let mut sorted_pos = 0usize;
+    for chunk in col_chunks {
+        match chunk {
+            ArrowColumn::Empty { rows, .. } => {
+                if rows > 0 {
+                    any_nulls = true;
+                }
+                sorted_pos += rows;
+            }
+            ArrowColumn::Int(mut b) => {
+                let arr = b.finish();
+                let vals = arr.values();
+                if let Some(src_nulls) = arr.nulls() {
+                    if arr.null_count() > 0 {
+                        any_nulls = true;
+                    }
+                    for local in 0..arr.len() {
+                        let orig_idx = order[sorted_pos] as usize;
+                        sorted_pos += 1;
+                        if src_nulls.is_valid(local) {
+                            bits[orig_idx >> 3] |= 1 << (orig_idx & 7);
+                            valid_count += 1;
+                            out_values[orig_idx] = vals[local];
+                        }
+                    }
+                } else {
+                    for local in 0..arr.len() {
+                        let orig_idx = order[sorted_pos] as usize;
+                        sorted_pos += 1;
+                        bits[orig_idx >> 3] |= 1 << (orig_idx & 7);
+                        valid_count += 1;
+                        out_values[orig_idx] = vals[local];
+                    }
+                }
+            }
+            _ => unreachable!("i64 column chunk"),
+        }
+    }
+    debug_assert_eq!(sorted_pos, total_rows);
+    let nulls = any_nulls.then(|| {
+        // SAFETY: every valid bit set above was counted in `valid_count`.
+        unsafe {
+            arrow_buffer::NullBuffer::new_unchecked(
+                arrow_buffer::BooleanBuffer::new(
+                    arrow_buffer::Buffer::from_vec(bits),
+                    0,
+                    total_rows,
+                ),
+                total_rows - valid_count,
+            )
+        }
+    });
+    Arc::new(arrow_array::Int64Array::new(out_values.into(), nulls))
+}
+
+fn fused_scatter_f64(col_chunks: Vec<ArrowColumn>, total_rows: usize, order: &[u32]) -> ArrayRef {
+    assert_eq!(order.len(), total_rows);
+    let mut out_values = vec![0f64; total_rows];
+    let mut bits = vec![0u8; total_rows.div_ceil(8)];
+    let mut valid_count = 0usize;
+    let mut any_nulls = false;
+    let mut sorted_pos = 0usize;
+    for chunk in col_chunks {
+        match chunk {
+            ArrowColumn::Empty { rows, .. } => {
+                if rows > 0 {
+                    any_nulls = true;
+                }
+                sorted_pos += rows;
+            }
+            ArrowColumn::Float(mut b) => {
+                let arr = b.finish();
+                let vals = arr.values();
+                if let Some(src_nulls) = arr.nulls() {
+                    if arr.null_count() > 0 {
+                        any_nulls = true;
+                    }
+                    for local in 0..arr.len() {
+                        let orig_idx = order[sorted_pos] as usize;
+                        sorted_pos += 1;
+                        if src_nulls.is_valid(local) {
+                            bits[orig_idx >> 3] |= 1 << (orig_idx & 7);
+                            valid_count += 1;
+                            out_values[orig_idx] = vals[local];
+                        }
+                    }
+                } else {
+                    for local in 0..arr.len() {
+                        let orig_idx = order[sorted_pos] as usize;
+                        sorted_pos += 1;
+                        bits[orig_idx >> 3] |= 1 << (orig_idx & 7);
+                        valid_count += 1;
+                        out_values[orig_idx] = vals[local];
+                    }
+                }
+            }
+            _ => unreachable!("f64 column chunk"),
+        }
+    }
+    debug_assert_eq!(sorted_pos, total_rows);
+    let nulls = any_nulls.then(|| {
+        // SAFETY: every valid bit set above was counted in `valid_count`.
+        unsafe {
+            arrow_buffer::NullBuffer::new_unchecked(
+                arrow_buffer::BooleanBuffer::new(
+                    arrow_buffer::Buffer::from_vec(bits),
+                    0,
+                    total_rows,
+                ),
+                total_rows - valid_count,
+            )
+        }
+    });
+    Arc::new(arrow_array::Float64Array::new(out_values.into(), nulls))
+}
+
 /// Decode every row; also says which rows decoded clean.
 fn decode_rows(
     vins: &[&str],
@@ -2029,7 +2383,7 @@ fn decode_rows(
     } else {
         None
     };
-    let (ordered_vins, ordered_years, inv_indices) = match order {
+    let (ordered_vins, ordered_years, inv_vec) = match order {
         Some(ref order) => {
             let ov: Vec<_> = order.iter().map(|&i| vins[i as usize]).collect();
             let oy: Option<Vec<_>> =
@@ -2038,7 +2392,7 @@ fn decode_rows(
             for (sorted_pos, &orig_idx) in order.iter().enumerate() {
                 inv[orig_idx as usize] = sorted_pos as u32;
             }
-            (Some(ov), oy, Some(arrow_array::UInt32Array::from(inv)))
+            (Some(ov), oy, Some(inv))
         }
         None => (None, None, None),
     };
@@ -2055,6 +2409,13 @@ fn decode_rows(
         ArrowColumn::new,
         now_micros,
     );
+    let chunk_rows = chunks.first().map_or(0, |c| c.clean.len());
+    debug_assert!(
+        chunks.len() <= 1
+            || chunks[..chunks.len() - 1]
+                .iter()
+                .all(|c| c.clean.len() == chunk_rows)
+    );
     let total_rows = vins.len();
     let mut clean = Vec::with_capacity(total_rows);
     let mut model_year = Vec::with_capacity(total_rows);
@@ -2062,8 +2423,7 @@ fn decode_rows(
         clean.extend(std::mem::take(&mut c.clean));
         model_year.extend(std::mem::take(&mut c.model_year));
     }
-    if let Some(ref inv) = inv_indices {
-        let inv_slice = inv.values();
+    if let Some(ref inv_slice) = inv_vec {
         let clean_orig = inv_slice.iter().map(|&i| clean[i as usize]).collect();
         let year_orig = inv_slice.iter().map(|&i| model_year[i as usize]).collect();
         clean = clean_orig;
@@ -2119,11 +2479,25 @@ fn decode_rows(
                 list.push(std::mem::replace(&mut c.columns[*ci], placeholder));
             }
         }
-        let inv_ref = inv_indices.as_ref();
+        let order_ref = order.as_deref();
+        let inv_ref = inv_vec.as_deref();
         let built: Vec<Result<(usize, ArrayRef), ArrowError>> = crate::install_batch_work(|| {
             by_col
                 .into_par_iter()
                 .map(|(ci, meta, col_chunks)| {
+                    if let (Some(order), Some(inv)) = (order_ref, inv_ref) {
+                        let arr = match meta.dtype {
+                            IdsDType::Str if dictionary => {
+                                fused_scatter_dict_strings(col_chunks, total_rows, order)
+                            }
+                            IdsDType::Str => fused_gather_strings(
+                                col_chunks, total_rows, chunk_rows, inv, &meta.name,
+                            )?,
+                            IdsDType::Int => fused_scatter_i64(col_chunks, total_rows, order),
+                            IdsDType::Float => fused_scatter_f64(col_chunks, total_rows, order),
+                        };
+                        return Ok((ci, arr));
+                    }
                     let parts: Vec<ArrayRef> = col_chunks
                         .into_iter()
                         .map(ArrowColumn::into_array)
@@ -2137,13 +2511,6 @@ fn decode_rows(
                         concat(&refs).map_err(|e| {
                             ArrowError::Io(format!("assembling decoded column {}: {e}", meta.name))
                         })?
-                    };
-                    let arr = if let Some(inv) = inv_ref {
-                        arrow_select::take::take(&arr, inv, None).map_err(|e| {
-                            ArrowError::Io(format!("reordering decoded column {}: {e}", meta.name))
-                        })?
-                    } else {
-                        arr
                     };
                     Ok((ci, arr))
                 })
@@ -3157,6 +3524,81 @@ mod tests {
                     assert_eq!(back.as_ref(), fa.as_ref(), "column {}", df.name());
                 } else {
                     assert_eq!(da.as_ref(), fa.as_ref(), "column {}", df.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_decode_rows_matches_sorted_concat_across_types_and_nulls() {
+        if !loaded() {
+            return;
+        }
+        // Unsorted >1,024 rows exercising multi-chunk fused gather/scatter across
+        // strings (with nulls), dictionary strings, i64, f64, and all-null columns.
+        let mut vins: Vec<String> = Vec::with_capacity(1_500);
+        for i in 0..1_500 {
+            match i % 5 {
+                0 => vins.push(format!("5UXWX7C5XBA{:06}", 999_999 - i)),
+                1 => vins.push(format!("1HGCM82633A{:06}", i)),
+                2 => vins.push(format!("INVALID_VIN_{:05}", i)),
+                3 => vins.push(format!("1FTFW1ET5DF{:06}", 500_000 - i)),
+                _ => vins.push(format!("JH4KA8260MC{:06}", i)),
+            }
+        }
+        let specs: Vec<ColumnSpec> = all_columns().iter().map(|m| ColumnSpec::Id(m.id)).collect();
+        let vin_opts: Vec<Option<&str>> = vins.iter().map(|v| Some(v.as_str())).collect();
+        let unsorted_batch = batch(vec![utf8("vin", &vin_opts)]);
+
+        // Sorted twin avoids `order`/`inv` and uses the reference `concat` path.
+        let mut perm: Vec<usize> = (0..vins.len()).collect();
+        perm.sort_by_key(|&i| crate::locality_key(&vins[i]));
+        let sorted_opts: Vec<Option<&str>> = perm.iter().map(|&i| Some(vins[i].as_str())).collect();
+        let sorted_batch = batch(vec![utf8("vin", &sorted_opts)]);
+        let mut inv = vec![0u32; perm.len()];
+        for (sp, &oi) in perm.iter().enumerate() {
+            inv[oi] = sp as u32;
+        }
+        let inv_arr = arrow_array::UInt32Array::from(inv);
+
+        for dictionary in [false, true] {
+            let dec = ArrowDecoder::new_at(
+                &unsorted_batch.schema(),
+                &ArrowOpts {
+                    columns: specs.clone(),
+                    dictionary,
+                    ..Default::default()
+                },
+                NOW,
+            )
+            .expect("decoder");
+            let fused = dec.decode_batch(&unsorted_batch).expect("fused decode");
+            let sorted = dec.decode_batch(&sorted_batch).expect("sorted decode");
+            assert_eq!(fused.num_columns(), sorted.num_columns());
+            for ci in 0..fused.num_columns() {
+                let fa = fused.column(ci);
+                let sa = sorted.column(ci);
+                fa.to_data().validate_full().expect("valid fused array");
+                let expected =
+                    arrow_select::take::take(sa.as_ref(), &inv_arr, None).expect("take sorted");
+                if dictionary
+                    && matches!(fa.data_type(), DataType::Dictionary(k, v) if **k == DataType::Int32 && **v == DataType::Utf8)
+                {
+                    let f_str = cast(fa, &DataType::Utf8).expect("cast fused dict");
+                    let e_str = cast(&expected, &DataType::Utf8).expect("cast expected dict");
+                    assert_eq!(
+                        f_str.as_ref(),
+                        e_str.as_ref(),
+                        "dict column {} mismatch",
+                        fused.schema().field(ci).name()
+                    );
+                } else {
+                    assert_eq!(
+                        fa.as_ref(),
+                        expected.as_ref(),
+                        "column {} mismatch",
+                        fused.schema().field(ci).name()
+                    );
                 }
             }
         }
