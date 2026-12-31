@@ -1200,6 +1200,16 @@ const DIRECT_FLAT_CHUNK: usize = 1_024;
 
 /// Sample adjacent 8-byte prefixes in locality order to detect low-repeat
 /// batches (e.g. random synthetic corpora) where bypassing result-cache slots pays off.
+fn same_cache_prefix(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() >= 11 && bb.len() >= 11 {
+        ab[..8] == bb[..8] && ab[9..11] == bb[9..11]
+    } else {
+        a == b
+    }
+}
+
 fn low_prefix_locality_ordered<S: AsRef<str>>(inputs: &[S], order: Option<&[u32]>) -> bool {
     if inputs.len() < 2 {
         return false;
@@ -1210,7 +1220,7 @@ fn low_prefix_locality_ordered<S: AsRef<str>>(inputs: &[S], order: Option<&[u32]
     let mut same = 0usize;
     for s in 0..samples {
         let i = s * step;
-        if locality_key(inputs[idx(i)].as_ref()) == locality_key(inputs[idx(i + 1)].as_ref()) {
+        if same_cache_prefix(inputs[idx(i)].as_ref(), inputs[idx(i + 1)].as_ref()) {
             same += 1;
         }
     }
@@ -4383,6 +4393,28 @@ mod tests {
         assert_eq!(p.artifact_blake3, db().artifact_blake3());
         assert_eq!(p.artifact_blake3.len(), 64);
         assert_eq!(p.decoder_version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn low_prefix_locality_ordered_uses_cache_prefix() {
+        let years = b"123456789ABCDEFGHJKLMNPRSTVWXY";
+        let plants = b"ABCDEFGHJKLMNPRSTUVWXYZ0123456789";
+        let distinct_year_plant: Vec<String> = (0..512)
+            .map(|i| {
+                format!(
+                    "1HGCM8263{}{}{:06}",
+                    years[i % years.len()] as char,
+                    plants[(i / years.len()) % plants.len()] as char,
+                    i
+                )
+            })
+            .collect();
+        assert!(low_prefix_locality_ordered(&distinct_year_plant, None));
+
+        let repeated_prefix: Vec<String> = (0..512)
+            .map(|i| format!("1HGCM826{}HA{:06}", i % 10, i))
+            .collect();
+        assert!(!low_prefix_locality_ordered(&repeated_prefix, None));
     }
 }
 
