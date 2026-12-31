@@ -1113,32 +1113,37 @@ impl Db {
         };
         if inputs.len() < min_rows {
             let rows = batch_at(self, inputs, years, now_micros, |i, r| {
-                let text = if full {
-                    json::encode(self, &r.full()).into_bytes()
+                let mut buf = Vec::new();
+                let mut ws = DecodeWorkspace::default();
+                if full {
+                    json::encode_raw_full_into(self, r, &mut buf, &mut ws);
                 } else {
-                    let mut buf = Vec::new();
-                    let mut ws = DecodeWorkspace::default();
                     json::encode_raw_flat_into(self, r, &mut buf, &mut ws);
-                    buf
-                };
-                (i, text)
+                }
+                (i, buf)
             });
             return vec![json::BatchRows::from_whole(rows)];
         }
         let order = install_batch_work(|| locality_order(inputs));
-        if !full && low_prefix_locality_ordered(inputs, order.as_deref()) {
+        if low_prefix_locality_ordered(inputs, order.as_deref()) {
             use rayon::prelude::*;
             let current_year = current_year_at(now_micros);
             let total = inputs.len();
+            let chunk_size = if full {
+                DIRECT_FULL_CHUNK
+            } else {
+                DIRECT_FLAT_CHUNK
+            };
+            let est_row_bytes = if full { 24_576 } else { 2560 };
             if order.is_none() {
                 let delim = if jsonl { b'\n' } else { b',' };
                 return install_batch_work(|| {
                     inputs
-                        .par_chunks(DIRECT_FLAT_CHUNK)
+                        .par_chunks(chunk_size)
                         .enumerate()
                         .map_init(DecodeWorkspace::default, |workspace, (chunk_idx, chunk)| {
-                            let start_index = chunk_idx * DIRECT_FLAT_CHUNK;
-                            let mut buf = Vec::with_capacity(chunk.len() * 2560);
+                            let start_index = chunk_idx * chunk_size;
+                            let mut buf = Vec::with_capacity(chunk.len() * est_row_bytes);
                             for (offset, input) in chunk.iter().enumerate() {
                                 let index = start_index + offset;
                                 let raw = decode_items_with_workspace(
@@ -1149,7 +1154,11 @@ impl Db {
                                     year_at(years, index),
                                     workspace,
                                 );
-                                json::encode_raw_flat_into(self, raw, &mut buf, workspace);
+                                if full {
+                                    json::encode_raw_full_into(self, raw, &mut buf, workspace);
+                                } else {
+                                    json::encode_raw_flat_into(self, raw, &mut buf, workspace);
+                                }
                                 let end_byte = if !jsonl && index + 1 == total {
                                     b']'
                                 } else {
@@ -1168,9 +1177,9 @@ impl Db {
             };
             return install_batch_work(|| {
                 indices
-                    .par_chunks(DIRECT_FLAT_CHUNK)
+                    .par_chunks(chunk_size)
                     .map_init(DecodeWorkspace::default, |workspace, chunk| {
-                        let mut buf = Vec::with_capacity(chunk.len() * 2560);
+                        let mut buf = Vec::with_capacity(chunk.len() * est_row_bytes);
                         let mut spans = Vec::with_capacity(chunk.len());
                         for &index in chunk {
                             let start = buf.len();
@@ -1182,7 +1191,11 @@ impl Db {
                                 year_at(years, index),
                                 workspace,
                             );
-                            json::encode_raw_flat_into(self, raw, &mut buf, workspace);
+                            if full {
+                                json::encode_raw_full_into(self, raw, &mut buf, workspace);
+                            } else {
+                                json::encode_raw_flat_into(self, raw, &mut buf, workspace);
+                            }
                             spans.push((index, start..buf.len()));
                         }
                         json::BatchRows::from_spans(buf, spans)
@@ -1422,6 +1435,7 @@ const STREAM_MIN_ROWS: usize = 8192;
 /// never-repeating VINs measured 1-20% slower than decoding directly.
 const FLAT_STREAM_MIN_ROWS: usize = 65_536;
 const DIRECT_FLAT_CHUNK: usize = 1_024;
+const DIRECT_FULL_CHUNK: usize = 256;
 
 /// Sample adjacent 8-byte prefixes in locality order to detect low-repeat
 /// batches (e.g. random synthetic corpora) where bypassing result-cache slots pays off.
@@ -2336,6 +2350,9 @@ pub(crate) struct DefaultGroup {
     /// Pre-escaped flat JSON attribute fragments (`"<var>":<json_val>`), aligned
     /// with `keys`/`records` so flat JSON skips template lookups and 240 B record reads.
     pub(crate) flat_json: Box<[Box<[u8]>]>,
+    /// Pre-escaped full JSON element objects, aligned with `keys`/`records` so
+    /// direct full JSON emits defaults with a single copy.
+    pub(crate) full_json: Box<[Box<[u8]>]>,
 }
 
 /// One vehicle type's finished default records and the mask of those that apply.
@@ -2418,12 +2435,14 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                 let mut keys = Vec::with_capacity(rows.len());
                 let mut records = Vec::with_capacity(rows.len());
                 let mut flat_json = Vec::with_capacity(rows.len());
+                let mut full_json = Vec::with_capacity(rows.len());
                 for (rank, bit, record) in rows {
                     flat_json.push(json::precompute_flat_fragment(
                         record.variable,
                         record.element_id,
                         record.value.as_ref(),
                     ));
+                    full_json.push(json::precompute_full_element(&record));
                     keys.push((rank, bit));
                     records.push(record);
                 }
@@ -2433,6 +2452,7 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                         keys: keys.into_boxed_slice(),
                         records: records.into_boxed_slice(),
                         flat_json: flat_json.into_boxed_slice(),
+                        full_json: full_json.into_boxed_slice(),
                     },
                 )
             })

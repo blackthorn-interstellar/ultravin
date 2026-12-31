@@ -83,14 +83,6 @@ fn write_opt_i32(out: &mut Vec<u8>, v: Option<i32>) {
 }
 
 #[inline]
-fn write_opt_i64(out: &mut Vec<u8>, v: Option<i64>) {
-    match v {
-        Some(n) => write_i64(out, n),
-        None => out.extend_from_slice(b"null"),
-    }
-}
-
-#[inline]
 fn write_bool(out: &mut Vec<u8>, v: bool) {
     out.extend_from_slice(if v { b"true" } else { b"false" });
 }
@@ -237,11 +229,21 @@ fn write_header(result: &DecodeResult<'_>, out: &mut Vec<u8>) {
 /// `db` is the database that decoded it.
 pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
     let templates = db.json_elements();
-    write_header(result, out);
-    out.extend_from_slice(b",\"elements\":[");
+    out.reserve(result.elements.len() * 320 + 256);
+    let mut cursor = JsonCursor::new(out);
+    cursor.write_header_cursor(
+        &result.vin,
+        &result.wmi,
+        &result.descriptor,
+        result.model_year,
+        &result.error_codes,
+        result.check_digit_valid,
+        &result.corrected_vin,
+    );
+    cursor.push_bytes(b",\"elements\":[");
     for (n, it) in result.elements.iter().enumerate() {
         if n != 0 {
-            out.push(b',');
+            cursor.push_byte(b',');
         }
         let template = templates[it.element_id as usize]
             .as_ref()
@@ -257,37 +259,37 @@ pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>)
             && it.attribute_id == "0"
         {
             if let Some(default) = template.default(it.created_on) {
-                out.extend_from_slice(default);
+                cursor.push_bytes(default);
                 continue;
             }
         }
-        out.extend_from_slice(&template.before_value);
-        string(out, &it.value);
-        out.extend_from_slice(&template.before_attribute);
-        string(out, &it.attribute_id);
-        out.extend_from_slice(&template.before_source);
-        string(out, &it.source);
+        cursor.push_bytes(&template.before_value);
+        cursor.push_string(&it.value);
+        cursor.push_bytes(&template.before_attribute);
+        cursor.push_string(&it.attribute_id);
+        cursor.push_bytes(&template.before_source);
+        cursor.push_string(&it.source);
         if null_provenance {
-            out.extend_from_slice(NULL_PROVENANCE);
-            write_opt_i64(out, it.created_on);
-            out.extend_from_slice(NULL_WMI);
+            cursor.push_bytes(NULL_PROVENANCE);
+            cursor.push_opt_i64(it.created_on);
+            cursor.push_bytes(NULL_WMI);
             continue;
         }
-        out.extend_from_slice(b",\"pattern_id\":");
-        write_opt_i32(out, it.pattern_id);
-        out.extend_from_slice(b",\"vin_schema_id\":");
-        write_opt_i32(out, it.vin_schema_id);
-        out.extend_from_slice(b",\"keys\":");
-        string(out, &it.keys);
-        out.extend_from_slice(b",\"created_on\":");
-        write_opt_i64(out, it.created_on);
-        out.extend_from_slice(b",\"wmi_id\":");
-        write_opt_i32(out, it.wmi_id);
-        out.extend_from_slice(b",\"to_be_qced\":");
-        write_bool(out, it.to_be_qced);
-        out.push(b'}');
+        cursor.push_bytes(b",\"pattern_id\":");
+        cursor.push_opt_i32(it.pattern_id);
+        cursor.push_bytes(b",\"vin_schema_id\":");
+        cursor.push_opt_i32(it.vin_schema_id);
+        cursor.push_bytes(b",\"keys\":");
+        cursor.push_string(&it.keys);
+        cursor.push_bytes(b",\"created_on\":");
+        cursor.push_opt_i64(it.created_on);
+        cursor.push_bytes(b",\"wmi_id\":");
+        cursor.push_opt_i32(it.wmi_id);
+        cursor.push_bytes(b",\"to_be_qced\":");
+        cursor.push_bool(it.to_be_qced);
+        cursor.push_byte(b'}');
     }
-    out.extend_from_slice(b"]}");
+    cursor.push_bytes(b"]}");
 }
 
 #[cold]
@@ -361,6 +363,13 @@ pub(crate) fn precompute_flat_fragment(variable: &str, element_id: i32, val: &st
         string(&mut out, val);
     }
     out.into_boxed_slice()
+}
+
+/// Pre-render one complete full-JSON element object for a cached default record.
+pub(crate) fn precompute_full_element(el: &crate::DecodedElement<'_>) -> Box<[u8]> {
+    serde_json::to_vec(el)
+        .expect("DecodedElement is infallibly serializable")
+        .into_boxed_slice()
 }
 
 /// Fast append cursor over a `Vec<u8>` that keeps `cur`/`end` in registers so
@@ -457,6 +466,112 @@ impl<'a> JsonCursor<'a> {
                 self.cur = self.cur.add(len + 2);
             }
         }
+    }
+
+    #[inline(never)]
+    fn push_u64_multi(&mut self, mut n: u64) {
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        while n >= 100 {
+            let d = ((n % 100) as usize) * 2;
+            i -= 2;
+            buf[i] = DECIMAL_PAIRS[d];
+            buf[i + 1] = DECIMAL_PAIRS[d + 1];
+            n /= 100;
+        }
+        if n >= 10 {
+            let d = (n as usize) * 2;
+            i -= 2;
+            buf[i] = DECIMAL_PAIRS[d];
+            buf[i + 1] = DECIMAL_PAIRS[d + 1];
+        } else {
+            i -= 1;
+            buf[i] = b'0' + n as u8;
+        }
+        self.push_bytes(&buf[i..]);
+    }
+
+    #[inline]
+    fn push_u64(&mut self, n: u64) {
+        if n < 10 {
+            self.push_byte(b'0' + n as u8);
+        } else {
+            self.push_u64_multi(n);
+        }
+    }
+
+    #[inline]
+    fn push_i64(&mut self, n: i64) {
+        if n < 0 {
+            self.push_byte(b'-');
+        }
+        self.push_u64(n.unsigned_abs());
+    }
+
+    #[inline]
+    fn push_i32(&mut self, n: i32) {
+        self.push_i64(i64::from(n));
+    }
+
+    #[inline]
+    fn push_opt_i32(&mut self, v: Option<i32>) {
+        match v {
+            Some(n) => self.push_i32(n),
+            None => self.push_bytes(b"null"),
+        }
+    }
+
+    #[inline]
+    fn push_opt_i64(&mut self, v: Option<i64>) {
+        match v {
+            Some(n) => self.push_i64(n),
+            None => self.push_bytes(b"null"),
+        }
+    }
+
+    #[inline]
+    fn push_bool(&mut self, v: bool) {
+        self.push_bytes(if v { b"true" } else { b"false" });
+    }
+
+    #[inline]
+    fn push_i32_slice(&mut self, values: &[i32]) {
+        self.push_byte(b'[');
+        for (i, &n) in values.iter().enumerate() {
+            if i != 0 {
+                self.push_byte(b',');
+            }
+            self.push_i32(n);
+        }
+        self.push_byte(b']');
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn write_header_cursor(
+        &mut self,
+        vin: &str,
+        wmi: &str,
+        descriptor: &str,
+        model_year: Option<i32>,
+        error_codes: &[i32],
+        check_digit_valid: bool,
+        corrected_vin: &str,
+    ) {
+        self.push_bytes(VIN_KEY);
+        self.push_string(vin);
+        self.push_bytes(b",\"wmi\":");
+        self.push_string(wmi);
+        self.push_bytes(b",\"descriptor\":");
+        self.push_string(descriptor);
+        self.push_bytes(b",\"model_year\":");
+        self.push_opt_i32(model_year);
+        self.push_bytes(b",\"error_codes\":");
+        self.push_i32_slice(error_codes);
+        self.push_bytes(b",\"check_digit_valid\":");
+        self.push_bool(check_digit_valid);
+        self.push_bytes(b",\"corrected_vin\":");
+        self.push_string(corrected_vin);
     }
 
     #[inline]
@@ -650,6 +765,197 @@ pub(crate) fn encode_raw_flat_into<'a>(
         next += 1;
     }
     cursor.push_bytes(b"}}");
+    drop(cursor);
+    workspace.put_items(items);
+    workspace.put_str_bufs(raw.vin, raw.wmi, raw.descriptor);
+}
+
+/// Encode a [`crate::RawResult`] directly in full JSON shape, bypassing
+/// `DecodedElement` construction and `project_into` on the common path.
+pub(crate) fn encode_raw_full_into<'a>(
+    db: &'a Db,
+    mut raw: crate::RawResult<'a>,
+    out: &mut Vec<u8>,
+    workspace: &mut crate::DecodeWorkspace<'a>,
+) {
+    let defaults = raw.default_records();
+    const RANK_WORDS: usize = 4;
+    const MAX_INLINE_DUPS: usize = 8;
+    let mut ranked = [0u64; RANK_WORDS];
+    let mut item_at = [std::mem::MaybeUninit::<u16>::uninit(); RANK_WORDS * 64];
+    let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
+    let mut dup_len = 0usize;
+    let ranks = db.output_ranks();
+    let mut placed_count = 0usize;
+    let placed = raw.items.len() <= usize::from(u16::MAX)
+        && raw.items.iter().enumerate().all(|(index, it)| {
+            let rank = usize::try_from(it.element_id)
+                .ok()
+                .and_then(|id| ranks.get(id).copied())
+                .unwrap_or(u16::MAX);
+            if rank == u16::MAX {
+                return true;
+            }
+            let (word, bit) = (usize::from(rank / 64), rank % 64);
+            if word >= RANK_WORDS {
+                return false;
+            }
+            if ranked[word] >> bit & 1 != 0 {
+                if dup_len >= MAX_INLINE_DUPS {
+                    return false;
+                }
+                dups[dup_len] = (rank, index as u16);
+                dup_len += 1;
+                return true;
+            }
+            ranked[word] |= 1 << bit;
+            // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
+            unsafe { item_at.get_unchecked_mut(usize::from(rank)) }.write(index as u16);
+            placed_count += 1;
+            true
+        });
+    if !placed {
+        let result = raw.full_with_defaults_into_workspace(defaults, Vec::new(), workspace);
+        encode_into(db, &result, out);
+        return;
+    }
+    let (keys, full_json, mask) = match defaults {
+        Some((group, mask)) => (&*group.keys, &*group.full_json, mask),
+        None => (&[][..], &[][..], 0),
+    };
+    let templates = db.json_elements();
+    let items = raw.items;
+    out.reserve((placed_count + mask.count_ones() as usize) * 320 + 256);
+    let mut cursor = JsonCursor::new(out);
+    cursor.write_header_cursor(
+        &raw.vin,
+        &raw.wmi,
+        &raw.descriptor,
+        raw.model_year,
+        &raw.error_codes,
+        raw.check_digit_valid,
+        &raw.corrected_vin,
+    );
+    cursor.push_bytes(b",\"elements\":[");
+    let mut first_elem = true;
+    let mut next = 0usize;
+    #[inline(always)]
+    fn write_item_cursor(
+        db: &Db,
+        cursor: &mut JsonCursor<'_>,
+        template: &ElementJson,
+        it: &crate::decode::DecodingItem<'_>,
+    ) {
+        let val = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+            crate::resolve::felement_attribute_value(db, it.element_id, it.attribute_id.clone())
+        } else {
+            crate::scrub_value(std::borrow::Cow::Borrowed(it.value.as_ref()))
+        };
+        let pattern_id = crate::opt_i32(it.pattern_id);
+        let vin_schema_id = crate::opt_i32(it.vin_schema_id);
+        let wmi_id = crate::opt_i32(it.wmi_id);
+        let created_on = crate::opt_i64(it.created_on);
+        let null_provenance = pattern_id.is_none()
+            && vin_schema_id.is_none()
+            && wmi_id.is_none()
+            && it.keys.is_empty()
+            && !it.to_be_qced;
+        // Match `projected_item`'s deferred correction `attribute_id` rule.
+        let attribute_id =
+            if it.attribute_id.is_empty() && !val.is_empty() && it.source == "Corrections" {
+                val.as_ref()
+            } else {
+                it.attribute_id.as_ref()
+            };
+        if null_provenance
+            && crate::simd::eq_bytes_7(&it.source, b"Default")
+            && crate::simd::eq_bytes_14(&val, b"Not Applicable")
+            && attribute_id == "0"
+        {
+            if let Some(default) = template.default(created_on) {
+                cursor.push_bytes(default);
+                return;
+            }
+        }
+        cursor.push_bytes(&template.before_value);
+        cursor.push_string(&val);
+        cursor.push_bytes(&template.before_attribute);
+        cursor.push_string(attribute_id);
+        cursor.push_bytes(&template.before_source);
+        cursor.push_string(&it.source);
+        if null_provenance {
+            cursor.push_bytes(NULL_PROVENANCE);
+            cursor.push_opt_i64(created_on);
+            cursor.push_bytes(NULL_WMI);
+            return;
+        }
+        cursor.push_bytes(b",\"pattern_id\":");
+        cursor.push_opt_i32(pattern_id);
+        cursor.push_bytes(b",\"vin_schema_id\":");
+        cursor.push_opt_i32(vin_schema_id);
+        cursor.push_bytes(b",\"keys\":");
+        cursor.push_string(&it.keys);
+        cursor.push_bytes(b",\"created_on\":");
+        cursor.push_opt_i64(created_on);
+        cursor.push_bytes(b",\"wmi_id\":");
+        cursor.push_opt_i32(wmi_id);
+        cursor.push_bytes(b",\"to_be_qced\":");
+        cursor.push_bool(it.to_be_qced);
+        cursor.push_byte(b'}');
+    }
+    for (word, mut bits) in ranked.into_iter().enumerate() {
+        while bits != 0 {
+            let rank = (word * 64 + bits.trailing_zeros() as usize) as u32;
+            bits &= bits - 1;
+            while next < keys.len() && keys[next].0 < rank {
+                if mask & keys[next].1 != 0 {
+                    if !first_elem {
+                        cursor.push_byte(b',');
+                    }
+                    first_elem = false;
+                    cursor.push_bytes(&full_json[next]);
+                }
+                next += 1;
+            }
+            // SAFETY: bit set in `ranked` guarantees `item_at[rank]` was written with `< items.len()`.
+            let index = usize::from(unsafe { *item_at[rank as usize].assume_init_ref() });
+            let it = &items[index];
+            if let Some(template) = templates
+                .get(it.element_id as usize)
+                .and_then(Option::as_ref)
+            {
+                if !first_elem {
+                    cursor.push_byte(b',');
+                }
+                first_elem = false;
+                write_item_cursor(db, &mut cursor, template, it);
+                if dup_len != 0 {
+                    for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                        if u32::from(dup_rank) == rank {
+                            cursor.push_byte(b',');
+                            write_item_cursor(
+                                db,
+                                &mut cursor,
+                                template,
+                                &items[usize::from(dup_idx)],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while next < keys.len() {
+        if mask & keys[next].1 != 0 {
+            if !first_elem {
+                cursor.push_byte(b',');
+            }
+            first_elem = false;
+            cursor.push_bytes(&full_json[next]);
+        }
+        next += 1;
+    }
+    cursor.push_bytes(b"]}");
     drop(cursor);
     workspace.put_items(items);
     workspace.put_str_bufs(raw.vin, raw.wmi, raw.descriptor);
@@ -1624,6 +1930,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn encode_raw_full_into_matches_encode_into_across_diverse_vins() {
+        let Some(db) = Db::try_embedded() else {
+            eprintln!("skip: artifact not built");
+            return;
+        };
+        let now = 1_767_139_200_000_000;
+        let cy = crate::current_year_at(now);
+        for vin in [
+            "1HGCM82633A004352",
+            "SAL00000000000000",
+            "ZZZCM82633A004352",
+            "5UXWX7C5XBA123456",
+            "1FTFW1ET5DFC10312",
+            "JH4KA8260MC000000",
+            "SCFAAAAA7BA111111",
+            "1HGCM82633A00435é",
+            "",
+        ]
+        .into_iter()
+        .chain(db.cover().iter().map(String::as_str))
+        {
+            for year in [None, Some(2003), Some(2028)] {
+                let mut ws = crate::DecodeWorkspace::default();
+                let raw = crate::decode_items_with_workspace(db, vin, now, cy, year, &mut ws);
+                let mut got = Vec::new();
+                encode_raw_full_into(db, raw, &mut got, &mut ws);
+
+                let full = crate::decode_full(db, vin, now, cy, year);
+                let mut want = Vec::new();
+                encode_into(db, &full, &mut want);
+                assert_eq!(
+                    String::from_utf8(got).unwrap(),
+                    String::from_utf8(want).unwrap(),
+                    "full vin={vin:?} year={year:?}"
+                );
+            }
+        }
+        // Also verify duplicate-heavy fallback (> 8 inline duplicates) and fixture escaping.
+        let fix = fixture("dup fixture");
+        let make_dup_raw = || {
+            let mut r = raw(&fix);
+            for _ in 0..10 {
+                let mut extra = r.items[0].clone();
+                extra.element_id = 114;
+                extra.value = Cow::Borrowed("dup");
+                extra.attribute_id = Cow::Borrowed("");
+                extra.source = Cow::Borrowed("Corrections");
+                r.items.push(extra);
+            }
+            r
+        };
+        let expected = encode(&fix, &make_dup_raw().full());
+        let mut ws = crate::DecodeWorkspace::default();
+        let mut got = Vec::new();
+        encode_raw_full_into(&fix, make_dup_raw(), &mut got, &mut ws);
+        assert_eq!(String::from_utf8(got).unwrap(), expected);
     }
 
     #[test]
