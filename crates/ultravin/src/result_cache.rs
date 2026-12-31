@@ -99,7 +99,7 @@ pub fn result_cache_counters() -> (u64, u64, u64) {
 }
 
 /// VIN bytes 1-16, then byte 17 with the caller year above it.
-#[derive(Debug, Clone, Copy, Eq)]
+#[derive(Debug, Clone, Copy, Eq, Default)]
 pub(crate) struct Key([u64; 3]);
 
 impl PartialEq for Key {
@@ -244,6 +244,16 @@ pub(crate) enum Probe<'w, 'a> {
     Hit(Hit<'w, 'a>),
     Miss(usize, Key),
 }
+
+/// Answer for ID-only cache probes (compact output only reads `DecodeResult` on misses).
+pub(crate) enum ProbeId {
+    Skip,
+    Hit(u64),
+    Miss(usize, Key),
+}
+
+/// Slots in a worker's private compact `(Key, id)` L1 table for ID-only streams.
+const LOCAL_ID_ENTRIES: usize = 256;
 
 /// WMI depths remembered per worker, so a probe rarely searches the database.
 const DEPTH_MEMO: usize = 512;
@@ -427,6 +437,10 @@ pub(crate) struct Worker<'a> {
     seen_shared: Vec<(u64, u8)>,
     /// Lazily allocated 128-slot direct-mapped private cache.
     local: Vec<Option<Entry<'a>>>,
+    /// 1-slot MRU `(key, id)` for consecutive identical vehicles in ID-only mode.
+    last_id: (Key, u64),
+    /// Lazily allocated 256-slot compact L1 `(key, id)` cache for ID-only mode.
+    local_ids: Option<Box<[(Key, u64); LOCAL_ID_ENTRIES]>>,
 }
 
 impl Drop for Worker<'_> {
@@ -453,6 +467,10 @@ impl<'a> Worker<'a> {
             }
             if !self.local.is_empty() {
                 self.local.iter_mut().for_each(|slot| *slot = None);
+            }
+            self.last_id = (Key([0; 3]), 0);
+            if let Some(local_ids) = self.local_ids.as_deref_mut() {
+                local_ids.fill((Key([0; 3]), 0));
             }
         }
     }
@@ -571,6 +589,99 @@ impl<'a> Worker<'a> {
             }
             _ => Probe::Miss(index, key),
         }
+    }
+
+    /// Classify a VIN and look up only its result id, avoiding any `DecodeResult`
+    /// clone or `Arc<SharedElements>` refcounting on hits.
+    #[inline]
+    pub(crate) fn probe_id(
+        &mut self,
+        table: &Table<'a>,
+        db: &Db,
+        vin: &str,
+        caller_year: Option<i32>,
+    ) -> ProbeId {
+        let Some((key, has_exc)) = self.keys.compute_key(db, vin, caller_year) else {
+            return ProbeId::Skip;
+        };
+        self.probes += 1;
+        if self.probes.is_multiple_of(1024) {
+            self.recent_hits /= 2;
+            self.recent_stores /= 2;
+        }
+        if has_exc && db.vinexception_checkdigit(vin) {
+            return ProbeId::Skip;
+        }
+        self.sync_table(table);
+        // Valid VIN byte 0 is never '\0', so default `Key([0; 3])` never matches.
+        if self.last_id.0 == key {
+            self.hits += 1;
+            self.recent_hits += 1;
+            return ProbeId::Hit(self.last_id.1);
+        }
+        let local_slot = key.index(LOCAL_ID_ENTRIES - 1);
+        if let Some(local_ids) = self.local_ids.as_deref() {
+            let entry = local_ids[local_slot];
+            if entry.0 == key {
+                self.last_id = entry;
+                self.hits += 1;
+                self.recent_hits += 1;
+                return ProbeId::Hit(entry.1);
+            }
+        }
+        let index = key.index(table.capacity - 1);
+        if let Some(entry) = table.slot(index).get().map(ArcSwapOption::load) {
+            if let Some(stored) = entry.as_ref().filter(|e| e.key == key) {
+                let id = stored.id;
+                let local_ids = self.local_ids.get_or_insert_with(|| {
+                    vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]
+                        .into_boxed_slice()
+                        .try_into()
+                        .expect("fixed size")
+                });
+                local_ids[local_slot] = (key, id);
+                self.last_id = (key, id);
+                self.hits += 1;
+                self.recent_hits += 1;
+                return ProbeId::Hit(id);
+            }
+        }
+        ProbeId::Miss(index, key)
+    }
+
+    /// Publish `(key, id)` for a clean decode without copying or sharing its
+    /// `DecodeResult` (the caller keeps its owned buffers for zero-alloc reuse).
+    pub(crate) fn store_id(
+        &mut self,
+        table: &Table<'a>,
+        index: usize,
+        key: Key,
+        id: u64,
+        result: &DecodeResult<'a>,
+    ) {
+        if result.error_codes != [0] || !result.corrected_vin.is_empty() {
+            return;
+        }
+        debug_assert!(result.check_digit_valid);
+        let local_slot = key.index(LOCAL_ID_ENTRIES - 1);
+        let local_ids = self.local_ids.get_or_insert_with(|| {
+            vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]
+                .into_boxed_slice()
+                .try_into()
+                .expect("fixed size")
+        });
+        local_ids[local_slot] = (key, id);
+        self.last_id = (key, id);
+        let slot = table.slot(index).get_or_init(ArcSwapOption::empty);
+        if slot.load().as_ref().is_some_and(|entry| entry.key == key) {
+            return;
+        }
+        self.recent_stores += 1;
+        slot.store(Some(Arc::new(Entry {
+            key,
+            id,
+            result: crate::empty_result(),
+        })));
     }
 
     /// Publish a clean result, decoded for the row `id`, for the probed

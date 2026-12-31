@@ -655,6 +655,7 @@ impl Db {
             inputs,
             order.as_deref(),
             already_sorted,
+            false,
             native_stream::Years::each(years),
             now_micros,
             native_auto::batch_config(inputs.len()),
@@ -694,6 +695,7 @@ impl Db {
             inputs,
             order.as_deref(),
             already_sorted,
+            true,
             native_stream::Years::each(years),
             now_micros,
             native_auto::batch_config(inputs.len()),
@@ -1678,7 +1680,134 @@ fn decode_full_cached_miss<'a>(
     (id, true)
 }
 
-fn empty_result<'a>() -> DecodeResult<'a> {
+/// Compact-mode cached decode: on cache hits, returns `(id, false)` without
+/// touching `slot` or copying any `DecodeResult` fields. On misses, decodes a
+/// full `DecodeResult` into `slot` and publishes only `(key, id)` in `table`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn decode_id_cached<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    slot: &mut Option<DecodeResult<'a>>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+) -> (u64, bool) {
+    if workspace.results.wants_probe(table) {
+        if input.len() == 17 {
+            match workspace.results.probe_id(table, db, input, caller_year) {
+                result_cache::ProbeId::Hit(id) => return (id, false),
+                result_cache::ProbeId::Miss(index, key) => {
+                    return decode_id_cached_miss(
+                        db,
+                        input,
+                        now_micros,
+                        current_year,
+                        caller_year,
+                        slot,
+                        table,
+                        workspace,
+                        Some((index, key)),
+                    );
+                }
+                result_cache::ProbeId::Skip => {}
+            }
+        }
+        return decode_id_cached_dirty_or_skip(
+            db,
+            input,
+            now_micros,
+            current_year,
+            caller_year,
+            slot,
+            table,
+            workspace,
+        );
+    }
+    decode_id_cached_miss(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        slot,
+        table,
+        workspace,
+        None,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_id_cached_dirty_or_skip<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    slot: &mut Option<DecodeResult<'a>>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+) -> (u64, bool) {
+    let out = slot.get_or_insert_with(empty_result);
+    out.vin = sanitize_into(input, std::mem::take(&mut out.vin));
+    let mut miss = None;
+    if out.vin != input {
+        match workspace.results.probe_id(table, db, &out.vin, caller_year) {
+            result_cache::ProbeId::Hit(id) => return (id, false),
+            result_cache::ProbeId::Miss(index, key) => miss = Some((index, key)),
+            result_cache::ProbeId::Skip => {}
+        }
+    }
+    decode_id_cached_miss(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        slot,
+        table,
+        workspace,
+        miss,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_id_cached_miss<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    slot: &mut Option<DecodeResult<'a>>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+    miss: Option<(usize, result_cache::Key)>,
+) -> (u64, bool) {
+    let out = slot.take().unwrap_or_else(empty_result);
+    let result = decode_full_reusing(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        out,
+        workspace,
+    );
+    let id = workspace.results.new_id();
+    if let Some((index, key)) = miss {
+        workspace.results.store_id(table, index, key, id, &result);
+    }
+    *slot = Some(result);
+    (id, true)
+}
+
+pub(crate) fn empty_result<'a>() -> DecodeResult<'a> {
     DecodeResult {
         vin: String::new(),
         wmi: String::new(),

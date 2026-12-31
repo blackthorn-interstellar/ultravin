@@ -6,7 +6,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 
-use crate::{current_year_at, decode_full_cached, Db, DecodeResult, DecodeWorkspace};
+use crate::{
+    current_year_at, decode_full_cached, decode_id_cached, Db, DecodeResult, DecodeWorkspace,
+};
 
 const MAX_RETAINED_VIN_BYTES: usize = 64;
 
@@ -131,6 +133,14 @@ impl<'batch, 'db> NativeBatch<'batch, 'db> {
 
     pub fn start_index(&self) -> usize {
         self.start_index
+    }
+
+    /// The result decoded for row `local` (valid for rows where `fresh[local]` is true).
+    #[cfg(feature = "parquet")]
+    pub(crate) fn result_at(&self, local: usize) -> &DecodeResult<'db> {
+        self.results[local]
+            .as_ref()
+            .expect("fresh rows hold a decoded result")
     }
 
     pub fn len(&self) -> usize {
@@ -513,6 +523,8 @@ struct Job<'a, 'db, S, C> {
     order: Option<&'a [u32]>,
     /// True when the caller already proved `inputs` is sorted by `locality_key`.
     already_sorted: bool,
+    /// True when the caller only reads `DecodeResult` on `fresh` rows.
+    ids_only_hits: bool,
     years: Years<'a>,
     now_micros: i64,
     current_year: i32,
@@ -633,37 +645,105 @@ fn worker<'db, S, T, C>(
                                 .map(|row| (crate::locality_key(inputs[row].as_ref()), row)),
                         );
                         order.sort_unstable_by_key(|&(key, _)| key);
-                        for (_, row) in order.iter().copied() {
-                            let local = row - start;
-                            let (id, decoded) = decode_full_cached(
-                                job.db,
-                                inputs[row].as_ref(),
-                                job.now_micros,
-                                job.current_year,
-                                job.years.at(row),
-                                &mut results[local],
-                                job.result_table,
-                                &mut decode_workspace,
-                            );
-                            ids[local] = id;
-                            fresh[local] = decoded;
-                            #[cfg(test)]
-                            check_panic();
+                        if job.ids_only_hits {
+                            for (_, row) in order.iter().copied() {
+                                let local = row - start;
+                                let (id, decoded) = decode_id_cached(
+                                    job.db,
+                                    inputs[row].as_ref(),
+                                    job.now_micros,
+                                    job.current_year,
+                                    job.years.at(row),
+                                    &mut results[local],
+                                    job.result_table,
+                                    &mut decode_workspace,
+                                );
+                                ids[local] = id;
+                                fresh[local] = decoded;
+                                #[cfg(test)]
+                                check_panic();
+                            }
+                        } else {
+                            for (_, row) in order.iter().copied() {
+                                let local = row - start;
+                                let (id, decoded) = decode_full_cached(
+                                    job.db,
+                                    inputs[row].as_ref(),
+                                    job.now_micros,
+                                    job.current_year,
+                                    job.years.at(row),
+                                    &mut results[local],
+                                    job.result_table,
+                                    &mut decode_workspace,
+                                );
+                                ids[local] = id;
+                                fresh[local] = decoded;
+                                #[cfg(test)]
+                                check_panic();
+                            }
                         }
                     } else if let Some(order_slice) = job.order {
-                        for (((result_slot, id_slot), fresh_slot), &idx) in results
+                        if job.ids_only_hits {
+                            for (((result_slot, id_slot), fresh_slot), &idx) in results
+                                .iter_mut()
+                                .zip(ids.iter_mut())
+                                .zip(fresh.iter_mut())
+                                .zip(&order_slice[start..end])
+                            {
+                                let index = idx as usize;
+                                let (id, decoded) = decode_id_cached(
+                                    job.db,
+                                    inputs[index].as_ref(),
+                                    job.now_micros,
+                                    job.current_year,
+                                    job.years.at(index),
+                                    result_slot,
+                                    job.result_table,
+                                    &mut decode_workspace,
+                                );
+                                *id_slot = id;
+                                *fresh_slot = decoded;
+                                #[cfg(test)]
+                                check_panic();
+                            }
+                        } else {
+                            for (((result_slot, id_slot), fresh_slot), &idx) in results
+                                .iter_mut()
+                                .zip(ids.iter_mut())
+                                .zip(fresh.iter_mut())
+                                .zip(&order_slice[start..end])
+                            {
+                                let index = idx as usize;
+                                let (id, decoded) = decode_full_cached(
+                                    job.db,
+                                    inputs[index].as_ref(),
+                                    job.now_micros,
+                                    job.current_year,
+                                    job.years.at(index),
+                                    result_slot,
+                                    job.result_table,
+                                    &mut decode_workspace,
+                                );
+                                *id_slot = id;
+                                *fresh_slot = decoded;
+                                #[cfg(test)]
+                                check_panic();
+                            }
+                        }
+                    } else if job.ids_only_hits {
+                        for (local, (((result_slot, id_slot), fresh_slot), vin)) in results
                             .iter_mut()
                             .zip(ids.iter_mut())
                             .zip(fresh.iter_mut())
-                            .zip(&order_slice[start..end])
+                            .zip(&inputs[start..end])
+                            .enumerate()
                         {
-                            let index = idx as usize;
-                            let (id, decoded) = decode_full_cached(
+                            let (id, decoded) = decode_id_cached(
                                 job.db,
-                                inputs[index].as_ref(),
+                                vin.as_ref(),
                                 job.now_micros,
                                 job.current_year,
-                                job.years.at(index),
+                                job.years.at(start + local),
                                 result_slot,
                                 job.result_table,
                                 &mut decode_workspace,
@@ -862,6 +942,7 @@ impl Db {
             inputs,
             order,
             false,
+            false,
             years,
             now_micros,
             config,
@@ -879,6 +960,7 @@ impl Db {
         inputs: &[S],
         order: Option<&[u32]>,
         already_sorted: bool,
+        ids_only_hits: bool,
         years: Years<'_>,
         now_micros: i64,
         config: NativeStreamConfig,
@@ -933,6 +1015,7 @@ impl Db {
             inputs,
             order,
             already_sorted,
+            ids_only_hits,
             years,
             now_micros,
             current_year: current_year_at(now_micros),

@@ -1701,16 +1701,17 @@ impl Vehicles<'_> {
             return None;
         }
         let mut rows = self.take();
-        let fresh = batch
+        let rows_iter = batch
             .input_indices()
             .zip(batch.result_ids())
             .zip(batch.fresh())
-            .zip(batch.iter());
-        for (((index, &id), &fresh), result) in fresh {
+            .enumerate();
+        for (local, ((index, &id), &fresh)) in rows_iter {
             if fresh {
                 rows.ids.push(id);
                 rows.years.extend(years.map(|years| years[index]));
-                self.projection.push(&mut rows.columns, result);
+                self.projection
+                    .push(&mut rows.columns, batch.result_at(local));
             }
         }
         let full = (rows.ids.len() >= VEHICLE_BATCH_ROWS).then(|| self.finish(&mut rows));

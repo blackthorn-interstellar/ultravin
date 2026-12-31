@@ -83,6 +83,7 @@ impl Db {
             inputs,
             None,
             false,
+            false,
             Years::each(years),
             now_micros,
             config,
