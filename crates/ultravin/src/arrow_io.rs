@@ -1872,8 +1872,10 @@ fn decode_rows(
             by_col
                 .into_par_iter()
                 .map(|(ci, meta, col_chunks)| {
-                    let parts: Vec<ArrayRef> =
-                        col_chunks.into_iter().map(ArrowColumn::into_array).collect();
+                    let parts: Vec<ArrayRef> = col_chunks
+                        .into_iter()
+                        .map(ArrowColumn::into_array)
+                        .collect();
                     let arr = if dictionary && meta.dtype == IdsDType::Str {
                         Arc::new(chunks_to_dict(&parts, total_rows)) as ArrayRef
                     } else if parts.len() == 1 {

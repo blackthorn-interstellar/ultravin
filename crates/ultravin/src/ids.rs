@@ -305,79 +305,84 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
         inputs
             .par_chunks(chunk_rows)
             .enumerate()
-            .map_init(crate::DecodeWorkspace::default, |workspace, (chunk_index, vins)| {
-                let mut columns: Vec<_> = metas
-                    .iter()
-                    .map(|m| make_column(m.dtype, vins.len()))
-                    .collect();
-                let mut model_year = Vec::with_capacity(vins.len());
-                let mut clean = Vec::with_capacity(vins.len());
-                for (row, vin) in vins.iter().enumerate() {
-                    let input_index = chunk_index * chunk_rows + row;
-                    let mut r = crate::decode_items_with_workspace(
-                        db,
-                        vin.as_ref(),
-                        now_micros,
-                        current_year,
-                        crate::year_at(years, input_index),
-                        workspace,
-                    );
-                    let defaults = r.default_records();
-                    model_year.push(r.model_year);
-                    clean.push(r.error_codes == [0] && r.corrected_vin.is_empty());
-                    let mut seen = ElementSet::default();
-                    for it in &mut r.items {
-                        let Some(&ci) = index.get(&it.element_id) else {
-                            continue;
-                        };
-                        // Mark seen before checking emptiness: the first note wins
-                        // even when its value is null and later notes contain text.
-                        if !seen.insert(it.element_id) {
-                            continue;
-                        }
-                        let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-                            // `felement_attribute_value` already scrubs.
-                            crate::resolve::felement_attribute_value(
-                                db,
-                                it.element_id,
-                                std::mem::take(&mut it.attribute_id),
-                            )
-                        } else {
-                            crate::scrub_value(std::mem::take(&mut it.value))
-                        };
-                        if value.is_empty() {
-                            continue;
-                        }
-                        columns[ci].push_value(row, value);
-                    }
-                    if let Some((group, mask)) = defaults {
-                        for (i, &(_, bit)) in group.keys.iter().enumerate() {
-                            if mask & bit == 0 {
-                                continue;
-                            }
-                            let record = &group.records[i];
-                            let Some(&ci) = index.get(&record.element_id) else {
+            .map_init(
+                crate::DecodeWorkspace::default,
+                |workspace, (chunk_index, vins)| {
+                    let mut columns: Vec<_> = metas
+                        .iter()
+                        .map(|m| make_column(m.dtype, vins.len()))
+                        .collect();
+                    let mut model_year = Vec::with_capacity(vins.len());
+                    let mut clean = Vec::with_capacity(vins.len());
+                    for (row, vin) in vins.iter().enumerate() {
+                        let input_index = chunk_index * chunk_rows + row;
+                        let mut r = crate::decode_items_with_workspace(
+                            db,
+                            vin.as_ref(),
+                            now_micros,
+                            current_year,
+                            crate::year_at(years, input_index),
+                            workspace,
+                        );
+                        let defaults = r.default_records();
+                        model_year.push(r.model_year);
+                        clean.push(r.error_codes == [0] && r.corrected_vin.is_empty());
+                        let mut seen = ElementSet::default();
+                        for it in &mut r.items {
+                            let Some(&ci) = index.get(&it.element_id) else {
                                 continue;
                             };
-                            if !seen.insert(record.element_id) || record.value.is_empty() {
+                            // Mark seen before checking emptiness: the first note wins
+                            // even when its value is null and later notes contain text.
+                            if !seen.insert(it.element_id) {
                                 continue;
                             }
-                            // Default records are pre-resolved and pre-scrubbed.
-                            columns[ci]
-                                .push_value(row, std::borrow::Cow::Borrowed(record.value.as_ref()));
+                            let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+                                // `felement_attribute_value` already scrubs.
+                                crate::resolve::felement_attribute_value(
+                                    db,
+                                    it.element_id,
+                                    std::mem::take(&mut it.attribute_id),
+                                )
+                            } else {
+                                crate::scrub_value(std::mem::take(&mut it.value))
+                            };
+                            if value.is_empty() {
+                                continue;
+                            }
+                            columns[ci].push_value(row, value);
                         }
+                        if let Some((group, mask)) = defaults {
+                            for (i, &(_, bit)) in group.keys.iter().enumerate() {
+                                if mask & bit == 0 {
+                                    continue;
+                                }
+                                let record = &group.records[i];
+                                let Some(&ci) = index.get(&record.element_id) else {
+                                    continue;
+                                };
+                                if !seen.insert(record.element_id) || record.value.is_empty() {
+                                    continue;
+                                }
+                                // Default records are pre-resolved and pre-scrubbed.
+                                columns[ci].push_value(
+                                    row,
+                                    std::borrow::Cow::Borrowed(record.value.as_ref()),
+                                );
+                            }
+                        }
+                        workspace.put_items(r.items);
                     }
-                    workspace.put_items(r.items);
-                }
-                for column in &mut columns {
-                    column.finish_rows(vins.len());
-                }
-                ColumnChunk {
-                    model_year,
-                    columns,
-                    clean,
-                }
-            })
+                    for column in &mut columns {
+                        column.finish_rows(vins.len());
+                    }
+                    ColumnChunk {
+                        model_year,
+                        columns,
+                        clean,
+                    }
+                },
+            )
             .collect()
     })
 }
