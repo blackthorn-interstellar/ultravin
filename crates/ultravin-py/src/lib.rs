@@ -548,13 +548,13 @@ fn flat_to_dict<'py>(
     match vin_obj {
         Some(v) => ffi_set_item(py, dp, keys.vin, v.as_ptr())?,
         None => {
-            let v = PyString::new(py, r.text(&r.vin));
+            let v = PyString::new(py, r.text(r.vin));
             ffi_set_item(py, dp, keys.vin, v.as_ptr())?;
         }
     }
-    let wmi = PyString::new(py, r.text(&r.wmi));
+    let wmi = PyString::new(py, r.text(r.wmi));
     ffi_set_item(py, dp, keys.wmi, wmi.as_ptr())?;
-    let desc = PyString::new(py, r.text(&r.descriptor));
+    let desc = PyString::new(py, r.text(r.descriptor));
     ffi_set_item(py, dp, keys.descriptor, desc.as_ptr())?;
     let year = r.model_year.into_pyobject(py)?;
     ffi_set_item(py, dp, keys.model_year, year.as_ptr())?;
@@ -562,7 +562,7 @@ fn flat_to_dict<'py>(
     ffi_set_item(py, dp, keys.error_codes, error_codes.as_ptr())?;
     let valid = PyBool::new(py, r.check_digit_valid);
     ffi_set_item(py, dp, keys.check_digit_valid, valid.as_ptr())?;
-    let corrected = PyString::new(py, r.text(&r.corrected_vin));
+    let corrected = PyString::new(py, r.text(r.corrected_vin));
     ffi_set_item(py, dp, keys.corrected_vin, corrected.as_ptr())?;
     let (attrs, lists) = memo.attributes(py, keys, r)?;
     ffi_set_item(py, dp, keys.attributes, attrs.as_ptr())?;
@@ -570,36 +570,164 @@ fn flat_to_dict<'py>(
     Ok((d, error_codes, attrs, lists))
 }
 
-/// A flat result as [`Db::flatten`](ultravin::Db::flatten) makes it, with
-/// every text in one buffer: built on a decode worker, it is two or three
-/// allocations for the dict-building thread to free rather than one per
-/// value (freeing those was a fifth of that thread's time).
+#[derive(Copy, Clone, Default)]
+struct Span32(u32, u32);
+
+enum FlatVal {
+    NotApplicable,
+    One(Span32),
+    Many(Vec<Span32>),
+}
+
+/// A flat result with every non-default text packed in one buffer. Default
+/// `"Not Applicable"` values carry only a tag (no bytes copied or compared),
+/// cutting per-VIN buffer traffic by ~70% on typical batches.
 struct FlatText {
     text: String,
-    vin: Span,
-    wmi: Span,
-    descriptor: Span,
-    corrected_vin: Span,
+    vin: Span32,
+    wmi: Span32,
+    descriptor: Span32,
+    corrected_vin: Span32,
     model_year: Option<i32>,
     error_codes: Vec<i32>,
     check_digit_valid: bool,
-    attributes: Vec<(&'static str, ultravin::Flat<Span>)>,
+    attributes: Vec<(&'static str, FlatVal)>,
 }
 
-type Span = std::ops::Range<usize>;
+#[inline]
+fn push_span32(text: &mut String, part: &str) -> Span32 {
+    let start = text.len() as u32;
+    text.push_str(part);
+    Span32(start, text.len() as u32)
+}
+
+#[derive(Default)]
+struct RawFlatTextBuilder {
+    text: String,
+    vin: Span32,
+    wmi: Span32,
+    descriptor: Span32,
+    corrected_vin: Span32,
+    model_year: Option<i32>,
+    error_codes: Vec<i32>,
+    check_digit_valid: bool,
+    attributes: Vec<(&'static str, FlatVal)>,
+}
+
+impl ultravin::RawFlatBuilder<'static> for RawFlatTextBuilder {
+    type Out = FlatText;
+
+    fn begin(&mut self, header: ultravin::RawFlatHeader<'_>, attr_hint: usize) {
+        self.text.reserve(
+            header.vin.len()
+                + header.wmi.len()
+                + header.descriptor.len()
+                + header.corrected_vin.len()
+                + attr_hint * 8,
+        );
+        self.vin = push_span32(&mut self.text, header.vin);
+        self.wmi = push_span32(&mut self.text, header.wmi);
+        self.descriptor = push_span32(&mut self.text, header.descriptor);
+        self.corrected_vin = push_span32(&mut self.text, header.corrected_vin);
+        self.model_year = header.model_year;
+        self.error_codes = header.error_codes;
+        self.check_digit_valid = header.check_digit_valid;
+        self.attributes = Vec::with_capacity(attr_hint);
+    }
+
+    #[inline]
+    fn attr(&mut self, name: &'static str, value: ultravin::RawFlatValue<'_>) {
+        match value {
+            ultravin::RawFlatValue::One(s) if s.as_bytes() == b"Not Applicable" => {
+                self.attributes.push((name, FlatVal::NotApplicable));
+            }
+            ultravin::RawFlatValue::One(s) => {
+                let sp = push_span32(&mut self.text, s);
+                self.attributes.push((name, FlatVal::One(sp)));
+            }
+            ultravin::RawFlatValue::ManyFirst(s) => {
+                let sp = push_span32(&mut self.text, s);
+                self.attributes.push((name, FlatVal::Many(vec![sp])));
+            }
+            ultravin::RawFlatValue::ManyNext(s) => {
+                let sp = push_span32(&mut self.text, s);
+                if let Some((_, FlatVal::Many(vs))) = self.attributes.last_mut() {
+                    vs.push(sp);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Self::Out {
+        FlatText {
+            text: self.text,
+            vin: self.vin,
+            wmi: self.wmi,
+            descriptor: self.descriptor,
+            corrected_vin: self.corrected_vin,
+            model_year: self.model_year,
+            error_codes: self.error_codes,
+            check_digit_valid: self.check_digit_valid,
+            attributes: self.attributes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RawFlatRowBuilder(RawFlatTextBuilder);
+
+impl ultravin::RawFlatBuilder<'static> for RawFlatRowBuilder {
+    type Out = FlatRow;
+
+    fn begin(&mut self, header: ultravin::RawFlatHeader<'_>, attr_hint: usize) {
+        self.0.begin(header, attr_hint);
+    }
+
+    #[inline]
+    fn attr(&mut self, name: &'static str, value: ultravin::RawFlatValue<'_>) {
+        self.0.attr(name, value);
+    }
+
+    fn finish(self) -> Self::Out {
+        FlatRow::Full(self.0.finish())
+    }
+}
 
 impl FlatText {
     fn new(db: &'static ultravin::Db, r: &DecodeResult<'static>) -> Self {
         let header = [&r.vin, &r.wmi, &r.descriptor, &r.corrected_vin];
-        let values = r.elements.iter().map(|e| e.value.len());
+        let values = r
+            .elements
+            .iter()
+            .filter(|e| e.value.as_bytes() != b"Not Applicable")
+            .map(|e| e.value.len());
         let len = header.iter().map(|text| text.len()).sum::<usize>() + values.sum::<usize>();
         let mut text = String::with_capacity(len);
-        let mut push = |part: &str| {
-            text.push_str(part);
-            text.len() - part.len()..text.len()
-        };
-        let [vin, wmi, descriptor, corrected_vin] = header.map(|part| push(part));
-        let attributes = db.flatten_map(r, |e| push(&e.value));
+        let [vin, wmi, descriptor, corrected_vin] = header.map(|part| push_span32(&mut text, part));
+        let attributes = db
+            .flatten_map(r, |e| {
+                if e.value.as_bytes() == b"Not Applicable" {
+                    None
+                } else {
+                    Some(push_span32(&mut text, &e.value))
+                }
+            })
+            .into_iter()
+            .map(|(name, val)| {
+                let v = match val {
+                    ultravin::Flat::One(None) => FlatVal::NotApplicable,
+                    ultravin::Flat::One(Some(sp)) => FlatVal::One(sp),
+                    ultravin::Flat::Many(vs) => FlatVal::Many(
+                        vs.into_iter()
+                            .map(|opt| {
+                                opt.unwrap_or_else(|| push_span32(&mut text, "Not Applicable"))
+                            })
+                            .collect(),
+                    ),
+                };
+                (name, v)
+            })
+            .collect();
         Self {
             text,
             vin,
@@ -613,8 +741,9 @@ impl FlatText {
         }
     }
 
-    fn text(&self, span: &Span) -> &str {
-        &self.text[span.clone()]
+    #[inline]
+    fn text(&self, span: Span32) -> &str {
+        &self.text[span.0 as usize..span.1 as usize]
     }
 }
 
@@ -638,18 +767,19 @@ fn flat_key<'py>(py: Python<'py>, name: &str) -> Bound<'py, PyString> {
     })
 }
 
-fn flat_value<'py>(
-    py: Python<'py>,
-    r: &FlatText,
-    value: &ultravin::Flat<Span>,
-) -> PyResult<Bound<'py, PyAny>> {
+fn flat_value<'py>(py: Python<'py>, r: &FlatText, value: &FlatVal) -> PyResult<Bound<'py, PyAny>> {
     Ok(match value {
-        ultravin::Flat::One(v) if r.text(v) == "Not Applicable" => {
-            intern!(py, "Not Applicable").clone().into_any()
-        }
-        ultravin::Flat::One(v) => PyString::new(py, r.text(v)).into_any(),
-        ultravin::Flat::Many(vs) => PyList::new(py, vs.iter().map(|v| r.text(v)))?.into_any(),
+        FlatVal::NotApplicable => intern!(py, "Not Applicable").clone().into_any(),
+        FlatVal::One(v) => PyString::new(py, r.text(*v)).into_any(),
+        FlatVal::Many(vs) => PyList::new(py, vs.iter().map(|&v| r.text(v)))?.into_any(),
     })
+}
+
+#[derive(Copy, Clone)]
+enum ShapeVal {
+    NotApplicable,
+    Span(u32, u32),
+    List,
 }
 
 /// The attribute names of a flat dict, in order, with their Python keys
@@ -658,10 +788,10 @@ fn flat_value<'py>(
 struct Shape {
     names: Vec<&'static str>,
     keys: Vec<Py<PyString>>,
-    /// The first dict's single values packed in `text` (`None` for a list),
+    /// The first dict's non-default single values packed in `text`,
     /// compared in pure Rust without calling `_PyUnicode_AsUTF8AndSize`.
     text: String,
-    values: Vec<Option<(usize, usize)>>,
+    values: Vec<ShapeVal>,
     dict: Py<PyDict>,
 }
 
@@ -743,28 +873,30 @@ impl Memo {
             let dict = ffi_copy_dict(py, shape.dict.as_ptr())?;
             let rows = shape.keys.iter().zip(&shape.values).zip(attributes);
             for ((key, first), (_, value)) in rows {
-                match value {
-                    ultravin::Flat::One(v) => {
-                        let text = r.text(v);
-                        if let Some(span) = first {
-                            if &shape.text[span.0..span.1] == text {
-                                continue;
-                            }
-                        }
-                        if text.as_bytes() == b"Not Applicable" {
-                            ffi_set_item(
-                                py,
-                                dict.as_ptr(),
-                                key.as_ptr(),
-                                batch_keys.not_applicable.as_ptr(),
-                            )?;
-                        } else {
-                            let val = PyString::new(py, text);
-                            ffi_set_item(py, dict.as_ptr(), key.as_ptr(), val.as_ptr())?;
-                        }
+                match (value, *first) {
+                    (FlatVal::NotApplicable, ShapeVal::NotApplicable) => continue,
+                    (FlatVal::NotApplicable, _) => {
+                        ffi_set_item(
+                            py,
+                            dict.as_ptr(),
+                            key.as_ptr(),
+                            batch_keys.not_applicable.as_ptr(),
+                        )?;
                     }
-                    ultravin::Flat::Many(vs) => {
-                        let list = PyList::new(py, vs.iter().map(|v| r.text(v)))?;
+                    (FlatVal::One(v), ShapeVal::Span(s0, s1)) => {
+                        let text = r.text(*v);
+                        if &shape.text[s0 as usize..s1 as usize] == text {
+                            continue;
+                        }
+                        let val = PyString::new(py, text);
+                        ffi_set_item(py, dict.as_ptr(), key.as_ptr(), val.as_ptr())?;
+                    }
+                    (FlatVal::One(v), _) => {
+                        let val = PyString::new(py, r.text(*v));
+                        ffi_set_item(py, dict.as_ptr(), key.as_ptr(), val.as_ptr())?;
+                    }
+                    (FlatVal::Many(vs), _) => {
+                        let list = PyList::new(py, vs.iter().map(|&v| r.text(v)))?;
                         ffi_set_item(py, dict.as_ptr(), key.as_ptr(), list.as_ptr())?;
                         lists.push((key.clone_ref(py), list.unbind()));
                     }
@@ -775,29 +907,35 @@ impl Memo {
         let dict = PyDict::new(py);
         let mut keys = Vec::with_capacity(attributes.len());
         let mut values = Vec::with_capacity(attributes.len());
-        let mut shape_text = String::with_capacity(attributes.len() * 12);
+        let mut shape_text = String::with_capacity(attributes.len() * 8);
         for (name, value) in attributes {
             let key = flat_key(py, name);
             match value {
-                ultravin::Flat::One(v) => {
-                    let text = r.text(v);
-                    let val = if text.as_bytes() == b"Not Applicable" {
-                        batch_keys.not_applicable.clone()
-                    } else {
-                        PyString::new(py, text)
-                    };
+                FlatVal::NotApplicable => {
+                    ffi_set_item(
+                        py,
+                        dict.as_ptr(),
+                        key.as_ptr(),
+                        batch_keys.not_applicable.as_ptr(),
+                    )?;
+                    keys.push(key.unbind());
+                    values.push(ShapeVal::NotApplicable);
+                }
+                FlatVal::One(v) => {
+                    let text = r.text(*v);
+                    let val = PyString::new(py, text);
                     ffi_set_item(py, dict.as_ptr(), key.as_ptr(), val.as_ptr())?;
                     keys.push(key.unbind());
-                    let start = shape_text.len();
+                    let start = shape_text.len() as u32;
                     shape_text.push_str(text);
-                    values.push(Some((start, shape_text.len())));
+                    values.push(ShapeVal::Span(start, shape_text.len() as u32));
                 }
-                ultravin::Flat::Many(vs) => {
-                    let list = PyList::new(py, vs.iter().map(|v| r.text(v)))?;
+                FlatVal::Many(vs) => {
+                    let list = PyList::new(py, vs.iter().map(|&v| r.text(v)))?;
                     ffi_set_item(py, dict.as_ptr(), key.as_ptr(), list.as_ptr())?;
                     lists.push((key.clone().unbind(), list.unbind()));
                     keys.push(key.unbind());
-                    values.push(None);
+                    values.push(ShapeVal::List);
                 }
             }
         }
@@ -1048,9 +1186,11 @@ fn decode<'py>(
         )?
         .0)
     } else {
-        let flat = FlatText::new(
-            ultravin::Db::embedded(),
-            &ultravin::decode_at(vin, year, now_micros),
+        let flat = ultravin::Db::embedded().decode_flat_single_at(
+            vin,
+            year,
+            now_micros,
+            RawFlatTextBuilder::default(),
         );
         Ok(flat_to_dict(py, &keys, &flat, &mut Memo::default(), None)?.0)
     }
@@ -1090,8 +1230,9 @@ fn decode_batch<'py>(
             result_to_dict(py, &keys, &result, &mut Memo::default(), vin_obj)?.0
         } else {
             let db = ultravin::Db::embedded();
-            let result =
-                py.detach(|| FlatText::new(db, &ultravin::decode_at(vin, year, now_micros)));
+            let result = py.detach(|| {
+                db.decode_flat_single_at(vin, year, now_micros, RawFlatTextBuilder::default())
+            });
             flat_to_dict(py, &keys, &result, &mut Memo::default(), vin_obj)?.0
         };
         let list = ffi_new_list(py, 1)?;
@@ -1175,9 +1316,16 @@ fn decode_batch<'py>(
         if n <= FLAT_COLLECT_MAX_ROWS {
             let mut batches = Vec::with_capacity(n.div_ceil(64));
             let decoded = py.detach(|| {
-                db.decode_batch_map_ids_slice_at(&slices, years, now_micros, flatten, |rows| {
-                    batches.push(rows);
-                })
+                db.decode_batch_flat_rows_slice_at(
+                    &slices,
+                    years,
+                    now_micros,
+                    RawFlatRowBuilder::default,
+                    flatten,
+                    |rows| {
+                        batches.push(rows);
+                    },
+                )
             });
             decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
             for rows in batches {
@@ -1193,15 +1341,22 @@ fn decode_batch<'py>(
             dicts.finish(py)
         } else {
             let decoded = py.detach(|| {
-                db.decode_batch_map_ids_slice_at(&slices, years, now_micros, flatten, |rows| {
-                    dicts.build(
-                        rows.into_iter(),
-                        &py_vins,
-                        flat_vin,
-                        to_flat_dict,
-                        copy_flat,
-                    );
-                })
+                db.decode_batch_flat_rows_slice_at(
+                    &slices,
+                    years,
+                    now_micros,
+                    RawFlatRowBuilder::default,
+                    flatten,
+                    |rows| {
+                        dicts.build(
+                            rows.into_iter(),
+                            &py_vins,
+                            flat_vin,
+                            to_flat_dict,
+                            copy_flat,
+                        );
+                    },
+                )
             });
             decoded.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
             dicts.finish(py)
@@ -1220,7 +1375,7 @@ enum FlatRow {
 
 fn flat_vin(row: &FlatRow) -> &str {
     match row {
-        FlatRow::Full(flat) => flat.text(&flat.vin),
+        FlatRow::Full(flat) => flat.text(flat.vin),
         FlatRow::RepeatVin(vin) => vin,
         FlatRow::RepeatClean => "",
     }

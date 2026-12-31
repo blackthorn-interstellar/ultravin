@@ -522,6 +522,36 @@ pub fn decode_batch_flat_at(
     Db::embedded().decode_batch_flat_at(inputs, years, now_micros)
 }
 
+/// Header fields passed to [`RawFlatBuilder::begin`] during direct raw-to-flat
+/// encoding without allocating intermediate [`DecodedElement`]s.
+#[doc(hidden)]
+pub struct RawFlatHeader<'a> {
+    pub vin: &'a str,
+    pub wmi: &'a str,
+    pub descriptor: &'a str,
+    pub corrected_vin: &'a str,
+    pub model_year: Option<i32>,
+    pub error_codes: Vec<i32>,
+    pub check_digit_valid: bool,
+}
+
+/// Borrowed attribute value passed to [`RawFlatBuilder::attr`] in output order.
+#[doc(hidden)]
+pub enum RawFlatValue<'a> {
+    One(&'a str),
+    ManyFirst(&'a str),
+    ManyNext(&'a str),
+}
+
+/// Zero-allocation sink for building custom flat rows directly from [`RawResult`].
+#[doc(hidden)]
+pub trait RawFlatBuilder<'a> {
+    type Out;
+    fn begin(&mut self, header: RawFlatHeader<'_>, attr_hint: usize);
+    fn attr(&mut self, name: &'a str, value: RawFlatValue<'_>);
+    fn finish(self) -> Self::Out;
+}
+
 /// The decode API against an explicit database, for a [`Db`] you loaded yourself
 /// ([`Db::open`] / [`Db::from_bytes`]). The free functions above are these three
 /// on [`Db::embedded`]; results borrow the `Db`'s arena for the element metadata.
@@ -821,6 +851,167 @@ impl Db {
             now_micros,
             |_, r, rep| convert(r, rep),
             consume,
+        )
+    }
+
+    /// Decode a single input directly into a [`RawFlatBuilder`]. Not part of the API.
+    #[doc(hidden)]
+    pub fn decode_flat_single_at<'db, B: RawFlatBuilder<'db>>(
+        &'db self,
+        input: &str,
+        year: Option<i32>,
+        now_micros: i64,
+        builder: B,
+    ) -> B::Out {
+        let mut ws = DecodeWorkspace::default();
+        let current_year = current_year_at(now_micros);
+        let raw = decode_items_with_workspace(self, input, now_micros, current_year, year, &mut ws);
+        raw.into_flat_with_builder(&mut ws, builder)
+    }
+
+    /// Decode a batch into flat rows, bypassing [`DecodeResult`], [`DecodedElement`],
+    /// and the result cache on small or low-locality batches while keeping result-id
+    /// repeat detection on high-locality batches. Not part of the API.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_batch_flat_rows_slice_at<'db, S, T, B, MakeB, CStream, F>(
+        &'db self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        make_builder: MakeB,
+        stream: CStream,
+        mut consume: F,
+    ) -> Result<(), NativeStreamError>
+    where
+        S: AsRef<str> + Sync,
+        T: Send,
+        B: RawFlatBuilder<'db, Out = T>,
+        MakeB: Fn() -> B + Sync,
+        CStream: Fn(usize, &DecodeResult<'db>, bool) -> T + Sync,
+        F: FnMut(Vec<(usize, Option<u64>, T)>),
+    {
+        if inputs.len() < FLAT_STREAM_MIN_ROWS {
+            let current_year = current_year_at(now_micros);
+            if inputs.len() >= 1_024 {
+                use rayon::prelude::*;
+                let order = install_batch_work(|| locality_order(inputs));
+                let indices: Vec<usize> = match order {
+                    Some(order) => order.into_iter().map(|i| i as usize).collect(),
+                    None => (0..inputs.len()).collect(),
+                };
+                let chunks: Vec<Vec<(usize, Option<u64>, T)>> = install_batch_work(|| {
+                    indices
+                        .par_chunks(DIRECT_FLAT_CHUNK)
+                        .map_init(DecodeWorkspace::default, |workspace, chunk| {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for &index in chunk {
+                                let raw = decode_items_with_workspace(
+                                    self,
+                                    inputs[index].as_ref(),
+                                    now_micros,
+                                    current_year,
+                                    year_at(years, index),
+                                    workspace,
+                                );
+                                out.push((
+                                    index,
+                                    None,
+                                    raw.into_flat_with_builder(workspace, make_builder()),
+                                ));
+                            }
+                            out
+                        })
+                        .collect()
+                });
+                for chunk in chunks {
+                    if !chunk.is_empty() {
+                        consume(chunk);
+                    }
+                }
+                return Ok(());
+            }
+            let values: Vec<(usize, Option<u64>, T)> = {
+                let mut ws = DecodeWorkspace::default();
+                inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, inp)| {
+                        let raw = decode_items_with_workspace(
+                            self,
+                            inp.as_ref(),
+                            now_micros,
+                            current_year,
+                            year_at(years, i),
+                            &mut ws,
+                        );
+                        (i, None, raw.into_flat_with_builder(&mut ws, make_builder()))
+                    })
+                    .collect()
+            };
+            if !values.is_empty() {
+                consume(values);
+            }
+            return Ok(());
+        }
+        let order = install_batch_work(|| locality_order(inputs));
+        if low_prefix_locality_ordered(inputs, order.as_deref()) {
+            use rayon::prelude::*;
+            let current_year = current_year_at(now_micros);
+            let indices: Vec<usize> = match order {
+                Some(order) => order.into_iter().map(|i| i as usize).collect(),
+                None => (0..inputs.len()).collect(),
+            };
+            const WAVE_ROWS: usize = DIRECT_FLAT_CHUNK * 64;
+            for wave in indices.chunks(WAVE_ROWS) {
+                let chunks: Vec<Vec<(usize, Option<u64>, T)>> = install_batch_work(|| {
+                    wave.par_chunks(DIRECT_FLAT_CHUNK)
+                        .map_init(DecodeWorkspace::default, |workspace, chunk| {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for &index in chunk {
+                                let raw = decode_items_with_workspace(
+                                    self,
+                                    inputs[index].as_ref(),
+                                    now_micros,
+                                    current_year,
+                                    year_at(years, index),
+                                    workspace,
+                                );
+                                out.push((
+                                    index,
+                                    None,
+                                    raw.into_flat_with_builder(workspace, make_builder()),
+                                ));
+                            }
+                            out
+                        })
+                        .collect()
+                });
+                for chunk in chunks {
+                    consume(chunk);
+                }
+            }
+            return Ok(());
+        }
+        let convert = |batch: &mut NativeBatch<'_, 'db>| {
+            let mut seen = [u64::MAX; 64];
+            let rows = batch.input_indices().zip(batch.iter());
+            rows.zip(batch.result_ids())
+                .map(|((index, result), &id)| {
+                    let slot = &mut seen[id as usize % seen.len()];
+                    let repeat = *slot == id;
+                    *slot = id;
+                    (index, Some(id), stream(index, result, repeat))
+                })
+                .collect::<Vec<_>>()
+        };
+        self.batch_stream_ordered_at(
+            inputs,
+            years,
+            now_micros,
+            order.as_deref(),
+            convert,
+            |_, v| consume(v),
         )
     }
 
@@ -2355,6 +2546,192 @@ impl<'a> RawResult<'a> {
             corrected_vin: self.corrected_vin,
             elements: project(self.db, self.items, defaults).into(),
         }
+    }
+
+    fn into_flat_with_builder<B: RawFlatBuilder<'a>>(
+        mut self,
+        workspace: &mut DecodeWorkspace<'a>,
+        mut builder: B,
+    ) -> B::Out {
+        fn emit_from_full<'db, B: RawFlatBuilder<'db>>(
+            db: &'db Db,
+            result: DecodeResult<'db>,
+            builder: &mut B,
+        ) {
+            builder.begin(
+                RawFlatHeader {
+                    vin: &result.vin,
+                    wmi: &result.wmi,
+                    descriptor: &result.descriptor,
+                    corrected_vin: &result.corrected_vin,
+                    model_year: result.model_year,
+                    error_codes: result.error_codes.clone(),
+                    check_digit_valid: result.check_digit_valid,
+                },
+                result.elements.len(),
+            );
+            let pairs = result
+                .elements
+                .iter()
+                .map(|e| (e.variable, e.element_id, e.value.as_ref()));
+            let flattened = if db.unique_public_variables() {
+                flatten_unique_variables(pairs)
+            } else {
+                flatten_values(pairs)
+            };
+            for (name, val) in flattened {
+                match val {
+                    Flat::One(s) => builder.attr(name, RawFlatValue::One(s)),
+                    Flat::Many(vs) => {
+                        for (i, s) in vs.into_iter().enumerate() {
+                            if i == 0 {
+                                builder.attr(name, RawFlatValue::ManyFirst(s));
+                            } else {
+                                builder.attr(name, RawFlatValue::ManyNext(s));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.db.unique_public_variables() {
+            let db = self.db;
+            let result = self.full_into_workspace(Vec::new(), workspace);
+            emit_from_full(db, result, &mut builder);
+            return builder.finish();
+        }
+        let defaults = self.default_records();
+        const RANK_WORDS: usize = 4;
+        const MAX_INLINE_DUPS: usize = 8;
+        let mut ranked = [0u64; RANK_WORDS];
+        let mut item_at = [std::mem::MaybeUninit::<u16>::uninit(); RANK_WORDS * 64];
+        let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
+        let mut dup_len = 0usize;
+        let ranks = self.db.output_ranks();
+        let mut placed_count = 0usize;
+        let placed = self.items.len() <= usize::from(u16::MAX)
+            && self.items.iter().enumerate().all(|(index, it)| {
+                let rank = usize::try_from(it.element_id)
+                    .ok()
+                    .and_then(|id| ranks.get(id).copied())
+                    .unwrap_or(u16::MAX);
+                if rank == u16::MAX {
+                    return true;
+                }
+                let (word, bit) = (usize::from(rank / 64), rank % 64);
+                if word >= RANK_WORDS {
+                    return false;
+                }
+                if ranked[word] >> bit & 1 != 0 {
+                    if dup_len >= MAX_INLINE_DUPS {
+                        return false;
+                    }
+                    dups[dup_len] = (rank, index as u16);
+                    dup_len += 1;
+                    return true;
+                }
+                ranked[word] |= 1 << bit;
+                // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
+                unsafe { item_at.get_unchecked_mut(usize::from(rank)) }.write(index as u16);
+                placed_count += 1;
+                true
+            });
+        if !placed {
+            let db = self.db;
+            let result = self.full_with_defaults_into_workspace(defaults, Vec::new(), workspace);
+            emit_from_full(db, result, &mut builder);
+            return builder.finish();
+        }
+        let (keys, records, mask) = match defaults {
+            Some((group, mask)) => (&*group.keys, &*group.records, mask),
+            None => (&[][..], &[][..], 0),
+        };
+        builder.begin(
+            RawFlatHeader {
+                vin: &self.vin,
+                wmi: &self.wmi,
+                descriptor: &self.descriptor,
+                corrected_vin: &self.corrected_vin,
+                model_year: self.model_year,
+                error_codes: self.error_codes,
+                check_digit_valid: self.check_digit_valid,
+            },
+            placed_count + mask.count_ones() as usize,
+        );
+        let db = self.db;
+        let projection_meta = db.projection_meta_lookup();
+        let mut next = 0usize;
+        let push_default = |builder: &mut B, rec: &DecodedElement<'static>| {
+            let val = rec.value.as_ref();
+            if tables::is_exempt(rec.element_id) {
+                builder.attr(rec.variable, RawFlatValue::ManyFirst(val));
+            } else {
+                builder.attr(rec.variable, RawFlatValue::One(val));
+            }
+        };
+        for (word, mut bits) in ranked.into_iter().enumerate() {
+            while bits != 0 {
+                let rank = (word * 64 + bits.trailing_zeros() as usize) as u32;
+                bits &= bits - 1;
+                while next < keys.len() && keys[next].0 < rank {
+                    if mask & keys[next].1 != 0 {
+                        push_default(&mut builder, &records[next]);
+                    }
+                    next += 1;
+                }
+                // SAFETY: bit set in `ranked` guarantees `item_at[rank]` was written with `< self.items.len()`.
+                let index = usize::from(unsafe { *item_at[rank as usize].assume_init_ref() });
+                let id = self.items[index].element_id;
+                if let Some(meta) = projection_meta(id) {
+                    let first = {
+                        let it = &mut self.items[index];
+                        if simd::eq_bytes_3(&it.value, b"XXX") {
+                            resolve::felement_attribute_value(
+                                db,
+                                id,
+                                std::mem::take(&mut it.attribute_id),
+                            )
+                        } else {
+                            scrub_value(std::mem::take(&mut it.value))
+                        }
+                    };
+                    if tables::is_exempt(id) {
+                        builder.attr(&meta.variable, RawFlatValue::ManyFirst(first.as_ref()));
+                        if dup_len != 0 {
+                            for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                                if u32::from(dup_rank) == rank {
+                                    let dit = &mut self.items[usize::from(dup_idx)];
+                                    let dval = if simd::eq_bytes_3(&dit.value, b"XXX") {
+                                        resolve::felement_attribute_value(
+                                            db,
+                                            id,
+                                            std::mem::take(&mut dit.attribute_id),
+                                        )
+                                    } else {
+                                        scrub_value(std::mem::take(&mut dit.value))
+                                    };
+                                    builder.attr(
+                                        &meta.variable,
+                                        RawFlatValue::ManyNext(dval.as_ref()),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        builder.attr(&meta.variable, RawFlatValue::One(first.as_ref()));
+                    }
+                }
+            }
+        }
+        while next < keys.len() {
+            if mask & keys[next].1 != 0 {
+                push_default(&mut builder, &records[next]);
+            }
+            next += 1;
+        }
+        workspace.put_items(self.items);
+        workspace.put_str_bufs(self.vin, self.wmi, self.descriptor);
+        builder.finish()
     }
 
     fn into_flat_with_workspace(mut self, workspace: &mut DecodeWorkspace<'a>) -> FlatResult<'a> {
