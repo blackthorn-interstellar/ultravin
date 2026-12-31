@@ -1239,6 +1239,74 @@ pub(crate) unsafe fn fill_repeated_bytes_scalar(
     }
 }
 
+/// Compare `s` against a 3-byte literal without emitting a `memcmp` PLT call.
+#[inline(always)]
+pub(crate) fn eq_bytes_3(s: &str, lit: &[u8; 3]) -> bool {
+    let b = s.as_bytes();
+    b.len() == 3 && b[0] == lit[0] && b[1] == lit[1] && b[2] == lit[2]
+}
+
+/// Compare `s` against a 7-byte literal using two overlapping unaligned `u32` loads.
+#[inline(always)]
+pub(crate) fn eq_bytes_7(s: &str, lit: &[u8; 7]) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7
+        && u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
+            == u32::from_ne_bytes([lit[0], lit[1], lit[2], lit[3]])
+        && u32::from_ne_bytes([b[3], b[4], b[5], b[6]])
+            == u32::from_ne_bytes([lit[3], lit[4], lit[5], lit[6]])
+}
+
+/// Compare `s` against a fixed `9..=16`-byte literal using two overlapping
+/// unaligned `u64` loads, avoiding an external `memcmp` call on AArch64.
+#[inline(always)]
+pub(crate) fn eq_bytes_9_to_16<const N: usize>(s: &str, lit: &[u8; N]) -> bool {
+    const { assert!(N >= 9 && N <= 16) };
+    let b = s.as_bytes();
+    if b.len() != N {
+        return false;
+    }
+    // SAFETY: `b.len() == N` and `9 <= N <= 16`, so `0..8` and `N-8..N` are in bounds.
+    unsafe {
+        let p = b.as_ptr();
+        let q = lit.as_ptr();
+        std::ptr::read_unaligned(p.cast::<u64>()) == std::ptr::read_unaligned(q.cast::<u64>())
+            && std::ptr::read_unaligned(p.add(N - 8).cast::<u64>())
+                == std::ptr::read_unaligned(q.add(N - 8).cast::<u64>())
+    }
+}
+
+/// Compare `s` against a 14-byte literal without emitting a `memcmp` PLT call.
+#[inline(always)]
+pub(crate) fn eq_bytes_14(s: &str, lit: &[u8; 14]) -> bool {
+    eq_bytes_9_to_16(s, lit)
+}
+
+/// Compare `s` against a 15-byte literal without emitting a `memcmp` PLT call.
+#[inline(always)]
+pub(crate) fn eq_bytes_15(s: &str, lit: &[u8; 15]) -> bool {
+    eq_bytes_9_to_16(s, lit)
+}
+
+/// Compare `s` against an 18-byte literal using three unaligned `u64` loads.
+#[inline(always)]
+pub(crate) fn eq_bytes_18(s: &str, lit: &[u8; 18]) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 18 {
+        return false;
+    }
+    // SAFETY: `b.len() == 18`, so offsets `0`, `8`, and `10` each have 8 readable bytes.
+    unsafe {
+        let p = b.as_ptr();
+        let q = lit.as_ptr();
+        std::ptr::read_unaligned(p.cast::<u64>()) == std::ptr::read_unaligned(q.cast::<u64>())
+            && std::ptr::read_unaligned(p.add(8).cast::<u64>())
+                == std::ptr::read_unaligned(q.add(8).cast::<u64>())
+            && std::ptr::read_unaligned(p.add(10).cast::<u64>())
+                == std::ptr::read_unaligned(q.add(10).cast::<u64>())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

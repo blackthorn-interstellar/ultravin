@@ -75,16 +75,50 @@ impl ValidChars {
     }
 }
 
+const fn id_bitmask<const N: usize>(ids: [u8; N]) -> u128 {
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < N {
+        mask |= 1u128 << ids[i];
+        i += 1;
+    }
+    mask
+}
+
 /// element-5 attribute ids that flag an off-road PIN (code 10).
-const OFF_ROAD: [&str; 10] = [
-    "69", "84", "86", "88", "97", "105", "113", "124", "126", "127",
-];
+const OFF_ROAD_MASK: u128 = id_bitmask([69, 84, 86, 88, 97, 105, 113, 124, 126, 127]);
 
 /// element-5 attribute ids that flag an incomplete vehicle (156 warning).
-const INCOMPLETE: [&str; 16] = [
-    "65", "107", "70", "74", "63", "72", "112", "62", "64", "76", "78", "71", "77", "67", "116",
-    "75",
-];
+const INCOMPLETE_MASK: u128 = id_bitmask([
+    62, 63, 64, 65, 67, 70, 71, 72, 74, 75, 76, 77, 78, 107, 112, 116,
+]);
+
+#[inline]
+fn parse_elem5_id(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    match b.len() {
+        2 => {
+            let d0 = b[0].wrapping_sub(b'0');
+            let d1 = b[1].wrapping_sub(b'0');
+            if (1..=9).contains(&d0) && d1 < 10 {
+                Some(d0 * 10 + d1)
+            } else {
+                None
+            }
+        }
+        3 if b[0] == b'1' => {
+            let d1 = b[1].wrapping_sub(b'0');
+            let d2 = b[2].wrapping_sub(b'0');
+            if d1 < 10 && d2 < 10 {
+                let v = 100 + d1 * 10 + d2;
+                (v < 128).then_some(v)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 /// `vpic.errorcode.additionalerrortext` for id 4 (verbatim).
 const ADDL_ERR_4: &str = "In the Possible values section, the Numeric value before the : indicates the position in error and the values after the : indicate the possible values that are allowed in this position.";
@@ -1177,15 +1211,41 @@ fn contains_ci(haystack: &str, needle: &[u8]) -> bool {
         .any(|w| w.iter().zip(needle).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
-/// Fixed source labels need no case-insensitive substring scan. A conversion
-/// formula may itself contain "pattern", so dynamic sources retain the scan.
+/// Fixed source labels need no case-insensitive substring scan or PLT `memcmp`.
+/// A conversion formula may itself contain "pattern", so dynamic sources retain the scan.
+#[inline]
 fn pattern_source(source: &str) -> bool {
-    match source {
-        "Pattern" | "EngineModelPattern" | "Formula Pattern" | "pattern - model" => true,
-        "VehType" | "Manu. Name" | "Manu. Id" | "ModelYear" | "Make" | "Vehicle Specs"
-        | "Default" | "Corrections" => false,
-        _ => contains_ci(source, b"pattern"),
+    use crate::simd::{eq_bytes_18, eq_bytes_7, eq_bytes_9_to_16};
+    match source.len() {
+        7 => {
+            if eq_bytes_7(source, b"Pattern") {
+                return true;
+            }
+            if eq_bytes_7(source, b"Default") || eq_bytes_7(source, b"VehType") {
+                return false;
+            }
+        }
+        15 => {
+            if eq_bytes_9_to_16(source, b"Formula Pattern")
+                || eq_bytes_9_to_16(source, b"pattern - model")
+            {
+                return true;
+            }
+        }
+        18 => {
+            if eq_bytes_18(source, b"EngineModelPattern") {
+                return true;
+            }
+        }
+        4 if source.as_bytes() == b"Make" => return false,
+        8 if source.as_bytes() == b"Manu. Id" => return false,
+        9 if eq_bytes_9_to_16(source, b"ModelYear") => return false,
+        10 if eq_bytes_9_to_16(source, b"Manu. Name") => return false,
+        11 if eq_bytes_9_to_16(source, b"Corrections") => return false,
+        13 if eq_bytes_9_to_16(source, b"Vehicle Specs") => return false,
+        _ => {}
     }
+    contains_ci(source, b"pattern")
 }
 
 /// Codes 0..14 and 400 are the entire error domain produced below.
@@ -1271,10 +1331,12 @@ pub(crate) fn compute_errors_with_context(
         has_pattern |= it.pattern_id != NULL_I32;
         match it.element_id {
             5 => {
-                let attribute = it.attribute_id.as_ref();
-                is_engine_off_road |= attribute == "64";
-                is_off_road |= OFF_ROAD.contains(&attribute);
-                has_incomplete_body |= INCOMPLETE.contains(&attribute);
+                if let Some(code) = parse_elem5_id(it.attribute_id.as_ref()) {
+                    let bit = 1u128 << code;
+                    is_engine_off_road |= code == 64;
+                    is_off_road |= (OFF_ROAD_MASK & bit) != 0;
+                    has_incomplete_body |= (INCOMPLETE_MASK & bit) != 0;
+                }
             }
             28 => has_model = true,
             39 if vehicle_type.is_none() => vehicle_type = Some(it.attribute_id.as_ref()),
@@ -1925,6 +1987,38 @@ mod c5_stamp_tests {
             }
         }
         cv
+    }
+
+    #[test]
+    fn elem5_bitmasks_match_expected_ids() {
+        use super::{parse_elem5_id, INCOMPLETE_MASK, OFF_ROAD_MASK};
+        let off_road = [
+            "69", "84", "86", "88", "97", "105", "113", "124", "126", "127",
+        ];
+        let incomplete = [
+            "65", "107", "70", "74", "63", "72", "112", "62", "64", "76", "78", "71", "77", "67",
+            "116", "75",
+        ];
+        for id in off_road {
+            let code = parse_elem5_id(id).expect("valid off-road id");
+            assert_ne!(OFF_ROAD_MASK & (1u128 << code), 0, "off_road={id}");
+        }
+        for id in incomplete {
+            let code = parse_elem5_id(id).expect("valid incomplete id");
+            assert_ne!(INCOMPLETE_MASK & (1u128 << code), 0, "incomplete={id}");
+        }
+        for n in 0..=200 {
+            let s = n.to_string();
+            let parsed = parse_elem5_id(&s);
+            let is_or = parsed.is_some_and(|c| OFF_ROAD_MASK & (1u128 << c) != 0);
+            let is_inc = parsed.is_some_and(|c| INCOMPLETE_MASK & (1u128 << c) != 0);
+            assert_eq!(is_or, off_road.contains(&s.as_str()), "n={n}");
+            assert_eq!(is_inc, incomplete.contains(&s.as_str()), "n={n}");
+            assert_eq!(parsed == Some(64), s == "64", "n={n}");
+        }
+        for bad in ["", "0", "069", "128", "69 ", " 69", "abc"] {
+            assert_eq!(parse_elem5_id(bad), None, "bad={bad:?}");
+        }
     }
 
     #[test]

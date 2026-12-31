@@ -200,8 +200,8 @@ pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>)
             && it.keys.is_empty()
             && !it.to_be_qced;
         if null_provenance
-            && it.source == "Default"
-            && it.value == "Not Applicable"
+            && crate::simd::eq_bytes_7(&it.source, b"Default")
+            && crate::simd::eq_bytes_14(&it.value, b"Not Applicable")
             && it.attribute_id == "0"
         {
             if let Some(default) = template.default(it.created_on) {
@@ -272,7 +272,7 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
             }
             out.push(b']');
         } else {
-            if e.value == "Not Applicable" {
+            if crate::simd::eq_bytes_14(&e.value, b"Not Applicable") {
                 out.extend_from_slice(&template.flat_not_applicable);
             } else {
                 out.extend_from_slice(&template.flat_key);

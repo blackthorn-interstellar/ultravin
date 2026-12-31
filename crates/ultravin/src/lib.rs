@@ -2321,11 +2321,12 @@ fn score(pass: &Pass, db: &Db, caller_year: Option<i32>) -> Score {
         .items
         .iter()
         .filter(|it| {
-            matches!(
-                it.source.as_ref(),
-                "Pattern" | "EngineModelPattern" | "Formula Pattern"
-            ) && !it.value.is_empty()
-                && it.value != "Not Applicable"
+            let src = it.source.as_ref();
+            (simd::eq_bytes_7(src, b"Pattern")
+                || simd::eq_bytes_15(src, b"Formula Pattern")
+                || simd::eq_bytes_18(src, b"EngineModelPattern"))
+                && !it.value.is_empty()
+                && !simd::eq_bytes_14(&it.value, b"Not Applicable")
         })
         .count() as i32;
 

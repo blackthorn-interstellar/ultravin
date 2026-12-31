@@ -336,7 +336,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                         if !seen.insert(it.element_id) {
                             continue;
                         }
-                        let value = if it.value == "XXX" {
+                        let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
                             // `felement_attribute_value` already scrubs.
                             crate::resolve::felement_attribute_value(
                                 db,
