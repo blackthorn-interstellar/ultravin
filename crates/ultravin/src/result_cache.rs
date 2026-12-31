@@ -457,6 +457,9 @@ pub(crate) struct Worker<'a> {
     local: Vec<Option<Entry<'a>>>,
     /// 1-slot MRU `(key, id)` for consecutive identical vehicles in ID-only mode.
     last_id: (Key, u64),
+    /// 1-slot MRU for the most recently stored entry, skipping `arc_swap`
+    /// debt-list loads on consecutive repeats of a freshly decoded vehicle.
+    last_owned: Option<Arc<Entry<'a>>>,
     /// Lazily allocated 256-slot compact L1 `(key, id)` cache for ID-only mode.
     local_ids: Option<Box<[(Key, u64); LOCAL_ID_ENTRIES]>>,
 }
@@ -494,6 +497,7 @@ impl<'a> Worker<'a> {
         if !self.local.is_empty() {
             self.local.iter_mut().for_each(|slot| *slot = None);
         }
+        self.last_owned = None;
         self.last_id = (Key([0; 3]), 0);
         if let Some(local_ids) = self.local_ids.as_deref_mut() {
             local_ids.fill((Key([0; 3]), 0));
@@ -578,6 +582,12 @@ impl<'a> Worker<'a> {
             return Probe::Skip;
         }
         self.sync_table(table);
+        if self.last_owned.as_deref().is_some_and(|e| e.key == key) {
+            self.hits += 1;
+            self.recent_hits += 1;
+            let entry = self.last_owned.as_deref().expect("checked last_owned hit");
+            return Probe::Hit(Hit::Local(entry));
+        }
         let multi = table.is_multi_worker();
         let local_slot = key.index(LOCAL_ENTRIES - 1);
         if multi {
@@ -760,7 +770,9 @@ impl<'a> Worker<'a> {
             corrected_vin: String::new(),
             elements: result.elements.share(),
         };
-        slot.store(Some(Arc::new(Entry { key, id, result })));
+        let entry = Arc::new(Entry { key, id, result });
+        self.last_owned = Some(Arc::clone(&entry));
+        slot.store(Some(entry));
         spare
     }
 }
@@ -1124,13 +1136,21 @@ mod tests {
         w1.store(&table1, idx, key, 42, &mut full);
         let shared_elems = full.elements.clone();
 
-        // Single-worker table stays Hit::Shared even after repeated hits.
+        // The worker that stored `vin` hits its 1-slot `last_owned` MRU directly,
+        // skipping `arc_swap` debt-list reads on consecutive repeats.
         for _ in 0..5 {
-            assert!(matches!(
-                w1.probe(&table1, db, vin, None),
-                Probe::Hit(Hit::Shared(_))
-            ));
+            let Probe::Hit(hit @ Hit::Local(local)) = w1.probe(&table1, db, vin, None) else {
+                panic!("storing worker should hit last_owned as Hit::Local");
+            };
+            assert_eq!(hit.id(), 42);
+            assert_eq!(local.result.elements, shared_elems);
         }
+        assert!(matches!(w1.probe(&table2, db, vin, None), Probe::Miss(..)));
+        // Re-syncing `table1` keeps the entry available via the shared slot.
+        assert!(matches!(
+            w1.probe(&table1, db, vin, None),
+            Probe::Hit(Hit::Shared(_))
+        ));
 
         // Once a second worker touches table1, hits 1-3 stay shared and hit 4
         // promotes a private copy.
