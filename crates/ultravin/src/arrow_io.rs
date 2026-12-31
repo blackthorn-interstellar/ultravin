@@ -1022,7 +1022,10 @@ impl Repeats {
             }
         }
         let model_year = slot.iter().map(|&s| model_year[s as usize]).collect();
-        Ok((model_year, Runs::of(&slot).gather(&columns, dictionary)))
+        Ok((
+            model_year,
+            Runs::of(&slot, columns.first().map_or(0, |c| c.len())).gather(&columns, dictionary),
+        ))
     }
 }
 
@@ -1033,12 +1036,17 @@ struct Runs {
     /// `(decoded row, rows)` in output order.
     runs: Vec<(u32, u32)>,
     rows: usize,
+    distinct: usize,
 }
 
 impl Runs {
-    fn of(slot: &[u32]) -> Self {
+    fn of(slot: &[u32], distinct: usize) -> Self {
         let mut runs: Vec<(u32, u32)> = Vec::new();
         for &s in slot {
+            assert!(
+                (s as usize) < distinct,
+                "run index {s} out of bounds for {distinct} distinct rows"
+            );
             match runs.last_mut() {
                 Some((last, n)) if *last == s => *n += 1,
                 _ => runs.push((s, 1)),
@@ -1047,6 +1055,7 @@ impl Runs {
         Self {
             runs,
             rows: slot.len(),
+            distinct,
         }
     }
 
@@ -1126,6 +1135,7 @@ impl Runs {
 
     fn fill(&self, column: &ArrayRef, space: Space) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
+        assert_eq!(column.len(), self.distinct);
         match space.values {
             Values::Str(values, ends) => {
                 return Arc::new(self.strings(
@@ -1144,19 +1154,33 @@ impl Runs {
             let source = column
                 .nulls()
                 .expect("space for nulls only when there are some");
+            assert!(bits.len() >= self.rows.div_ceil(8));
+            let bits_ptr = bits.as_mut_ptr();
             let mut bit = 0usize;
+            let mut valid_count = 0usize;
             for &(s, n) in &self.runs {
                 let count = n as usize;
                 if source.is_valid(s as usize) {
-                    set_bits(&mut bits, bit, count);
+                    // SAFETY: `bits` has at least `self.rows.div_ceil(8)` bytes
+                    // and `bit + count <= self.rows`.
+                    unsafe { set_bits_unchecked(bits_ptr, bit, count) };
+                    valid_count += count;
                 }
                 bit += count;
             }
-            arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
-                arrow_buffer::Buffer::from_vec(bits),
-                0,
-                self.rows,
-            ))
+            debug_assert_eq!(bit, self.rows);
+            // SAFETY: every valid bit written above is counted in `valid_count`,
+            // and `bits` started zeroed.
+            unsafe {
+                arrow_buffer::NullBuffer::new_unchecked(
+                    arrow_buffer::BooleanBuffer::new(
+                        arrow_buffer::Buffer::from_vec(bits),
+                        0,
+                        self.rows,
+                    ),
+                    self.rows - valid_count,
+                )
+            }
         });
         match space.values {
             Values::Str(..) | Values::Dict(..) => unreachable!("handled above"),
@@ -1169,12 +1193,14 @@ impl Runs {
         }
     }
 
+    #[inline(never)]
     fn dict_strings(
         &self,
         column: &arrow_array::StringArray,
         mut keys: Vec<i32>,
-        mut dst_nulls: Option<Vec<u8>>,
+        dst_nulls: Option<Vec<u8>>,
     ) -> arrow_array::DictionaryArray<arrow_array::types::Int32Type> {
+        assert_eq!(column.len(), self.distinct);
         let mut dict = HashMap::<&str, i32, crate::hash::FxBuildHasher>::with_capacity_and_hasher(
             column.len().min(64),
             Default::default(),
@@ -1224,43 +1250,65 @@ impl Runs {
             // SAFETY: every key is 0 and `values` has length 1.
             return unsafe { arrow_array::DictionaryArray::new_unchecked(key_arr, values) };
         }
-        debug_assert!(keys.capacity() >= self.rows);
+        assert!(keys.capacity() >= self.rows);
+        assert_eq!(remap.len(), self.distinct);
         // SAFETY: `Runs::space` reserved `self.rows` slots in `keys` and
-        // `self.rows.div_ceil(8)` bytes in `dst_nulls`. Every non-null run
-        // writes a key strictly in `0..values.len()`.
+        // `self.rows.div_ceil(8)` bytes in `dst_nulls`. `Runs::of` validated
+        // every `s < self.distinct == remap.len()`.
         unsafe {
             let k_base = keys.as_mut_ptr();
             let mut pos = 0usize;
-            for &(s, n) in &self.runs {
-                let s = s as usize;
-                let count = n as usize;
-                if let (Some(bits), Some(src_nulls)) = (&mut dst_nulls, src_nulls) {
+            let nulls = if let Some(mut bits) = dst_nulls {
+                assert!(bits.len() >= self.rows.div_ceil(8));
+                let src_nulls = src_nulls.expect("present when dst_nulls is Some");
+                let bits_ptr = bits.as_mut_ptr();
+                let mut valid_count = 0usize;
+                for &(s, n) in &self.runs {
+                    let s = s as usize;
+                    let count = n as usize;
                     if src_nulls.is_valid(s) {
-                        set_bits(bits, pos, count);
+                        set_bits_unchecked(bits_ptr, pos, count);
+                        valid_count += count;
                     }
+                    let key = *remap.get_unchecked(s);
+                    if count == 1 {
+                        *k_base.add(pos) = key;
+                    } else {
+                        crate::simd::fill_linear_i32(k_base.add(pos), key, 0, count);
+                    }
+                    pos += count;
                 }
-                let key = remap[s];
-                if count == 1 {
-                    *k_base.add(pos) = key;
-                } else {
-                    crate::simd::fill_linear_i32(k_base.add(pos), key, 0, count);
-                }
-                pos += count;
-            }
-            debug_assert_eq!(pos, self.rows);
-            keys.set_len(pos);
-            let nulls = dst_nulls.map(|bits| {
-                arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
-                    arrow_buffer::Buffer::from_vec(bits),
-                    0,
-                    self.rows,
+                debug_assert_eq!(pos, self.rows);
+                Some(arrow_buffer::NullBuffer::new_unchecked(
+                    arrow_buffer::BooleanBuffer::new(
+                        arrow_buffer::Buffer::from_vec(bits),
+                        0,
+                        self.rows,
+                    ),
+                    self.rows - valid_count,
                 ))
-            });
+            } else {
+                for &(s, n) in &self.runs {
+                    let s = s as usize;
+                    let count = n as usize;
+                    let key = *remap.get_unchecked(s);
+                    if count == 1 {
+                        *k_base.add(pos) = key;
+                    } else {
+                        crate::simd::fill_linear_i32(k_base.add(pos), key, 0, count);
+                    }
+                    pos += count;
+                }
+                debug_assert_eq!(pos, self.rows);
+                None
+            };
+            keys.set_len(pos);
             let key_arr = Int32Array::new(keys.into(), nulls);
             arrow_array::DictionaryArray::new_unchecked(key_arr, values)
         }
     }
 
+    #[inline(never)]
     fn primitives<T: arrow_array::ArrowPrimitiveType>(
         &self,
         column: &arrow_array::PrimitiveArray<T>,
@@ -1270,6 +1318,8 @@ impl Runs {
     where
         T::Native: PartialEq,
     {
+        assert_eq!(column.len(), self.distinct);
+        assert!(values.capacity() >= self.rows);
         let source = column.values();
         if nulls.is_none() && !source.is_empty() {
             let first = source[0];
@@ -1278,20 +1328,38 @@ impl Runs {
                 return arrow_array::PrimitiveArray::new(values.into(), None);
             }
         }
-        for &(s, n) in &self.runs {
-            values.resize(values.len() + n as usize, source[s as usize]);
+        // SAFETY: `Runs::of` validated every `s < self.distinct == source.len()`,
+        // `values.capacity() >= self.rows`, and the sum of run lengths equals `self.rows`.
+        unsafe {
+            let base = values.as_mut_ptr();
+            let mut pos = 0usize;
+            for &(s, n) in &self.runs {
+                let count = n as usize;
+                let val = *source.get_unchecked(s as usize);
+                if count == 1 {
+                    *base.add(pos) = val;
+                } else {
+                    std::slice::from_raw_parts_mut(base.add(pos), count).fill(val);
+                }
+                pos += count;
+            }
+            debug_assert_eq!(pos, self.rows);
+            values.set_len(pos);
         }
         arrow_array::PrimitiveArray::new(values.into(), nulls)
     }
 
+    #[inline(never)]
     fn strings(
         &self,
         column: &arrow_array::StringArray,
         mut values: Vec<u8>,
         mut ends: Vec<i32>,
-        mut dst_nulls: Option<Vec<u8>>,
+        dst_nulls: Option<Vec<u8>>,
     ) -> arrow_array::StringArray {
+        assert_eq!(column.len(), self.distinct);
         let offsets = column.value_offsets();
+        assert!(offsets.len() > self.distinct);
         let source = column.values().as_slice();
         ends.push(0);
         // Fast path: a non-null constant string column (common for defaults like
@@ -1316,70 +1384,106 @@ impl Runs {
                 };
             }
         }
-        let src_nulls = dst_nulls.as_ref().map(|_| {
-            column
-                .nulls()
-                .expect("space for nulls only when there are some")
-        });
         let total_bytes = values.capacity();
-        debug_assert!(ends.capacity() > self.rows);
+        assert!(ends.capacity() > self.rows);
         // SAFETY: `Runs::space` reserved exact capacity for `values` (`bytes`),
         // `ends` (`self.rows + 1`), and `dst_nulls` (`self.rows.div_ceil(8)`).
-        // Writing directly through raw pointers avoids per-run capacity checks,
-        // `reserve`, and length updates, while fusing validity bitmap writes.
+        // `Runs::of` validated every `s < self.distinct`, and we asserted
+        // `offsets.len() > self.distinct`.
         unsafe {
             let v_base = values.as_mut_ptr();
             let mut v_pos = 0usize;
             let e_base = ends.as_mut_ptr();
             *e_base = 0;
             let mut e_pos = 1usize;
-            for &(s, n) in &self.runs {
-                let s = s as usize;
-                let count = n as usize;
-                if let (Some(bits), Some(src_nulls)) = (&mut dst_nulls, src_nulls) {
+            let nulls = if let Some(mut bits) = dst_nulls {
+                assert!(bits.len() >= self.rows.div_ceil(8));
+                let src_nulls = column
+                    .nulls()
+                    .expect("space for nulls only when there are some");
+                let bits_ptr = bits.as_mut_ptr();
+                let mut valid_count = 0usize;
+                for &(s, n) in &self.runs {
+                    let s = s as usize;
+                    let count = n as usize;
                     if src_nulls.is_valid(s) {
-                        set_bits(bits, e_pos - 1, count);
+                        set_bits_unchecked(bits_ptr, e_pos - 1, count);
+                        valid_count += count;
+                    }
+                    let lo = *offsets.get_unchecked(s) as usize;
+                    let hi = *offsets.get_unchecked(s + 1) as usize;
+                    let vlen = hi - lo;
+                    if vlen == 0 {
+                        crate::simd::fill_linear_i32(e_base.add(e_pos), v_pos as i32, 0, count);
+                        e_pos += count;
+                        continue;
+                    }
+                    let src = source.as_ptr().add(lo);
+                    if count == 1 {
+                        crate::simd::copy_short_nonoverlapping(src, v_base.add(v_pos), vlen);
+                        v_pos += vlen;
+                        *e_base.add(e_pos) = v_pos as i32;
+                        e_pos += 1;
+                    } else {
+                        let dst = v_base.add(v_pos);
+                        let full = vlen * count;
+                        crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
+                        crate::simd::fill_linear_i32(
+                            e_base.add(e_pos),
+                            v_pos as i32,
+                            vlen as i32,
+                            count,
+                        );
+                        v_pos += full;
+                        e_pos += count;
                     }
                 }
-                let lo = offsets[s] as usize;
-                let hi = offsets[s + 1] as usize;
-                let vlen = hi - lo;
-                if vlen == 0 {
-                    crate::simd::fill_linear_i32(e_base.add(e_pos), v_pos as i32, 0, count);
-                    e_pos += count;
-                    continue;
+                Some(arrow_buffer::NullBuffer::new_unchecked(
+                    arrow_buffer::BooleanBuffer::new(
+                        arrow_buffer::Buffer::from_vec(bits),
+                        0,
+                        self.rows,
+                    ),
+                    self.rows - valid_count,
+                ))
+            } else {
+                for &(s, n) in &self.runs {
+                    let s = s as usize;
+                    let count = n as usize;
+                    let lo = *offsets.get_unchecked(s) as usize;
+                    let hi = *offsets.get_unchecked(s + 1) as usize;
+                    let vlen = hi - lo;
+                    if vlen == 0 {
+                        crate::simd::fill_linear_i32(e_base.add(e_pos), v_pos as i32, 0, count);
+                        e_pos += count;
+                        continue;
+                    }
+                    let src = source.as_ptr().add(lo);
+                    if count == 1 {
+                        crate::simd::copy_short_nonoverlapping(src, v_base.add(v_pos), vlen);
+                        v_pos += vlen;
+                        *e_base.add(e_pos) = v_pos as i32;
+                        e_pos += 1;
+                    } else {
+                        let dst = v_base.add(v_pos);
+                        let full = vlen * count;
+                        crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
+                        crate::simd::fill_linear_i32(
+                            e_base.add(e_pos),
+                            v_pos as i32,
+                            vlen as i32,
+                            count,
+                        );
+                        v_pos += full;
+                        e_pos += count;
+                    }
                 }
-                let src = source.as_ptr().add(lo);
-                if count == 1 {
-                    crate::simd::copy_short_nonoverlapping(src, v_base.add(v_pos), vlen);
-                    v_pos += vlen;
-                    *e_base.add(e_pos) = v_pos as i32;
-                    e_pos += 1;
-                } else {
-                    let dst = v_base.add(v_pos);
-                    let full = vlen * count;
-                    crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
-                    crate::simd::fill_linear_i32(
-                        e_base.add(e_pos),
-                        v_pos as i32,
-                        vlen as i32,
-                        count,
-                    );
-                    v_pos += full;
-                    e_pos += count;
-                }
-            }
+                None
+            };
             debug_assert!(v_pos <= total_bytes);
             debug_assert_eq!(e_pos, self.rows + 1);
             values.set_len(v_pos);
             ends.set_len(e_pos);
-            let nulls = dst_nulls.map(|bits| {
-                arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
-                    arrow_buffer::Buffer::from_vec(bits),
-                    0,
-                    self.rows,
-                ))
-            });
             arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
                 values.into(),
@@ -1390,8 +1494,11 @@ impl Runs {
 }
 
 /// Set `count` bits starting at `bit` in a little-endian Arrow validity bitmap.
+///
+/// # Safety
+/// `ptr` must be writable for at least `(bit + count).div_ceil(8)` bytes.
 #[inline]
-fn set_bits(buf: &mut [u8], mut bit: usize, mut count: usize) {
+unsafe fn set_bits_unchecked(ptr: *mut u8, mut bit: usize, mut count: usize) {
     if count == 0 {
         return;
     }
@@ -1399,21 +1506,50 @@ fn set_bits(buf: &mut [u8], mut bit: usize, mut count: usize) {
     if head != 0 {
         let take = (8 - head).min(count);
         let mask = (((1u16 << take) - 1) as u8) << head;
-        buf[bit >> 3] |= mask;
+        *ptr.add(bit >> 3) |= mask;
         bit += take;
         count -= take;
     }
     let full_bytes = count >> 3;
     if full_bytes != 0 {
-        let byte = bit >> 3;
-        buf[byte..byte + full_bytes].fill(0xFF);
+        let dst = ptr.add(bit >> 3);
+        if full_bytes == 8 {
+            dst.cast::<u64>().write_unaligned(u64::MAX);
+        } else if full_bytes < 8 {
+            if full_bytes >= 4 {
+                dst.cast::<u32>().write_unaligned(u32::MAX);
+                dst.add(full_bytes - 4)
+                    .cast::<u32>()
+                    .write_unaligned(u32::MAX);
+            } else if full_bytes >= 2 {
+                dst.cast::<u16>().write_unaligned(u16::MAX);
+                dst.add(full_bytes - 2)
+                    .cast::<u16>()
+                    .write_unaligned(u16::MAX);
+            } else {
+                *dst = 0xFF;
+            }
+        } else {
+            std::ptr::write_bytes(dst, 0xFF, full_bytes);
+        }
         bit += full_bytes << 3;
         count &= 7;
     }
     if count != 0 {
         let mask = ((1u16 << count) - 1) as u8;
-        buf[bit >> 3] |= mask;
+        *ptr.add(bit >> 3) |= mask;
     }
+}
+
+/// Set `count` bits starting at `bit` in a little-endian Arrow validity bitmap.
+#[inline]
+fn set_bits(buf: &mut [u8], bit: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    assert!((bit + count).div_ceil(8) <= buf.len());
+    // SAFETY: asserted `(bit + count).div_ceil(8) <= buf.len()`.
+    unsafe { set_bits_unchecked(buf.as_mut_ptr(), bit, count) }
 }
 
 /// Append `count` copies of `value` to `values` using SIMD tiling for short

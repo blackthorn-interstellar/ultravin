@@ -989,10 +989,24 @@ unsafe fn fill_linear_i32_neon(dst: *mut i32, start: i32, step: i32, count: usiz
         }
     }
     let mut end = start.wrapping_add((i as i32).wrapping_mul(step));
-    while i < count {
-        end = end.wrapping_add(step);
-        *dst.add(i) = end;
-        i += 1;
+    match count - i {
+        0 => {}
+        1 => {
+            *dst.add(i) = end.wrapping_add(step);
+        }
+        2 => {
+            end = end.wrapping_add(step);
+            *dst.add(i) = end;
+            *dst.add(i + 1) = end.wrapping_add(step);
+        }
+        3 => {
+            end = end.wrapping_add(step);
+            *dst.add(i) = end;
+            end = end.wrapping_add(step);
+            *dst.add(i + 1) = end;
+            *dst.add(i + 2) = end.wrapping_add(step);
+        }
+        _ => std::hint::unreachable_unchecked(),
     }
 }
 
@@ -1063,10 +1077,24 @@ unsafe fn fill_linear_i32_sse2(dst: *mut i32, start: i32, step: i32, count: usiz
         }
     }
     let mut end = start.wrapping_add((i as i32).wrapping_mul(step));
-    while i < count {
-        end = end.wrapping_add(step);
-        *dst.add(i) = end;
-        i += 1;
+    match count - i {
+        0 => {}
+        1 => {
+            *dst.add(i) = end.wrapping_add(step);
+        }
+        2 => {
+            end = end.wrapping_add(step);
+            *dst.add(i) = end;
+            *dst.add(i + 1) = end.wrapping_add(step);
+        }
+        3 => {
+            end = end.wrapping_add(step);
+            *dst.add(i) = end;
+            end = end.wrapping_add(step);
+            *dst.add(i + 1) = end;
+            *dst.add(i + 2) = end.wrapping_add(step);
+        }
+        _ => std::hint::unreachable_unchecked(),
     }
 }
 
@@ -1129,20 +1157,34 @@ pub(crate) unsafe fn fill_repeated_bytes_raw(
     }
     let full = vlen * count;
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if vlen <= 16 && full >= 16 {
-        let mut buf = [0u8; 32];
+    if vlen <= 16 {
+        if full < 16 {
+            copy_short_nonoverlapping(src, dst, vlen);
+            let mut copied = vlen;
+            while copied < full {
+                let chunk = copied.min(full - copied);
+                copy_short_nonoverlapping(dst, dst.add(copied), chunk);
+                copied += chunk;
+            }
+            return;
+        }
+        const TILE_LEN: [u8; 17] = [
+            0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15, 16,
+        ];
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 32];
+        let buf_ptr = buf.as_mut_ptr().cast::<u8>();
         let mut written = 0;
         while written < 16 {
-            std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(written), vlen);
+            copy_short_nonoverlapping(src, buf_ptr.add(written), vlen);
             written += vlen;
         }
-        let tile_len = (16 / vlen) * vlen;
+        let tile_len = *TILE_LEN.get_unchecked(vlen) as usize;
         let limit = if full <= 512 { full } else { 256 + 16 };
         let mut pos = 0;
         #[cfg(target_arch = "aarch64")]
         {
             use std::arch::aarch64::*;
-            let tile = vld1q_u8(buf.as_ptr());
+            let tile = vld1q_u8(buf_ptr);
             while pos + 16 <= limit && pos + 16 <= full {
                 vst1q_u8(dst.add(pos), tile);
                 pos += tile_len;
@@ -1151,7 +1193,7 @@ pub(crate) unsafe fn fill_repeated_bytes_raw(
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::x86_64::*;
-            let tile = _mm_loadu_si128(buf.as_ptr().cast());
+            let tile = _mm_loadu_si128(buf_ptr.cast());
             while pos + 16 <= limit && pos + 16 <= full {
                 _mm_storeu_si128(dst.add(pos).cast(), tile);
                 pos += tile_len;
@@ -1160,7 +1202,7 @@ pub(crate) unsafe fn fill_repeated_bytes_raw(
         if full <= 512 {
             let tail = full - pos;
             if tail != 0 {
-                std::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(pos), tail);
+                copy_short_nonoverlapping(buf_ptr, dst.add(pos), tail);
             }
             return;
         }
