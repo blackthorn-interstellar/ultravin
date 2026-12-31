@@ -73,13 +73,18 @@ const MAX_RETAINED_PATTERN_HITS: usize = 4_096;
 
 #[derive(Default)]
 struct PatternScanStorage {
-    schema_slots: IntMap<i32, usize>,
+    inline_schemas: [(i32, u16, bool); 8],
+    inline_len: usize,
+    schema_slots: IntMap<i32, (usize, bool)>,
     hit_vectors: Vec<Vec<u32>>,
 }
 
 impl PatternScanStorage {
     fn clear(&mut self) {
-        self.schema_slots.clear();
+        self.inline_len = 0;
+        if !self.schema_slots.is_empty() {
+            self.schema_slots.clear();
+        }
         for hits in &mut self.hit_vectors {
             hits.clear();
         }
@@ -123,22 +128,42 @@ impl Default for PatternScan {
 }
 
 impl PatternScan {
-    fn hits<'scan>(&'scan mut self, db: &Db, schema_id: i32, keys: &str) -> &'scan [u32] {
-        let slot = match self.storage.schema_slots.get(&schema_id) {
-            Some(&slot) => slot,
-            None => {
-                let slot = self.used_vectors;
-                self.used_vectors += 1;
-                if slot == self.storage.hit_vectors.len() {
-                    self.storage.hit_vectors.push(Vec::new());
-                }
-                db.pattern_index(schema_id)
-                    .expect("schema exists")
-                    .hits_into(db, keys, &mut self.storage.hit_vectors[slot]);
-                self.storage.schema_slots.insert(schema_id, slot);
-                slot
+    fn hits_slot(&mut self, db: &Db, schema_id: i32, keys: &str) -> (usize, bool) {
+        for &(sid, slot, sorted) in &self.storage.inline_schemas[..self.storage.inline_len] {
+            if sid == schema_id {
+                return (slot as usize, sorted);
             }
-        };
+        }
+        if self.storage.inline_len == self.storage.inline_schemas.len()
+            && !self.storage.schema_slots.is_empty()
+        {
+            if let Some(&entry) = self.storage.schema_slots.get(&schema_id) {
+                return entry;
+            }
+        }
+        let slot = self.used_vectors;
+        self.used_vectors += 1;
+        if slot == self.storage.hit_vectors.len() {
+            self.storage.hit_vectors.push(Vec::new());
+        }
+        let index = db.pattern_index(schema_id).expect("schema exists");
+        let hits = &mut self.storage.hit_vectors[slot];
+        index.hits_into(db, keys, hits);
+        let sorted = index.rows_sorted_by_id;
+        if sorted && !hits.is_sorted() {
+            hits.sort_unstable();
+        }
+        if self.storage.inline_len < self.storage.inline_schemas.len() {
+            self.storage.inline_schemas[self.storage.inline_len] = (schema_id, slot as u16, sorted);
+            self.storage.inline_len += 1;
+        } else {
+            self.storage.schema_slots.insert(schema_id, (slot, sorted));
+        }
+        (slot, sorted)
+    }
+
+    #[inline]
+    fn slot_hits(&self, slot: usize) -> &[u32] {
         &self.storage.hit_vectors[slot]
     }
 }
@@ -183,9 +208,64 @@ struct ConvRow {
 }
 
 #[derive(Default)]
+struct SchemaYears {
+    inline: [(i32, i32); 8],
+    len: usize,
+    overflow: IntMap<i32, i32>,
+}
+
+impl SchemaYears {
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if !self.overflow.is_empty() {
+            self.overflow.clear();
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, sid: i32, yearfrom: i32) -> i32 {
+        for &(k, v) in &self.inline[..self.len] {
+            if k == sid {
+                return v;
+            }
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = (sid, yearfrom);
+            self.len += 1;
+            return yearfrom;
+        }
+        *self.overflow.entry(sid).or_insert(yearfrom)
+    }
+
+    #[inline]
+    fn get(&self, sid: i32) -> Option<i32> {
+        for &(k, v) in &self.inline[..self.len] {
+            if k == sid {
+                return Some(v);
+            }
+        }
+        if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(&sid).copied()
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.overflow.capacity()
+    }
+
+    #[cfg(test)]
+    fn reserve(&mut self, additional: usize) {
+        self.overflow.reserve(additional);
+    }
+}
+
+#[derive(Default)]
 struct DecodeScratch {
     matched_patterns: Vec<(i32, u32)>,
-    schema_yearfrom: IntMap<i32, i32>,
+    schema_yearfrom: SchemaYears,
     conv_rows: Vec<ConvRow>,
 }
 
@@ -201,7 +281,7 @@ impl DecodeScratch {
             self.matched_patterns = Vec::new();
         }
         if self.schema_yearfrom.capacity() > MAX_RETAINED_SCHEMA_PRIORITIES {
-            self.schema_yearfrom = IntMap::default();
+            self.schema_yearfrom = SchemaYears::default();
         }
         if self.conv_rows.capacity() > MAX_RETAINED_CONV_ROWS {
             self.conv_rows = Vec::new();
@@ -400,10 +480,19 @@ pub(crate) fn decode_core_into<'a>(
 
     // --- Pattern pass: collect matches, then order globally by Pattern.Id ASC.
     // Capture each year-eligible schema's `YearFrom` here (in slice order, first
-    // wins) so the Pattern-source priority is one map lookup per matched pattern
-    // instead of `schema_year_from` rescanning `wmi_vinschema` per pattern.
+    // wins) so the Pattern-source priority is one inline/map lookup per matched
+    // pattern instead of rescanning `wmi_vinschema`. When a single schema with
+    // `rows_sorted_by_id` matches, emit directly from its cached hit vector
+    // without touching `matched_patterns` or sorting `(id, index)` pairs.
+    enum HitState {
+        Empty,
+        Single { slot: usize, yearfrom: i32 },
+        Multi,
+    }
+    let mut hit_state = HitState::Empty;
     let mut prev_id = i32::MIN;
     let mut needs_sort = false;
+    let patterns = db.patterns();
     for wvs in db.wmi_vinschema_for(wmiid) {
         if let Some(my) = model_year {
             if my < wvs.yearfrom.to_native() || my > wvs.yearto_or(2999) {
@@ -411,10 +500,9 @@ pub(crate) fn decode_core_into<'a>(
             }
         }
         let sid = wvs.vinschemaid.to_native();
-        scratch
+        let yearfrom = scratch
             .schema_yearfrom
-            .entry(sid)
-            .or_insert(wvs.yearfrom.to_native());
+            .get_or_insert(sid, wvs.yearfrom.to_native());
         let Some(vs) = db.vinschema_by_id(sid) else {
             continue;
         };
@@ -423,41 +511,101 @@ pub(crate) fn decode_core_into<'a>(
         }
         // Year-independent, so the first pass to reach this schema pays for the
         // scan and any later pass replays its hit list (see [`PatternScan`]).
-        let hits = scan.hits(db, sid, var_keys);
-        scratch.matched_patterns.reserve(hits.len());
-        let patterns = db.patterns();
-        for &index in hits {
-            let id = patterns[index as usize].id.to_native();
-            if id < prev_id {
-                needs_sort = true;
+        let (slot, rows_sorted_by_id) = scan.hits_slot(db, sid, var_keys);
+        let hits = scan.slot_hits(slot);
+        if hits.is_empty() {
+            continue;
+        }
+        match hit_state {
+            HitState::Empty if rows_sorted_by_id => {
+                hit_state = HitState::Single { slot, yearfrom };
             }
-            prev_id = id;
-            scratch.matched_patterns.push((id, index));
+            HitState::Single {
+                slot: first_slot, ..
+            } => {
+                let first_hits = scan.slot_hits(first_slot);
+                scratch
+                    .matched_patterns
+                    .reserve(first_hits.len() + hits.len());
+                for &index in first_hits {
+                    let id = patterns[index as usize].id.to_native();
+                    prev_id = id;
+                    scratch.matched_patterns.push((id, index));
+                }
+                for &index in hits {
+                    let id = patterns[index as usize].id.to_native();
+                    if id < prev_id {
+                        needs_sort = true;
+                    }
+                    prev_id = id;
+                    scratch.matched_patterns.push((id, index));
+                }
+                hit_state = HitState::Multi;
+            }
+            HitState::Empty | HitState::Multi => {
+                scratch.matched_patterns.reserve(hits.len());
+                for &index in hits {
+                    let id = patterns[index as usize].id.to_native();
+                    if id < prev_id {
+                        needs_sort = true;
+                    }
+                    prev_id = id;
+                    scratch.matched_patterns.push((id, index));
+                }
+                hit_state = HitState::Multi;
+            }
         }
     }
-    // Pattern ids are unique, so the order is total — no need for a stable sort
-    // (which allocates a scratch buffer), and skip sorting when already ascending.
-    if needs_sort {
-        scratch.matched_patterns.sort_unstable_by_key(|&(id, _)| id);
-    }
-    for &(_, index) in &scratch.matched_patterns {
-        let p = &db.patterns()[index as usize];
-        items.push(DecodingItem {
-            created_on: p.createdon_key.to_native(),
-            pattern_id: p.id.to_native(),
-            keys: uppercase_key(db.s(p.keys.to_native())),
-            vin_schema_id: p.vinschemaid.to_native(),
-            wmi_id: wmiid,
-            element_id: p.elementid.to_native(),
-            attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
-            value: Cow::Borrowed("XXX"),
-            source: Cow::Borrowed("Pattern"),
-            priority: *scratch
-                .schema_yearfrom
-                .get(&p.vinschemaid.to_native())
-                .unwrap_or(&0),
-            to_be_qced: false,
-        });
+    match hit_state {
+        HitState::Empty => {}
+        HitState::Single { slot, yearfrom } => {
+            let hits = scan.slot_hits(slot);
+            items.reserve(hits.len());
+            for &index in hits {
+                let p = &patterns[index as usize];
+                items.push(DecodingItem {
+                    created_on: p.createdon_key.to_native(),
+                    pattern_id: p.id.to_native(),
+                    keys: uppercase_key(db.s(p.keys.to_native())),
+                    vin_schema_id: p.vinschemaid.to_native(),
+                    wmi_id: wmiid,
+                    element_id: p.elementid.to_native(),
+                    attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
+                    value: Cow::Borrowed("XXX"),
+                    source: Cow::Borrowed("Pattern"),
+                    priority: yearfrom,
+                    to_be_qced: false,
+                });
+            }
+        }
+        HitState::Multi => {
+            // Pattern ids are unique, so the order is total — no need for a
+            // stable sort (which allocates a scratch buffer), and skip sorting
+            // when already ascending.
+            if needs_sort {
+                scratch.matched_patterns.sort_unstable_by_key(|&(id, _)| id);
+            }
+            items.reserve(scratch.matched_patterns.len());
+            for &(_, index) in &scratch.matched_patterns {
+                let p = &patterns[index as usize];
+                items.push(DecodingItem {
+                    created_on: p.createdon_key.to_native(),
+                    pattern_id: p.id.to_native(),
+                    keys: uppercase_key(db.s(p.keys.to_native())),
+                    vin_schema_id: p.vinschemaid.to_native(),
+                    wmi_id: wmiid,
+                    element_id: p.elementid.to_native(),
+                    attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
+                    value: Cow::Borrowed("XXX"),
+                    source: Cow::Borrowed("Pattern"),
+                    priority: scratch
+                        .schema_yearfrom
+                        .get(p.vinschemaid.to_native())
+                        .unwrap_or(0),
+                    to_be_qced: false,
+                });
+            }
+        }
     }
 
     // --- (a) EngineModelPattern (priority 50).

@@ -25,6 +25,7 @@ pub(crate) struct PatternIndex {
     rows: Box<[u32]>,
     plan: MatchPlan,
     pub(crate) formula_rows: Vec<u32>,
+    pub(crate) rows_sorted_by_id: bool,
 }
 
 enum MatchPlan {
@@ -108,7 +109,7 @@ fn append_rows(hits: &mut Vec<u32>, rows: &[u32]) {
     // SAFETY: `reserve(n)` guarantees `len + n <= hits.capacity()`.
     unsafe {
         let dst = hits.as_mut_ptr().add(len);
-        if n <= 4 {
+        if n <= 16 {
             for (i, &r) in rows.iter().enumerate() {
                 dst.add(i).write(r);
             }
@@ -128,6 +129,8 @@ struct BitsetIndex {
     len_masks: Box<[u64]>,
     /// `active_positions.len() * NUM_CLASSES * words` masks.
     pos_masks: Box<[u64]>,
+    /// `(row_start, row_len)` per group, 8 B/entry instead of 64 B `KeyGroup`.
+    spans: Box<[(u32, u32)]>,
 }
 
 impl BitsetIndex {
@@ -247,16 +250,18 @@ impl BitsetIndex {
                 }
             }
         }
+        let spans: Box<[(u32, u32)]> = groups.iter().map(|g| (g.row_start, g.row_len)).collect();
         Some(Self {
             words,
             active_positions,
             len_masks,
             pos_masks,
+            spans,
         })
     }
 
     #[inline]
-    fn hits_into(&self, groups: &[KeyGroup], rows: &[u32], key_bytes: &[u8], hits: &mut Vec<u32>) {
+    fn hits_into(&self, rows: &[u32], key_bytes: &[u8], hits: &mut Vec<u32>) {
         let klen = key_bytes.len();
         let lidx = klen.min(14);
         if self.words == 1 {
@@ -285,9 +290,47 @@ impl BitsetIndex {
             while mask != 0 {
                 let gi = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let g = &groups[gi];
-                let start = g.row_start as usize;
-                append_rows(hits, &rows[start..start + g.row_len as usize]);
+                let (start, len) = self.spans[gi];
+                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
+            }
+            return;
+        }
+        if self.words == 2 {
+            let mut m0 = self.len_masks[lidx * 2];
+            let mut m1 = self.len_masks[lidx * 2 + 1];
+            if (m0 | m1) == 0 {
+                return;
+            }
+            debug_assert_eq!(
+                self.pos_masks.len(),
+                self.active_positions.len() * NUM_CLASSES * 2
+            );
+            let (pos_rows, _) = self.pos_masks.as_chunks::<{ NUM_CLASSES * 2 }>();
+            for (&pos, row) in self.active_positions.iter().zip(pos_rows) {
+                let p = usize::from(pos);
+                if p >= klen {
+                    break;
+                }
+                let cls = char_class(key_bytes[p]);
+                // SAFETY: the compile-time assertion above proves every
+                // CHAR_CLASS entry is strictly less than NUM_CLASSES.
+                m0 &= unsafe { *row.get_unchecked(cls * 2) };
+                m1 &= unsafe { *row.get_unchecked(cls * 2 + 1) };
+                if (m0 | m1) == 0 {
+                    return;
+                }
+            }
+            while m0 != 0 {
+                let gi = m0.trailing_zeros() as usize;
+                m0 &= m0 - 1;
+                let (start, len) = self.spans[gi];
+                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
+            }
+            while m1 != 0 {
+                let gi = 64 + m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                let (start, len) = self.spans[gi];
+                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
             }
             return;
         }
@@ -329,9 +372,8 @@ impl BitsetIndex {
             while m != 0 {
                 let gi = w * 64 + m.trailing_zeros() as usize;
                 m &= m - 1;
-                let g = &groups[gi];
-                let start = g.row_start as usize;
-                append_rows(hits, &rows[start..start + g.row_len as usize]);
+                let (start, len) = self.spans[gi];
+                append_rows(hits, &rows[start as usize..start as usize + len as usize]);
             }
         }
     }
@@ -461,6 +503,8 @@ impl PatternIndex {
             IntMap::with_capacity_and_hasher(patterns.len().min(64), Default::default());
         let eligible = db.pattern_element_ok();
         let mut formula_rows = Vec::new();
+        let mut rows_sorted_by_id = true;
+        let mut prev_id = i32::MIN;
         for (i, p) in patterns.iter().enumerate() {
             let raw_key = db.s(p.keys.to_native());
             if raw_key.as_bytes().contains(&b'#') {
@@ -473,6 +517,11 @@ impl PatternIndex {
             {
                 continue;
             }
+            let id = p.id.to_native();
+            if id < prev_id {
+                rows_sorted_by_id = false;
+            }
+            prev_id = id;
             let key = if p.has_bracket {
                 p.keys_regex.to_native()
             } else {
@@ -511,7 +560,13 @@ impl PatternIndex {
             rows[*cursor] = row_idx;
             *cursor += 1;
         }
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut groups = groups;
         let plan = if let Some(bitset) = BitsetIndex::try_build(&groups) {
+            #[cfg(not(test))]
+            {
+                groups = Vec::new();
+            }
             MatchPlan::Bitset(bitset)
         } else {
             let mut literals: IntMap<u32, Vec<u32>> = IntMap::default();
@@ -572,6 +627,7 @@ impl PatternIndex {
             rows,
             plan,
             formula_rows,
+            rows_sorted_by_id,
         }
     }
 
@@ -582,9 +638,7 @@ impl PatternIndex {
         }
         let key_bytes = keys.as_bytes();
         match &self.plan {
-            MatchPlan::Bitset(bitset) => {
-                bitset.hits_into(&self.groups, &self.rows, key_bytes, hits)
-            }
+            MatchPlan::Bitset(bitset) => bitset.hits_into(&self.rows, key_bytes, hits),
             MatchPlan::Literals {
                 literals,
                 positions,
@@ -1369,7 +1423,7 @@ mod tests {
             let mut hits = Vec::new();
             for &key in &probes {
                 hits.clear();
-                bitset.hits_into(&groups, &rows, key.as_bytes(), &mut hits);
+                bitset.hits_into(&rows, key.as_bytes(), &mut hits);
                 hits.sort_unstable();
                 let key_bytes = key.as_bytes();
                 let mut padded = [0u8; 16];
