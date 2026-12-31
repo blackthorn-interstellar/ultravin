@@ -881,7 +881,7 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> String {
-        let batches = self.batch_json_rows_at(inputs, years, now_micros, full);
+        let batches = self.batch_json_rows_at(inputs, years, now_micros, full, jsonl);
         json::join(batches, jsonl)
     }
 
@@ -896,7 +896,7 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> JsonEncoding {
-        let batches = self.batch_json_rows_at(inputs, years, now_micros, full);
+        let batches = self.batch_json_rows_at(inputs, years, now_micros, full, jsonl);
         json::join_for_python(batches, jsonl)
     }
 
@@ -906,6 +906,7 @@ impl Db {
         years: Option<&[Option<i32>]>,
         now_micros: i64,
         full: bool,
+        jsonl: bool,
     ) -> Vec<json::BatchRows> {
         let encode = |result: &DecodeResult<'_>, out: &mut Vec<u8>| {
             if full {
@@ -937,15 +938,48 @@ impl Db {
         if !full && low_prefix_locality_ordered(inputs, order.as_deref()) {
             use rayon::prelude::*;
             let current_year = current_year_at(now_micros);
+            let total = inputs.len();
+            if order.is_none() {
+                let delim = if jsonl { b'\n' } else { b',' };
+                return install_batch_work(|| {
+                    inputs
+                        .par_chunks(DIRECT_FLAT_CHUNK)
+                        .enumerate()
+                        .map_init(DecodeWorkspace::default, |workspace, (chunk_idx, chunk)| {
+                            let start_index = chunk_idx * DIRECT_FLAT_CHUNK;
+                            let mut buf = Vec::with_capacity(chunk.len() * 2560);
+                            for (offset, input) in chunk.iter().enumerate() {
+                                let index = start_index + offset;
+                                let raw = decode_items_with_workspace(
+                                    self,
+                                    input.as_ref(),
+                                    now_micros,
+                                    current_year,
+                                    year_at(years, index),
+                                    workspace,
+                                );
+                                json::encode_raw_flat_into(self, raw, &mut buf, workspace);
+                                let end_byte = if !jsonl && index + 1 == total {
+                                    b']'
+                                } else {
+                                    delim
+                                };
+                                buf.push(end_byte);
+                            }
+                            json::BatchRows::from_contiguous_bytes(start_index, chunk.len(), buf)
+                        })
+                        .collect()
+                });
+            }
             let indices: Vec<usize> = match order {
                 Some(order) => order.into_iter().map(|i| i as usize).collect(),
-                None => (0..inputs.len()).collect(),
+                None => (0..total).collect(),
             };
             return install_batch_work(|| {
                 indices
                     .par_chunks(DIRECT_FLAT_CHUNK)
                     .map_init(DecodeWorkspace::default, |workspace, chunk| {
-                        let mut buf = Vec::with_capacity(chunk.len() * 1536);
+                        let mut buf = Vec::with_capacity(chunk.len() * 2560);
                         let mut spans = Vec::with_capacity(chunk.len());
                         for &index in chunk {
                             let start = buf.len();

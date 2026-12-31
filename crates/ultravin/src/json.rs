@@ -347,6 +347,119 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
     out.extend_from_slice(b"}}");
 }
 
+/// Fast append cursor over a `Vec<u8>` that keeps `cur`/`end` in registers so
+/// consecutive JSON writes avoid reloading `len`/`cap` or calling libc `memmove`.
+struct JsonCursor<'a> {
+    out: &'a mut Vec<u8>,
+    cur: *mut u8,
+    end: *mut u8,
+}
+
+impl<'a> JsonCursor<'a> {
+    #[inline]
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        let len = out.len();
+        let cap = out.capacity();
+        // SAFETY: `ptr.add(len)` and `ptr.add(cap)` stay within `out`'s allocation.
+        let (cur, end) = unsafe {
+            let ptr = out.as_mut_ptr();
+            (ptr.add(len), ptr.add(cap))
+        };
+        Self { out, cur, end }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, additional: usize) {
+        self.flush();
+        self.out.reserve(additional);
+        let len = self.out.len();
+        let cap = self.out.capacity();
+        unsafe {
+            let ptr = self.out.as_mut_ptr();
+            self.cur = ptr.add(len);
+            self.end = ptr.add(cap);
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, need: usize) {
+        // SAFETY: `self.end >= self.cur` is an invariant.
+        if (self.end as usize - self.cur as usize) < need {
+            self.grow(need);
+        }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.ensure(1);
+        // SAFETY: `ensure(1)` guarantees at least 1 writable byte at `self.cur`.
+        unsafe {
+            *self.cur = b;
+            self.cur = self.cur.add(1);
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        self.ensure(len);
+        // SAFETY: `ensure(len)` guarantees `len` writable bytes; `bytes` does not alias `self.out`.
+        unsafe {
+            crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), self.cur, len);
+            self.cur = self.cur.add(len);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_escaped_string(&mut self, text: &str) {
+        self.flush();
+        value(self.out, text);
+        let len = self.out.len();
+        let cap = self.out.capacity();
+        unsafe {
+            let ptr = self.out.as_mut_ptr();
+            self.cur = ptr.add(len);
+            self.end = ptr.add(cap);
+        }
+    }
+
+    #[inline]
+    fn push_string(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        if crate::simd::needs_json_escape(bytes) {
+            self.push_escaped_string(text);
+        } else {
+            let len = bytes.len();
+            self.ensure(len + 2);
+            // SAFETY: `ensure(len + 2)` guarantees room for `"`, `bytes`, and `"`.
+            unsafe {
+                *self.cur = b'"';
+                crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), self.cur.add(1), len);
+                *self.cur.add(len + 1) = b'"';
+                self.cur = self.cur.add(len + 2);
+            }
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        // SAFETY: every byte in `[out.as_ptr()..self.cur)` is initialized.
+        unsafe {
+            let new_len = self.cur.offset_from(self.out.as_ptr()) as usize;
+            self.out.set_len(new_len);
+        }
+    }
+}
+
+impl Drop for JsonCursor<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// Encode a [`crate::RawResult`] directly in flat JSON shape, bypassing
 /// `DecodedElement` construction and `project_into` on the common unique-element path.
 pub(crate) fn encode_raw_flat_into<'a>(
@@ -396,7 +509,7 @@ pub(crate) fn encode_raw_flat_into<'a>(
     };
     let templates = db.json_elements();
     let mut items = raw.items;
-    out.reserve((placed_count + mask.count_ones() as usize) * 48 + 256);
+    out.reserve((placed_count + mask.count_ones() as usize) * 56 + 256);
     write_header_fields(
         &raw.vin,
         &raw.wmi,
@@ -407,29 +520,37 @@ pub(crate) fn encode_raw_flat_into<'a>(
         &raw.corrected_vin,
         out,
     );
-    out.extend_from_slice(b",\"attributes\":{");
+    let mut cursor = JsonCursor::new(out);
+    cursor.push_bytes(b",\"attributes\":{");
     let mut first_attr = true;
     let mut next = 0usize;
-    let write_pair = |out: &mut Vec<u8>, first_attr: &mut bool, id: i32, val: &str| {
+    #[inline(always)]
+    fn write_pair_cursor(
+        cursor: &mut JsonCursor<'_>,
+        templates: &[Option<ElementJson>],
+        first_attr: &mut bool,
+        id: i32,
+        val: &str,
+    ) {
         let Some(template) = templates.get(id as usize).and_then(Option::as_ref) else {
             return;
         };
         if !*first_attr {
-            out.push(b',');
+            cursor.push_byte(b',');
         }
         *first_attr = false;
         if crate::tables::is_exempt(id) {
-            out.extend_from_slice(&template.flat_key);
-            out.push(b'[');
-            string(out, val);
-            out.push(b']');
+            cursor.push_bytes(&template.flat_key);
+            cursor.push_byte(b'[');
+            cursor.push_string(val);
+            cursor.push_byte(b']');
         } else if crate::simd::eq_bytes_14(val, b"Not Applicable") {
-            out.extend_from_slice(&template.flat_not_applicable);
+            cursor.push_bytes(&template.flat_not_applicable);
         } else {
-            out.extend_from_slice(&template.flat_key);
-            string(out, val);
+            cursor.push_bytes(&template.flat_key);
+            cursor.push_string(val);
         }
-    };
+    }
     for (word, mut bits) in ranked.into_iter().enumerate() {
         while bits != 0 {
             let rank = (word * 64 + bits.trailing_zeros() as usize) as u32;
@@ -437,7 +558,13 @@ pub(crate) fn encode_raw_flat_into<'a>(
             while next < keys.len() && keys[next].0 < rank {
                 if mask & keys[next].1 != 0 {
                     let rec = &records[next];
-                    write_pair(out, &mut first_attr, rec.element_id, rec.value.as_ref());
+                    write_pair_cursor(
+                        &mut cursor,
+                        templates,
+                        &mut first_attr,
+                        rec.element_id,
+                        rec.value.as_ref(),
+                    );
                 }
                 next += 1;
             }
@@ -459,19 +586,27 @@ pub(crate) fn encode_raw_flat_into<'a>(
                 } else {
                     crate::scrub_value(std::mem::take(&mut it.value))
                 };
-                write_pair(out, &mut first_attr, id, value.as_ref());
+                write_pair_cursor(&mut cursor, templates, &mut first_attr, id, value.as_ref());
             }
         }
     }
     while next < keys.len() {
         if mask & keys[next].1 != 0 {
             let rec = &records[next];
-            write_pair(out, &mut first_attr, rec.element_id, rec.value.as_ref());
+            write_pair_cursor(
+                &mut cursor,
+                templates,
+                &mut first_attr,
+                rec.element_id,
+                rec.value.as_ref(),
+            );
         }
         next += 1;
     }
-    out.extend_from_slice(b"}}");
+    cursor.push_bytes(b"}}");
+    drop(cursor);
     workspace.put_items(items);
+    workspace.put_str_bufs(raw.vin, raw.wmi, raw.descriptor);
 }
 
 /// [`encode_into`] a new string.
@@ -509,15 +644,38 @@ pub(crate) struct BatchRows {
     rows: Vec<(usize, RowEntry)>,
     /// Total serialized bytes including one trailing delimiter byte per row.
     total_bytes: usize,
-    /// When all rows occupy a contiguous input range `start..start+rows.len()`
+    /// Number of logical rows represented by this batch.
+    row_count: usize,
+    /// When all rows occupy a contiguous input range `start..start+row_count`
     /// in order, `Some(start)` lets `join` skip per-row offset scatter/scan.
     contiguous_start: Option<usize>,
+    /// True when `texts[0]` already contains `[row0][delim][row1][delim]...`
+    /// ready to copy in a single `memcpy`.
+    contiguous_blob: bool,
 }
 
 impl BatchRows {
+    /// Wrap pre-delimited contiguous rows as a single bulk-copyable `BatchRows`.
+    pub(crate) fn from_contiguous_bytes(
+        start_index: usize,
+        row_count: usize,
+        buf: Vec<u8>,
+    ) -> Self {
+        let total_bytes = buf.len();
+        Self {
+            texts: vec![Arc::new(buf)],
+            rows: Vec::new(),
+            total_bytes,
+            row_count,
+            contiguous_start: Some(start_index),
+            contiguous_blob: true,
+        }
+    }
+
     /// Wrap independently encoded direct-path rows as a single `BatchRows`.
     pub(crate) fn from_spans(buf: Vec<u8>, spans: Vec<(usize, std::ops::Range<usize>)>) -> Self {
-        let mut entries = Vec::with_capacity(spans.len());
+        let row_count = spans.len();
+        let mut entries = Vec::with_capacity(row_count);
         let mut total_bytes = 0usize;
         let first = spans.first().map(|&(idx, _)| idx);
         let mut contiguous = first.is_some();
@@ -543,13 +701,16 @@ impl BatchRows {
             texts: vec![Arc::new(buf)],
             rows: entries,
             total_bytes,
+            row_count,
             contiguous_start: contiguous.then_some(first).flatten(),
+            contiguous_blob: false,
         }
     }
 
     pub(crate) fn from_whole(rows: Vec<(usize, Vec<u8>)>) -> Self {
-        let mut texts = Vec::with_capacity(rows.len());
-        let mut entries = Vec::with_capacity(rows.len());
+        let row_count = rows.len();
+        let mut texts = Vec::with_capacity(row_count);
+        let mut entries = Vec::with_capacity(row_count);
         let mut total_bytes = 0usize;
         let first = rows.first().map(|&(idx, _)| idx);
         let mut contiguous = first.is_some();
@@ -578,12 +739,14 @@ impl BatchRows {
             texts,
             rows: entries,
             total_bytes,
+            row_count,
             contiguous_start: contiguous.then(|| first.unwrap()),
+            contiguous_blob: false,
         }
     }
 
     fn len(&self) -> usize {
-        self.rows.len()
+        self.row_count
     }
 }
 
@@ -867,11 +1030,14 @@ impl Rows {
             out.push((index, built));
         }
         self.put(memo);
+        let row_count = out.len();
         BatchRows {
             texts,
             rows: out,
             total_bytes,
+            row_count,
             contiguous_start: contiguous.then_some(first_index).flatten(),
+            contiguous_blob: false,
         }
     }
 }
@@ -927,18 +1093,28 @@ fn remembered(table: &[Option<(u64, CachedRow)>], id: u64) -> Option<&CachedRow>
 pub(crate) fn join(mut batches: Vec<BatchRows>, lines: bool) -> String {
     use rayon::prelude::*;
 
-    batches.retain(|b| !b.rows.is_empty());
+    batches.retain(|b| b.len() > 0);
     let rows = batches.iter().map(BatchRows::len).sum::<usize>();
     if rows == 0 {
         return if lines { String::new() } else { "[]".into() };
     }
     let open = usize::from(!lines);
 
-    // Fast path: when input was already sorted, every batch covers a
-    // contiguous input-index range. Sort the ~200 batches by start index and
-    // compute batch offsets in O(num_batches) instead of allocating and
-    // prefix-summing a per-row offset table.
-    if batches.len() > 1 && batches.iter().all(|b| b.contiguous_start.is_some()) {
+    // Zero-copy fast path for a single contiguous JSONL blob.
+    if batches.len() == 1 && batches[0].contiguous_blob && lines {
+        let arc = batches.pop().unwrap().texts.pop().unwrap();
+        let out = Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
+        debug_assert!(std::str::from_utf8(&out).is_ok());
+        // SAFETY: every row and delimiter is valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(out) };
+    }
+
+    // Fast path: when input was already sorted or chunks stayed contiguous,
+    // sort the ~200 batches by start index and compute batch offsets in
+    // O(num_batches) instead of allocating and prefix-summing a per-row table.
+    if (batches.len() > 1 || batches[0].contiguous_blob)
+        && batches.iter().all(|b| b.contiguous_start.is_some())
+    {
         batches.sort_unstable_by_key(|b| b.contiguous_start.unwrap());
         let mut cursor = 0usize;
         let mut tiles = true;
@@ -964,6 +1140,15 @@ pub(crate) fn join(mut batches: Vec<BatchRows>, lines: bool) -> String {
                     .zip(batch_starts.into_par_iter())
                     .for_each(|(batch, start_off)| {
                         let mut dst = base.at(start_off);
+                        if batch.contiguous_blob {
+                            let bytes = batch.texts[0].as_slice();
+                            // SAFETY: batches tile `0..rows` with disjoint byte spans
+                            // `start_off..start_off + batch.total_bytes` inside `open..len`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                            }
+                            return;
+                        }
                         for (index, row) in &batch.rows {
                             let end = match (lines, *index + 1 == rows) {
                                 (true, _) => b'\n',
