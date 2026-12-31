@@ -19,9 +19,9 @@ use crate::tables::{check_header, validate_body};
 use crate::tables::{
     ArchivedConversion, ArchivedDefaultValue, ArchivedElement, ArchivedEngineModel,
     ArchivedEngineModelPattern, ArchivedMakeModel, ArchivedPattern, ArchivedVSpecPattern,
-    ArchivedVSpecSchema, ArchivedVSpecSchemaModel, ArchivedVSpecSchemaPattern,
-    ArchivedVSpecSchemaYear, ArchivedVinSchema, ArchivedVpicData, ArchivedWmi, ArchivedWmiMake,
-    ArchivedWmiVinSchema, HEADER_LEN,
+    ArchivedVSpecSchemaModel, ArchivedVSpecSchemaPattern, ArchivedVSpecSchemaYear,
+    ArchivedVinSchema, ArchivedVpicData, ArchivedWmi, ArchivedWmiMake, ArchivedWmiVinSchema,
+    HEADER_LEN,
 };
 
 /// 16-byte-aligned wrapper so `include_bytes!` (align 1) can be `rkyv::access`ed
@@ -135,6 +135,9 @@ pub struct Db {
     /// archive order so decoding need not scan every model of a manufacturer's
     /// every schema. Vehicle type, year and QC checks still run on each pass.
     spec_model_index: OnceLock<IntMap<(i32, i32), Vec<u32>>>,
+    /// Per `VehicleSpecSchema` slot, lazily compiled years and key/non-key
+    /// pattern slices so `append_vehicle_specs` avoids repeated binary searches.
+    vspec_compiled: OnceLock<Box<[OnceLock<CompiledVSpecSchema>]>>,
     /// Randomly seeded: names come from the artifact, and a crafted artifact
     /// could collide them under the deterministic Fx hash.
     engine_name_index: OnceLock<std::collections::HashMap<String, usize>>,
@@ -209,6 +212,25 @@ impl DescriptorYears {
         out.extend(self.other.keys().map(|k| k.as_ref().to_owned()));
         out
     }
+}
+
+pub(crate) struct VSpecNonKey {
+    pub element_id: i32,
+    pub attribute_id: u32,
+    pub changed_on: i64,
+}
+
+pub(crate) struct CompiledVSpecPattern {
+    pub sp_id: i32,
+    pub key_elem_mask: [u64; 4],
+    pub distinct_key_elements: bool,
+    pub keys: Box<[(i32, u32)]>,
+    pub nonkeys: Box<[VSpecNonKey]>,
+}
+
+pub(crate) struct CompiledVSpecSchema {
+    pub years: Box<[i32]>,
+    pub patterns: Box<[CompiledVSpecPattern]>,
 }
 
 struct VinExceptionFilter {
@@ -300,6 +322,7 @@ impl Db {
             unique_public_variables: OnceLock::new(),
             wmi_index: OnceLock::new(),
             spec_model_index: OnceLock::new(),
+            vspec_compiled: OnceLock::new(),
             engine_name_index: OnceLock::new(),
             valid_charset_cache: OnceLock::new(),
             default_templates: OnceLock::new(),
@@ -1280,11 +1303,7 @@ impl Db {
             .collect()
     }
 
-    pub(crate) fn vspecschemas_for_make_model(
-        &self,
-        makeid: i32,
-        modelid: i32,
-    ) -> impl Iterator<Item = &ArchivedVSpecSchema> {
+    pub(crate) fn vspecschema_indices_for_make_model(&self, makeid: i32, modelid: i32) -> &[u32] {
         let index = self.spec_model_index.get_or_init(|| {
             let mut index: IntMap<(i32, i32), Vec<u32>> = IntMap::default();
             for (i, schema) in self.vspecschemas().iter().enumerate() {
@@ -1304,10 +1323,80 @@ impl Db {
             }
             index
         });
-        index
-            .get(&(makeid, modelid))
-            .into_iter()
-            .flatten()
+        index.get(&(makeid, modelid)).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn compiled_vspec_schema(&self, pos: usize) -> &CompiledVSpecSchema {
+        let slots = self.vspec_compiled.get_or_init(|| {
+            (0..self.vspecschemas().len())
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        slots[pos].get_or_init(|| {
+            let schema_id = self.vspecschemas()[pos].id.to_native();
+            let years: Box<[i32]> = self
+                .vspecschema_years_for(schema_id)
+                .iter()
+                .map(|y| y.year.to_native())
+                .collect();
+            let mut patterns = Vec::new();
+            for sp in self.vspecschemapatterns_for(schema_id) {
+                let sp_id = sp.id.to_native();
+                let mut keys = Vec::new();
+                let mut nonkeys = Vec::new();
+                let mut key_elem_mask = [0u64; 4];
+                for p in self.vspecpatterns_for(sp_id) {
+                    let element_id = p.elementid.to_native();
+                    let attribute_id = p.attributeid.to_native();
+                    if p.iskey {
+                        if let Ok(elem) = usize::try_from(element_id) {
+                            if elem < 256 {
+                                key_elem_mask[elem / 64] |= 1u64 << (elem % 64);
+                            }
+                        }
+                        keys.push((element_id, attribute_id));
+                    } else {
+                        nonkeys.push(VSpecNonKey {
+                            element_id,
+                            attribute_id,
+                            changed_on: p.changedon_key.to_native(),
+                        });
+                    }
+                }
+                if keys.is_empty() {
+                    continue;
+                }
+                let mut distinct_key_elements = true;
+                for i in 1..keys.len() {
+                    let elem = keys[i].0;
+                    if keys[..i].iter().any(|&(e, _)| e == elem) {
+                        distinct_key_elements = false;
+                        break;
+                    }
+                }
+                patterns.push(CompiledVSpecPattern {
+                    sp_id,
+                    key_elem_mask,
+                    distinct_key_elements,
+                    keys: keys.into_boxed_slice(),
+                    nonkeys: nonkeys.into_boxed_slice(),
+                });
+            }
+            CompiledVSpecSchema {
+                years,
+                patterns: patterns.into_boxed_slice(),
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vspecschemas_for_make_model(
+        &self,
+        makeid: i32,
+        modelid: i32,
+    ) -> impl Iterator<Item = &crate::tables::ArchivedVSpecSchema> {
+        self.vspecschema_indices_for_make_model(makeid, modelid)
+            .iter()
             .map(|&i| &self.vspecschemas()[i as usize])
     }
 

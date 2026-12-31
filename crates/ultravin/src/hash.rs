@@ -71,7 +71,7 @@ pub type IntSet<K> = HashSet<K, FxBuildHasher>;
 
 /// Element ids in vPIC fit in a small dense range. Keep those memberships on
 /// the stack; an ordinary set preserves behavior for future or external ids.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ElementSet {
     bits: [u64; 4],
     other: IntSet<i32>,
@@ -96,6 +96,28 @@ impl ElementSet {
             *word & (1 << (*id as u32 % 64)) != 0
         } else {
             self.other.contains(id)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains_mask(&self, mask: &[u64; 4]) -> bool {
+        ((mask[0] & !self.bits[0])
+            | (mask[1] & !self.bits[1])
+            | (mask[2] & !self.bits[2])
+            | (mask[3] & !self.bits[3]))
+            == 0
+    }
+
+    #[inline]
+    pub(crate) fn without_mask(&self, mask: &[u64; 4]) -> Self {
+        Self {
+            bits: [
+                self.bits[0] & !mask[0],
+                self.bits[1] & !mask[1],
+                self.bits[2] & !mask[2],
+                self.bits[3] & !mask[3],
+            ],
+            other: self.other.clone(),
         }
     }
 }

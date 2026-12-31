@@ -559,11 +559,11 @@ pub(crate) fn decode_core_into<'a>(
     append_conversions(db, &mut items);
 
     // --- Vehicle Specs (priority -100): make/model/year/vehicletype matching.
-    append_vehicle_specs(db, &mut items, &strings.spec_makes, model_year);
+    let veh_type = append_vehicle_specs(db, &mut items, &strings.spec_makes, model_year);
 
     // --- DefaultValue (priority 10).
     let defaults = if db.defaults_independent() {
-        default_vehicle_type(&items)
+        veh_type
     } else {
         append_default_values(db, &mut items);
         None
@@ -589,8 +589,12 @@ fn append_formula_patterns<'a>(
     var_keys: &str,
     model_year: Option<i32>,
 ) {
-    let formula_keys = std::cell::OnceCell::new();
-    let mut seen_vs: IntSet<i32> = IntSet::default();
+    let mut fk_stack = [0u8; 32];
+    let mut fk_heap: Vec<u8> = Vec::new();
+    let mut fk_ready = false;
+    let mut seen_inline = [0i32; 8];
+    let mut seen_len = 0usize;
+    let mut seen_overflow: IntSet<i32> = IntSet::default();
     for wvs in db.wmi_vinschema_for(wmiid) {
         if let Some(my) = model_year {
             if my < wvs.yearfrom.to_native() || my > wvs.yearto_or(2999) {
@@ -609,7 +613,16 @@ fn append_formula_patterns<'a>(
         } else {
             &[]
         };
-        if rows.is_empty() && unindexed.is_empty() || !seen_vs.insert(vsid) {
+        if rows.is_empty() && unindexed.is_empty() {
+            continue;
+        }
+        if seen_inline[..seen_len].contains(&vsid) {
+            continue;
+        }
+        if seen_len < seen_inline.len() {
+            seen_inline[seen_len] = vsid;
+            seen_len += 1;
+        } else if !seen_overflow.insert(vsid) {
             continue;
         }
         for p in rows
@@ -629,17 +642,26 @@ fn append_formula_patterns<'a>(
             }
             // Most schemas have no formula rows. Build the substituted VIN
             // only when a surviving formula actually needs to match it.
-            let fk = formula_keys
-                .get_or_init(|| {
-                    let mut text = String::with_capacity(var_keys.len());
-                    text.extend(
+            let fk = if var_keys.len() <= fk_stack.len() {
+                if !fk_ready {
+                    for (dst, b) in fk_stack.iter_mut().zip(var_keys.bytes()) {
+                        *dst = if b.is_ascii_digit() { b'#' } else { b };
+                    }
+                    fk_ready = true;
+                }
+                &fk_stack[..var_keys.len()]
+            } else {
+                if !fk_ready {
+                    fk_heap.reserve(var_keys.len());
+                    fk_heap.extend(
                         var_keys
-                            .chars()
-                            .map(|c| if c.is_ascii_digit() { '#' } else { c }),
+                            .bytes()
+                            .map(|b| if b.is_ascii_digit() { b'#' } else { b }),
                     );
-                    text
-                })
-                .as_bytes();
+                    fk_ready = true;
+                }
+                fk_heap.as_slice()
+            };
             if !like_match(fk, keys.as_bytes()) {
                 continue;
             }
@@ -733,6 +755,7 @@ fn cmp_keys_no_brackets(a: &str, b: &str) -> Ordering {
 fn dedup_per_element(items: &mut Vec<DecodingItem>) {
     // best index per element id (lowest under the comparator).
     let mut best = ElementIndex::default();
+    let mut any_dup = false;
     for (i, it) in items.iter().enumerate() {
         if is_exempt(it.element_id) {
             continue;
@@ -742,11 +765,15 @@ fn dedup_per_element(items: &mut Vec<DecodingItem>) {
                 best.insert(it.element_id, i);
             }
             Some(b) => {
+                any_dup = true;
                 if dedup_cmp(it, i, &items[b], b) == Ordering::Less {
                     best.insert(it.element_id, i);
                 }
             }
         }
+    }
+    if !any_dup {
+        return;
     }
     // Keep an item iff it is exempt or the chosen best for its element. `best`
     // stores original indices, so comparing the running original index needs no
@@ -912,6 +939,150 @@ fn conversion_source(conv_id: i32, formula: &str, value: &str) -> String {
 /// decoded (the proc's `ElementId NOT IN (1,114,...)` carve-out — note it
 /// includes element 1, unlike the dedup-exempt list).
 const SPEC_EXEMPT: [i32; 9] = [1, 114, 121, 129, 150, 154, 155, 169, 186];
+const SPEC_EXEMPT_MASK: [u64; 4] = {
+    let mut mask = [0u64; 4];
+    let mut i = 0;
+    while i < SPEC_EXEMPT.len() {
+        let e = SPEC_EXEMPT[i];
+        assert!(e >= 0 && e < 256);
+        let u = e as usize;
+        mask[u / 64] |= 1u64 << (u % 64);
+        i += 1;
+    }
+    mask
+};
+
+struct ItemElementIndex {
+    present: ElementSet,
+    use_links: bool,
+    head: [u16; 256],
+    next: [u16; 256],
+}
+
+impl ItemElementIndex {
+    fn build(items: &[DecodingItem]) -> Self {
+        let use_links = items.len() <= 256;
+        let mut present = ElementSet::default();
+        let mut head = [u16::MAX; 256];
+        let mut next = [0u16; 256];
+        for (i, it) in items.iter().enumerate() {
+            let elem = it.element_id;
+            present.insert(elem);
+            if use_links {
+                if let Ok(e) = usize::try_from(elem) {
+                    if e < 256 {
+                        next[i] = head[e];
+                        head[e] = i as u16;
+                    }
+                }
+            }
+        }
+        Self {
+            present,
+            use_links,
+            head,
+            next,
+        }
+    }
+
+    #[inline]
+    fn matches_all_keys(
+        &self,
+        db: &Db,
+        items: &[DecodingItem],
+        sp: &crate::db::CompiledVSpecPattern,
+    ) -> bool {
+        if !self.present.contains_mask(&sp.key_elem_mask) {
+            return false;
+        }
+        if sp.distinct_key_elements {
+            for &(elem_id, attr_id) in &*sp.keys {
+                let attr = db.s(attr_id);
+                let found = if self.use_links && (0..256).contains(&elem_id) {
+                    let mut cur = self.head[elem_id as usize];
+                    let mut hit = false;
+                    while cur != u16::MAX {
+                        let i = cur as usize;
+                        if items[i].attribute_id.eq_ignore_ascii_case(attr) {
+                            hit = true;
+                            break;
+                        }
+                        cur = self.next[i];
+                    }
+                    hit
+                } else {
+                    items.iter().any(|it| {
+                        it.element_id == elem_id && it.attribute_id.eq_ignore_ascii_case(attr)
+                    })
+                };
+                if !found {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // Duplicate key element ids: preserve exact `cntTotal == matched.len()`
+        // semantics — every key must match >=1 item, and no item may be matched
+        // by more than one key.
+        if self.use_links {
+            let mut matched_bits = [0u64; 4];
+            for &(elem_id, attr_id) in &*sp.keys {
+                let attr = db.s(attr_id);
+                let mut matched_any = false;
+                if (0..256).contains(&elem_id) {
+                    let mut cur = self.head[elem_id as usize];
+                    while cur != u16::MAX {
+                        let i = cur as usize;
+                        if items[i].attribute_id.eq_ignore_ascii_case(attr) {
+                            let bit = 1u64 << (i & 63);
+                            let word = &mut matched_bits[i >> 6];
+                            if *word & bit != 0 {
+                                return false;
+                            }
+                            *word |= bit;
+                            matched_any = true;
+                        }
+                        cur = self.next[i];
+                    }
+                } else {
+                    for (i, it) in items.iter().enumerate() {
+                        if it.element_id == elem_id && it.attribute_id.eq_ignore_ascii_case(attr) {
+                            let bit = 1u64 << (i & 63);
+                            let word = &mut matched_bits[i >> 6];
+                            if *word & bit != 0 {
+                                return false;
+                            }
+                            *word |= bit;
+                            matched_any = true;
+                        }
+                    }
+                }
+                if !matched_any {
+                    return false;
+                }
+            }
+            true
+        } else {
+            let mut matched: IntSet<usize> = IntSet::default();
+            for &(elem_id, attr_id) in &*sp.keys {
+                let attr = db.s(attr_id);
+                let mut matched_any = false;
+                for (i, it) in items.iter().enumerate() {
+                    if it.element_id == elem_id && it.attribute_id.eq_ignore_ascii_case(attr) {
+                        if !matched.insert(i) {
+                            return false;
+                        }
+                        matched_any = true;
+                    }
+                }
+                if !matched_any {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
 
 /// Vehicle Specs (priority -100): the `spvindecode_core` spec sub-pass.
 ///
@@ -920,135 +1091,97 @@ const SPEC_EXEMPT: [i32; 9] = [1, 114, 121, 129, 150, 154, 155, 169, 186];
 /// those whose every `IsKey` pattern matches a decoded item of this pass, then
 /// emits each non-key spec attribute for an element not already decoded
 /// (modulo [`SPEC_EXEMPT`]), deduped to one row per element by latest ChangedOn.
+///
+/// Returns the parsed vehicle type (element 39) so the caller can pass it to
+/// the defaults check without rescanning `items`.
 #[inline(never)]
 fn append_vehicle_specs<'a>(
     db: &'a Db,
     items: &mut Vec<DecodingItem<'a>>,
     makeids: &[i32],
     model_year: Option<i32>,
-) {
+) -> Option<i32> {
     // STEP 0: tVehicleType (element 39) and var_modelId (element 28). Either NULL
     // => the candidate join matches nothing, so no specs are produced.
-    let Some(veh_type) = items
-        .iter()
-        .find(|it| it.element_id == 39)
-        .and_then(|it| it.attribute_id.parse::<i32>().ok())
-    else {
-        return;
-    };
-    let Some(model_id) = items
-        .iter()
-        .find(|it| it.element_id == 28)
-        .and_then(|it| it.attribute_id.parse::<i32>().ok())
-    else {
-        return;
-    };
-
-    // STEP 1: candidate (VSpecSchemaPattern id, schema id, tobeqced). A schema
-    // qualifies on make in {wmi's makes}, vehicletype, a model row == model_id,
-    // year (no year rows match any, else exact), tobeqced gate, and having >=1
-    // key pattern. (includeNotPublicilyAvailable is false here, as in W1.)
-    struct Candidate {
-        sp_id: i32,
-        schema_id: i32,
-        tobeqced: bool,
+    let mut elem39: Option<&str> = None;
+    let mut elem28: Option<&str> = None;
+    for it in items.iter() {
+        if elem39.is_none() && it.element_id == 39 {
+            elem39 = Some(&it.attribute_id);
+            if elem28.is_some() {
+                break;
+            }
+        } else if elem28.is_none() && it.element_id == 28 {
+            elem28 = Some(&it.attribute_id);
+            if elem39.is_some() {
+                break;
+            }
+        }
     }
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let veh_type = elem39.and_then(|s| s.parse::<i32>().ok());
+    let vt = veh_type?;
+    let Some(model_id) = elem28.and_then(|s| s.parse::<i32>().ok()) else {
+        return veh_type;
+    };
+    if makeids.is_empty() {
+        return veh_type;
+    }
+
+    // Fused STEP 1 + STEP 2 + STEP 3: match compiled schemas directly without
+    // allocating a candidate vector or repeating archive binary searches.
+    struct Tbl1 {
+        schema_id: i32,
+        sp_id: i32,
+        element_id: i32,
+        attribute_id: u32,
+        changed_on: i64,
+    }
+    let schemas = db.vspecschemas();
+    let mut idx: Option<ItemElementIndex> = None;
+    let mut decoded_nonexempt: Option<ElementSet> = None;
+    let mut tbl1: Vec<Tbl1> = Vec::new();
     for &makeid in makeids {
-        for s in db.vspecschemas_for_make_model(makeid, model_id) {
-            let schema_id = s.id.to_native();
-            if s.vehicletypeid.to_native() != veh_type || s.tobeqced {
+        for &pos_u32 in db.vspecschema_indices_for_make_model(makeid, model_id) {
+            let pos = pos_u32 as usize;
+            let s = &schemas[pos];
+            if s.vehicletypeid.to_native() != vt || s.tobeqced {
                 continue;
             }
-            let years = db.vspecschema_years_for(schema_id);
-            let year_ok = match (years.is_empty(), model_year) {
+            let compiled = db.compiled_vspec_schema(pos);
+            let year_ok = match (compiled.years.is_empty(), model_year) {
                 (true, _) => true,
-                (false, Some(my)) => years.iter().any(|y| y.year.to_native() == my),
+                (false, Some(my)) => compiled.years.contains(&my),
                 (false, None) => false,
             };
-            if !year_ok {
+            if !year_ok || compiled.patterns.is_empty() {
                 continue;
             }
-            for sp in db.vspecschemapatterns_for(schema_id) {
-                if db
-                    .vspecpatterns_for(sp.id.to_native())
-                    .iter()
-                    .any(|p| p.iskey)
-                {
-                    candidates.push(Candidate {
-                        sp_id: sp.id.to_native(),
+            let item_idx = idx.get_or_insert_with(|| ItemElementIndex::build(items));
+            let schema_id = s.id.to_native();
+            for sp in &*compiled.patterns {
+                if !item_idx.matches_all_keys(db, items, sp) {
+                    continue;
+                }
+                let nonexempt = decoded_nonexempt
+                    .get_or_insert_with(|| item_idx.present.without_mask(&SPEC_EXEMPT_MASK));
+                for nk in &*sp.nonkeys {
+                    if nonexempt.contains(&nk.element_id) {
+                        continue;
+                    }
+                    tbl1.push(Tbl1 {
                         schema_id,
-                        tobeqced: s.tobeqced,
+                        sp_id: sp.sp_id,
+                        element_id: nk.element_id,
+                        attribute_id: nk.attribute_id,
+                        changed_on: nk.changed_on,
                     });
                 }
             }
         }
     }
 
-    // STEP 2: key elimination. Keep a candidate iff cntTotal == cntMatch, where
-    // cntTotal sums max(matches,1) over its key patterns (the left-join null-row)
-    // and cntMatch is the count of distinct decoded items any key pattern matched.
-    candidates.retain(|c| {
-        let mut cnt_total = 0usize;
-        let mut matched: IntSet<usize> = IntSet::default();
-        for p in db.vspecpatterns_for(c.sp_id) {
-            if !p.iskey {
-                continue;
-            }
-            // Case-insensitive compare against the raw arena attribute id — no
-            // lowercased copy of it (or of each candidate item) per comparison.
-            let attr = db.s(p.attributeid.to_native());
-            let mut n = 0usize;
-            for (i, it) in items.iter().enumerate() {
-                if it.element_id == p.elementid.to_native()
-                    && it.attribute_id.eq_ignore_ascii_case(attr)
-                {
-                    matched.insert(i);
-                    n += 1;
-                }
-            }
-            cnt_total += n.max(1);
-        }
-        cnt_total == matched.len()
-    });
-    if candidates.is_empty() {
-        return;
-    }
-
-    // STEP 3: non-key attributes for elements not already decoded (exempt set
-    // never blocks). Emit one tbl1 row per surviving non-key pattern.
-    let decoded_nonexempt: ElementSet = items
-        .iter()
-        .map(|it| it.element_id)
-        .filter(|e| !SPEC_EXEMPT.contains(e))
-        .collect();
-    struct Tbl1<'a> {
-        schema_id: i32,
-        sp_id: i32,
-        element_id: i32,
-        attribute_id: Cow<'a, str>,
-        changed_on: i64,
-        tobeqced: bool,
-    }
-    let mut tbl1: Vec<Tbl1> = Vec::new();
-    for c in &candidates {
-        for p in db.vspecpatterns_for(c.sp_id) {
-            if p.iskey || decoded_nonexempt.contains(&p.elementid.to_native()) {
-                continue;
-            }
-            tbl1.push(Tbl1 {
-                schema_id: c.schema_id,
-                sp_id: c.sp_id,
-                element_id: p.elementid.to_native(),
-                attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
-                changed_on: p.changedon_key.to_native(),
-                tobeqced: c.tobeqced,
-            });
-        }
-    }
-
     if tbl1.is_empty() {
-        return;
+        return veh_type;
     }
 
     // STEP 4: dedup to one per element by latest ChangedOn. Ties (rare) break by
@@ -1082,13 +1215,14 @@ fn append_vehicle_specs<'a>(
             vin_schema_id: t.schema_id,
             wmi_id: NULL_I32,
             element_id: t.element_id,
-            attribute_id: t.attribute_id.clone(),
+            attribute_id: Cow::Borrowed(db.s(t.attribute_id)),
             value: Cow::Borrowed("XXX"),
             source: Cow::Borrowed("Vehicle Specs"),
             priority: -100,
-            to_be_qced: t.tobeqced,
+            to_be_qced: false,
         });
     }
+    veh_type
 }
 
 /// The vehicle type (element 39) whose defaults apply, when it parses.
@@ -1335,6 +1469,159 @@ mod tests {
         assert!(result.items.is_empty());
         assert_eq!(result.items.as_ptr(), pointer);
         assert!(result.items.capacity() >= 123);
+    }
+
+    #[test]
+    fn duplicate_key_element_vspec_preserves_cnt_total_semantics() {
+        use crate::tables::{
+            serialize_artifact, VSpecPattern, VSpecSchema, VSpecSchemaModel, VSpecSchemaPattern,
+            VpicData,
+        };
+        let strings = ["", "1", "10", "A", "B", "OUT"];
+        let mut arena_bytes = Vec::new();
+        let mut arena_offsets = vec![0u32];
+        for s in strings {
+            arena_bytes.extend_from_slice(s.as_bytes());
+            arena_offsets.push(arena_bytes.len() as u32);
+        }
+        let data = VpicData {
+            arena_bytes,
+            arena_offsets,
+            wmi: Vec::new(),
+            wmi_vinschema: Vec::new(),
+            vinschema: Vec::new(),
+            pattern: Vec::new(),
+            element: Vec::new(),
+            make_model: Vec::new(),
+            wmi_make: Vec::new(),
+            enginemodel: Vec::new(),
+            enginemodelpattern: Vec::new(),
+            defaultvalue: Vec::new(),
+            vinexception: Vec::new(),
+            conversion: Vec::new(),
+            lookups: Vec::new(),
+            cover: Vec::new(),
+            vspecschema: vec![VSpecSchema {
+                id: 1,
+                makeid: 7,
+                vehicletypeid: 1,
+                tobeqced: false,
+            }],
+            vspecschemapattern: vec![
+                VSpecSchemaPattern {
+                    id: 10,
+                    schemaid: 1,
+                },
+                VSpecSchemaPattern {
+                    id: 20,
+                    schemaid: 1,
+                },
+            ],
+            vspecpattern: vec![
+                // sp 10: two duplicate keys (elem 100 = "A", elem 100 = "A")
+                VSpecPattern {
+                    id: 1,
+                    vspecschemapatternid: 10,
+                    iskey: true,
+                    elementid: 100,
+                    attributeid: 3, // "A"
+                    changedon_key: 1,
+                },
+                VSpecPattern {
+                    id: 2,
+                    vspecschemapatternid: 10,
+                    iskey: true,
+                    elementid: 100,
+                    attributeid: 3, // "A"
+                    changedon_key: 1,
+                },
+                VSpecPattern {
+                    id: 3,
+                    vspecschemapatternid: 10,
+                    iskey: false,
+                    elementid: 120,
+                    attributeid: 5, // "OUT"
+                    changedon_key: 1,
+                },
+                // sp 20: two same-element keys matching disjoint items ("A" and "B")
+                VSpecPattern {
+                    id: 4,
+                    vspecschemapatternid: 20,
+                    iskey: true,
+                    elementid: 100,
+                    attributeid: 3, // "A"
+                    changedon_key: 2,
+                },
+                VSpecPattern {
+                    id: 5,
+                    vspecschemapatternid: 20,
+                    iskey: true,
+                    elementid: 100,
+                    attributeid: 4, // "B"
+                    changedon_key: 2,
+                },
+                VSpecPattern {
+                    id: 6,
+                    vspecschemapatternid: 20,
+                    iskey: false,
+                    elementid: 121,
+                    attributeid: 5, // "OUT"
+                    changedon_key: 2,
+                },
+            ],
+            vspecschemamodel: vec![VSpecSchemaModel {
+                schemaid: 1,
+                modelid: 10,
+            }],
+            vspecschemayear: Vec::new(),
+        };
+        let bytes = serialize_artifact(&data, 0);
+        let db = Db::from_bytes(&bytes).expect("valid synthetic db");
+        let make_item = |element_id: i32, attribute_id: &'static str| DecodingItem {
+            created_on: 0,
+            pattern_id: 0,
+            keys: Cow::Borrowed(""),
+            vin_schema_id: 0,
+            wmi_id: 0,
+            element_id,
+            attribute_id: Cow::Borrowed(attribute_id),
+            value: Cow::Borrowed(""),
+            source: Cow::Borrowed(""),
+            priority: 0,
+            to_be_qced: false,
+        };
+        // Only one "A" and one "B": sp 10 fails (same item hit twice), sp 20 passes.
+        let mut items = vec![
+            make_item(39, "1"),
+            make_item(28, "10"),
+            make_item(100, "a"),
+            make_item(100, "B"),
+        ];
+        assert_eq!(append_vehicle_specs(&db, &mut items, &[7], None), Some(1));
+        let emitted: Vec<i32> = items
+            .iter()
+            .filter(|it| it.source == "Vehicle Specs")
+            .map(|it| it.element_id)
+            .collect();
+        assert_eq!(emitted, vec![121]);
+
+        // Two "A" items: sp 10 still fails under `cntTotal == matched.len()`
+        // because each key matches both items (cntTotal=4, matched=2); sp 20
+        // passes (cntTotal=3, matched=3).
+        let mut items = vec![
+            make_item(39, "1"),
+            make_item(28, "10"),
+            make_item(100, "A"),
+            make_item(100, "a"),
+            make_item(100, "B"),
+        ];
+        assert_eq!(append_vehicle_specs(&db, &mut items, &[7], None), Some(1));
+        let emitted: Vec<i32> = items
+            .iter()
+            .filter(|it| it.source == "Vehicle Specs")
+            .map(|it| it.element_id)
+            .collect();
+        assert_eq!(emitted, vec![121]);
     }
 }
 
