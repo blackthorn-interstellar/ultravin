@@ -107,7 +107,7 @@ pub struct Db {
     /// projected), so projection can place items instead of sorting them.
     output_rank: OnceLock<Box<[u16]>>,
     projection_meta: OnceLock<Box<[Option<ProjectionMeta>]>>,
-    json_elements: OnceLock<Box<[OnceLock<crate::json::ElementJson>]>>,
+    json_elements: OnceLock<Box<[Option<crate::json::ElementJson>]>>,
     correction_text: OnceLock<Box<[OnceLock<CorrectionPage>]>>,
     /// Initialize lookup tables separately: a first error-code lookup should not
     /// allocate an index for every make/model/engine name in the archive.
@@ -642,15 +642,22 @@ impl Db {
         }
     }
 
-    /// Called only for elements admitted by the public projection order.
-    pub(crate) fn element_json(&self, id: i32) -> &crate::json::ElementJson {
-        let slot = self.element_index()[id as usize] as usize;
-        let templates = self.json_elements.get_or_init(|| {
-            (0..self.elements().len())
-                .map(|_| OnceLock::new())
-                .collect()
-        });
-        templates[slot].get_or_init(|| crate::json::ElementJson::new(self, &self.elements()[slot]))
+    /// Dense `element_id -> JSON template` table for all projected elements.
+    /// Hoisted once outside per-VIN encoding loops to avoid per-element
+    /// `OnceLock` acquire barriers and double indirection.
+    #[inline]
+    pub(crate) fn json_elements(&self) -> &[Option<crate::json::ElementJson>] {
+        self.json_elements.get_or_init(|| {
+            let mut out: Vec<Option<crate::json::ElementJson>> =
+                (0..self.element_index().len()).map(|_| None).collect();
+            for element in self.elements() {
+                if crate::public_decode(self, element).is_some() {
+                    let id = element.id.to_native() as usize;
+                    out[id] = Some(crate::json::ElementJson::new(self, element));
+                }
+            }
+            out.into_boxed_slice()
+        })
     }
 
     /// Public output ordering is a property of the database, not the VIN.

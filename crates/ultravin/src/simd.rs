@@ -493,6 +493,15 @@ pub(crate) fn first_non_ascii_scalar(bytes: &[u8]) -> usize {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn first_non_ascii_vec_neon(v: std::arch::aarch64::uint8x16_t) -> usize {
+    use std::arch::aarch64::*;
+    let hi = vcgeq_u8(v, vdupq_n_u8(0x80));
+    let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(hi), 4);
+    (vget_lane_u64(vreinterpret_u64_u8(nibbles), 0).trailing_zeros() >> 2) as usize
+}
+
+#[cfg(target_arch = "aarch64")]
 unsafe fn first_non_ascii_neon(bytes: &[u8]) -> usize {
     use std::arch::aarch64::*;
     let len = bytes.len();
@@ -506,22 +515,22 @@ unsafe fn first_non_ascii_neon(bytes: &[u8]) -> usize {
         let any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
         if vmaxvq_u8(any) >= 0x80 {
             if vmaxvq_u8(v0) >= 0x80 {
-                return i + first_non_ascii_scalar(&bytes[i..i + 16]);
+                return i + first_non_ascii_vec_neon(v0);
             }
             if vmaxvq_u8(v1) >= 0x80 {
-                return i + 16 + first_non_ascii_scalar(&bytes[i + 16..i + 32]);
+                return i + 16 + first_non_ascii_vec_neon(v1);
             }
             if vmaxvq_u8(v2) >= 0x80 {
-                return i + 32 + first_non_ascii_scalar(&bytes[i + 32..i + 48]);
+                return i + 32 + first_non_ascii_vec_neon(v2);
             }
-            return i + 48 + first_non_ascii_scalar(&bytes[i + 48..i + 64]);
+            return i + 48 + first_non_ascii_vec_neon(v3);
         }
         i += 64;
     }
     while i + 16 <= len {
         let v = vld1q_u8(base.add(i));
         if vmaxvq_u8(v) >= 0x80 {
-            return i + first_non_ascii_scalar(&bytes[i..i + 16]);
+            return i + first_non_ascii_vec_neon(v);
         }
         i += 16;
     }
@@ -595,6 +604,12 @@ pub(crate) fn needs_json_escape(bytes: &[u8]) -> bool {
 
 #[inline]
 pub(crate) fn needs_json_escape_scalar(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if (8..16).contains(&len) {
+        let w0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        let w1 = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
+        return needs_escape_word(w0) || needs_escape_word(w1);
+    }
     let (words, tail) = bytes.as_chunks::<8>();
     words
         .iter()
@@ -619,7 +634,7 @@ unsafe fn needs_json_escape_neon(bytes: &[u8]) -> bool {
     };
     let mut acc = check(vld1q_u8(ptr.add(len - 16)));
     let mut i = 0;
-    while i + 16 <= len {
+    while i + 16 < len {
         acc = vorrq_u8(acc, check(vld1q_u8(ptr.add(i))));
         i += 16;
     }
@@ -643,7 +658,7 @@ unsafe fn needs_json_escape_sse2(bytes: &[u8]) -> bool {
     };
     let mut acc = check(_mm_loadu_si128(ptr.add(len - 16).cast()));
     let mut i = 0;
-    while i + 16 <= len {
+    while i + 16 < len {
         acc = _mm_or_si128(acc, check(_mm_loadu_si128(ptr.add(i).cast())));
         i += 16;
     }
@@ -670,6 +685,15 @@ pub(crate) fn is_clean_json_ascii(bytes: &[u8]) -> bool {
 
 #[inline]
 pub(crate) fn is_clean_json_ascii_scalar(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if (8..16).contains(&len) {
+        let w0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        let w1 = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
+        return (w0 & 0x8080_8080_8080_8080) == 0
+            && !needs_escape_word(w0)
+            && (w1 & 0x8080_8080_8080_8080) == 0
+            && !needs_escape_word(w1);
+    }
     let (words, tail) = bytes.as_chunks::<8>();
     !words.iter().any(|w| {
         let word = u64::from_ne_bytes(*w);
@@ -697,7 +721,7 @@ unsafe fn is_clean_json_ascii_neon(bytes: &[u8]) -> bool {
     };
     let mut acc = bad(vld1q_u8(ptr.add(len - 16)));
     let mut i = 0;
-    while i + 16 <= len {
+    while i + 16 < len {
         acc = vorrq_u8(acc, bad(vld1q_u8(ptr.add(i))));
         i += 16;
     }
@@ -722,7 +746,7 @@ unsafe fn is_clean_json_ascii_sse2(bytes: &[u8]) -> bool {
     };
     let mut acc = bad(_mm_loadu_si128(ptr.add(len - 16).cast()));
     let mut i = 0;
-    while i + 16 <= len {
+    while i + 16 < len {
         acc = _mm_or_si128(acc, bad(_mm_loadu_si128(ptr.add(i).cast())));
         i += 16;
     }

@@ -22,19 +22,43 @@ fn value(out: &mut Vec<u8>, value: impl serde::Serialize) {
     serde_json::to_writer(out, &value).expect("decode fields are infallibly serializable");
 }
 
-#[inline]
-fn write_u64(out: &mut Vec<u8>, mut n: u64) {
+const DECIMAL_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline(never)]
+fn write_u64_multi(out: &mut Vec<u8>, mut n: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
-    loop {
+    while n >= 100 {
+        let d = ((n % 100) as usize) * 2;
+        i -= 2;
+        buf[i] = DECIMAL_PAIRS[d];
+        buf[i + 1] = DECIMAL_PAIRS[d + 1];
+        n /= 100;
+    }
+    if n >= 10 {
+        let d = (n as usize) * 2;
+        i -= 2;
+        buf[i] = DECIMAL_PAIRS[d];
+        buf[i + 1] = DECIMAL_PAIRS[d + 1];
+    } else {
         i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        buf[i] = b'0' + n as u8;
     }
     out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn write_u64(out: &mut Vec<u8>, n: u64) {
+    if n < 10 {
+        out.push(b'0' + n as u8);
+    } else {
+        write_u64_multi(out, n);
+    }
 }
 
 #[inline]
@@ -187,13 +211,16 @@ fn write_header(result: &DecodeResult<'_>, out: &mut Vec<u8>) {
 /// Append `result` to `out` as the JSON object `serde_json` writes for it.
 /// `db` is the database that decoded it.
 pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
+    let templates = db.json_elements();
     write_header(result, out);
     out.extend_from_slice(b",\"elements\":[");
     for (n, it) in result.elements.iter().enumerate() {
         if n != 0 {
             out.push(b',');
         }
-        let template = db.element_json(it.element_id);
+        let template = templates[it.element_id as usize]
+            .as_ref()
+            .expect("projected element has JSON template");
         let null_provenance = it.pattern_id.is_none()
             && it.vin_schema_id.is_none()
             && it.wmi_id.is_none()
@@ -238,14 +265,20 @@ pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>)
     out.extend_from_slice(b"]}");
 }
 
+#[cold]
+#[inline(never)]
+fn encode_flat_fallback(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
+    serde_json::to_writer(out, &db.flatten(result)).expect("FlatResult is infallibly serializable");
+}
+
 /// Append `result` to `out` in the [`FlatResult`](crate::FlatResult) JSON shape
 /// without allocating intermediate `FlatResult` strings or running `serde_json`.
 pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
     if !db.unique_public_variables() {
-        serde_json::to_writer(out, &db.flatten(result))
-            .expect("FlatResult is infallibly serializable");
+        encode_flat_fallback(db, result, out);
         return;
     }
+    let templates = db.json_elements();
     let elements = &result.elements[..];
     out.reserve(elements.len() * 48 + 256);
     write_header(result, out);
@@ -259,7 +292,9 @@ pub(crate) fn encode_flat_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec
             out.push(b',');
         }
         first_attr = false;
-        let template = db.element_json(id);
+        let template = templates[id as usize]
+            .as_ref()
+            .expect("projected element has JSON template");
         if crate::tables::is_exempt(id) {
             out.extend_from_slice(&template.flat_key);
             out.push(b'[');
@@ -405,7 +440,7 @@ impl RowEntry {
             }
             Some(vin) => {
                 let prefix = vin.prefixed();
-                std::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
+                crate::simd::copy_short_nonoverlapping(prefix.as_ptr(), dst, prefix.len());
                 let cur = dst.add(prefix.len());
                 let tail = &text[self.rest..self.end];
                 std::ptr::copy_nonoverlapping(tail.as_ptr(), cur, tail.len());
@@ -419,7 +454,7 @@ impl RowEntry {
 
 /// `{"vin":` followed by a JSON-quoted `vin`, stored inline for ordinary ASCII lengths.
 enum Vin {
-    Short(u8, [u8; 36]),
+    Short(u8, [std::mem::MaybeUninit<u8>; 36]),
     Long(Box<[u8]>),
 }
 
@@ -427,11 +462,15 @@ impl Vin {
     fn new(vin: &str) -> Self {
         let bytes = vin.as_bytes();
         if bytes.len() <= 27 && crate::simd::is_clean_json_ascii(bytes) {
-            let mut short = [0u8; 36];
-            short[..7].copy_from_slice(VIN_KEY);
-            short[7] = b'"';
-            short[8..8 + bytes.len()].copy_from_slice(bytes);
-            short[8 + bytes.len()] = b'"';
+            let mut short = [std::mem::MaybeUninit::<u8>::uninit(); 36];
+            // SAFETY: `VIN_KEY.len() == 7`, `bytes.len() <= 27`, so `8 + bytes.len() + 1 <= 36`.
+            unsafe {
+                let dst = short.as_mut_ptr().cast::<u8>();
+                std::ptr::copy_nonoverlapping(VIN_KEY.as_ptr(), dst, 7);
+                *dst.add(7) = b'"';
+                crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), dst.add(8), bytes.len());
+                *dst.add(8 + bytes.len()) = b'"';
+            }
             return Self::Short((bytes.len() + 9) as u8, short);
         }
         let mut prefixed = Vec::with_capacity(VIN_KEY.len() + bytes.len() + 2);
@@ -443,7 +482,10 @@ impl Vin {
     #[inline]
     fn prefixed(&self) -> &[u8] {
         match self {
-            Self::Short(len, bytes) => &bytes[..usize::from(*len)],
+            // SAFETY: `Vin::new` initializes the first `*len` bytes of `bytes`.
+            Self::Short(len, bytes) => unsafe {
+                std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), usize::from(*len))
+            },
             Self::Long(bytes) => bytes,
         }
     }
@@ -894,21 +936,33 @@ fn utf8_to_latin1_parallel(text: &str) -> Vec<u8> {
 }
 
 fn transcode_latin1_slice(bytes: &[u8], out: &mut Vec<u8>) {
-    let mut i = 0;
-    let mut run_start = 0;
-    while i < bytes.len() {
-        i += crate::simd::first_non_ascii(&bytes[i..]);
-        if i > run_start {
-            out.extend_from_slice(&bytes[run_start..i]);
+    // Each Latin-1 output byte is produced from 1 ASCII byte or 2 UTF-8 bytes,
+    // so `bytes.len()` is an exact upper bound on output bytes written.
+    out.reserve(bytes.len());
+    let base_len = out.len();
+    let mut written = 0usize;
+    let mut i = 0usize;
+    // SAFETY: `out.reserve(bytes.len())` guarantees `bytes.len()` writable bytes
+    // past `base_len`, and every step advances `i` by at least `written`.
+    unsafe {
+        let dst = out.as_mut_ptr().add(base_len);
+        while i < bytes.len() {
+            let run = crate::simd::first_non_ascii(&bytes[i..]);
+            if run > 0 {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(i), dst.add(written), run);
+                written += run;
+                i += run;
+            }
+            if i < bytes.len() {
+                let b0 = bytes[i];
+                let b1 = bytes[i + 1];
+                debug_assert!(b0 == 0xC2 || b0 == 0xC3);
+                *dst.add(written) = ((b0 & 0x03) << 6) | (b1 & 0x3F);
+                written += 1;
+                i += 2;
+            }
         }
-        if i < bytes.len() {
-            let b0 = bytes[i];
-            let b1 = bytes[i + 1];
-            debug_assert!(b0 == 0xC2 || b0 == 0xC3);
-            out.push(((b0 & 0x03) << 6) | (b1 & 0x3F));
-            i += 2;
-            run_start = i;
-        }
+        out.set_len(base_len + written);
     }
 }
 
