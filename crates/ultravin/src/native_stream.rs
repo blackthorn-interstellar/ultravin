@@ -431,15 +431,12 @@ fn clear_slot<T>(slot: &mut Slot<'_, T>, len: usize) {
 /// Empty each row but keep its buffers. A row sharing a result-table
 /// entry's elements keeps that result too: a hit on the same entry then
 /// rewrites only `vin`, and any other decode resets every field itself.
-/// Rows from `base` on, which only a long batch fills, keep their small
-/// text buffers but no element list, owned or shared, so a slot holds no
-/// more element lists than it would without long batches.
+/// Rows from `base` on, which only a long batch fills, drop owned element
+/// buffers so long batches do not retain unbounded unique allocations, while
+/// keeping shared entry handles alive so repeated vehicles stay uncopied.
 fn prepare_slot_reuse<T>(slot: &mut Slot<'_, T>, len: usize, base: usize) {
     for (row, result) in slot.results[..len].iter_mut().enumerate() {
         let Some(result) = result else { continue };
-        if row >= base {
-            result.elements = crate::Elements::default();
-        }
         result.vin.clear();
         if result.vin.capacity() > MAX_RETAINED_VIN_BYTES {
             result.vin = String::new();
@@ -447,10 +444,19 @@ fn prepare_slot_reuse<T>(slot: &mut Slot<'_, T>, len: usize, base: usize) {
         if result.elements.is_shared() {
             continue;
         }
+        if row >= base {
+            result.elements = crate::Elements::default();
+        }
         result.wmi.clear();
         result.descriptor.clear();
-        result.error_codes = Vec::new();
-        result.corrected_vin = String::new();
+        result.error_codes.clear();
+        if result.error_codes.capacity() > 16 {
+            result.error_codes = Vec::new();
+        }
+        result.corrected_vin.clear();
+        if result.corrected_vin.capacity() > MAX_RETAINED_VIN_BYTES {
+            result.corrected_vin = String::new();
+        }
         let elements = result.elements.to_mut();
         crate::clear_elements(elements);
         if elements.capacity() > crate::MAX_RETAINED_ELEMENTS {
