@@ -1032,6 +1032,10 @@ struct Repeats {
     /// For each row, the first row with its key: itself when it has no key
     /// or is that first row.
     first: Vec<u32>,
+    /// Indices of all rows where `first[row] == row`, in ascending order.
+    firsts: Vec<u32>,
+    /// Pre-populated decoded slot index for `firsts` rows; `u32::MAX` for repeats.
+    slot: Vec<u32>,
 }
 
 impl Repeats {
@@ -1058,11 +1062,8 @@ impl Repeats {
             return None;
         }
         let repeats = Self::group(vins, years);
-        let distinct = (0..n)
-            .filter(|&row| repeats.first[row] as usize == row)
-            .count();
         // Copying a row's columns costs about a tenth of decoding it.
-        (distinct * 10 < n * 9).then_some(repeats)
+        (repeats.firsts.len() * 10 < n * 9).then_some(repeats)
     }
 
     /// Group every row of the batch.
@@ -1079,41 +1080,58 @@ impl Repeats {
                 })
                 .collect()
         });
-        let mut firsts: HashMap<_, u32, crate::hash::FxBuildHasher> =
+        let mut firsts_map: HashMap<_, u32, crate::hash::FxBuildHasher> =
             HashMap::with_capacity_and_hasher(vins.len() / 8, Default::default());
+        let mut first = Vec::with_capacity(vins.len());
+        let mut firsts = Vec::with_capacity(vins.len() / 4);
+        let mut slot = Vec::with_capacity(vins.len());
         // Neighbours often share a key: only a new one is looked up.
         let mut last = None;
-        let first = keys
-            .iter()
-            .enumerate()
-            .map(|(row, key)| {
-                let row = row as u32;
-                let Some(key) = key else {
-                    return row;
-                };
-                match last {
-                    Some((k, first)) if k == *key => first,
-                    _ => {
-                        let first = *firsts.entry(*key).or_insert(row);
-                        last = Some((*key, first));
-                        first
-                    }
+        for (row_idx, key) in keys.iter().enumerate() {
+            let row = row_idx as u32;
+            let Some(key) = key else {
+                let at = firsts.len() as u32;
+                firsts.push(row);
+                first.push(row);
+                slot.push(at);
+                continue;
+            };
+            let first_row = match last {
+                Some((k, f)) if k == *key => f,
+                _ => {
+                    let f = *firsts_map.entry(*key).or_insert(row);
+                    last = Some((*key, f));
+                    f
                 }
-            })
-            .collect();
-        Repeats { first }
+            };
+            first.push(first_row);
+            if first_row == row {
+                let at = firsts.len() as u32;
+                firsts.push(row);
+                slot.push(at);
+            } else {
+                slot.push(u32::MAX);
+            }
+        }
+        Repeats {
+            first,
+            firsts,
+            slot,
+        }
     }
 
     /// Decode the first row of every group, then every other row of a group
     /// whose first row was not clean, and gather each row's columns.
     fn decode(
-        &self,
+        mut self,
         vins: &[&str],
         years: Option<&[Option<i32>]>,
         metas: &[IdMeta],
         now_micros: i64,
         dictionary: bool,
     ) -> Result<Decoded, ArrowError> {
+        use rayon::prelude::*;
+        let n = self.first.len();
         let pick = |rows: &[u32]| {
             let vins: Vec<&str> = rows.iter().map(|&r| vins[r as usize]).collect();
             let years: Option<Vec<Option<i32>>> = years.map(|_| {
@@ -1123,10 +1141,7 @@ impl Repeats {
             });
             (vins, years)
         };
-        let firsts: Vec<u32> = (0..self.first.len() as u32)
-            .filter(|&row| self.first[row as usize] == row)
-            .collect();
-        let (first_vins, first_years) = pick(&firsts);
+        let (first_vins, first_years) = pick(&self.firsts);
         let ((mut model_year, mut columns), clean) = decode_rows(
             &first_vins,
             first_years.as_deref(),
@@ -1134,15 +1149,10 @@ impl Repeats {
             now_micros,
             false,
         )?;
-        // Where each row's columns are: an index into the decoded rows.
-        let mut slot = vec![u32::MAX; self.first.len()];
-        for (at, &row) in firsts.iter().enumerate() {
-            slot[row as usize] = at as u32;
-        }
-        let rest: Vec<u32> = (0..self.first.len() as u32)
+        let rest: Vec<u32> = (0..n as u32)
             .filter(|&row| {
                 let first = self.first[row as usize];
-                first != row && !clean[slot[first as usize] as usize]
+                first != row && !clean[self.slot[first as usize] as usize]
             })
             .collect();
         if !rest.is_empty() {
@@ -1150,25 +1160,64 @@ impl Repeats {
             let ((rest_year, rest_columns), _) =
                 decode_rows(&rest_vins, rest_years.as_deref(), metas, now_micros, false)?;
             for (at, &row) in rest.iter().enumerate() {
-                slot[row as usize] = (firsts.len() + at) as u32;
+                self.slot[row as usize] = (self.firsts.len() + at) as u32;
             }
             model_year.extend(rest_year);
-            columns = columns
-                .iter()
-                .zip(&rest_columns)
-                .map(|(a, b)| concat(&[a.as_ref(), b.as_ref()]))
-                .collect::<Result<_, _>>()
-                .map_err(|e| ArrowError::Io(format!("assembling decoded columns: {e}")))?;
+            columns = crate::install_batch_work(|| {
+                columns
+                    .into_par_iter()
+                    .zip(rest_columns.into_par_iter())
+                    .map(|(a, b)| {
+                        if a.null_count() == a.len() && b.null_count() == b.len() {
+                            Ok(arrow_array::new_null_array(
+                                a.data_type(),
+                                a.len() + b.len(),
+                            ))
+                        } else {
+                            concat(&[a.as_ref(), b.as_ref()])
+                        }
+                    })
+                    .collect::<Result<_, _>>()
+            })
+            .map_err(|e| ArrowError::Io(format!("assembling decoded columns: {e}")))?;
         }
-        for (row, &first) in self.first.iter().enumerate() {
-            if slot[row] == u32::MAX {
-                slot[row] = slot[first as usize];
+        let distinct = columns.first().map_or(0, |c| c.len());
+        let mut out_model_year = Vec::with_capacity(n);
+        let mut runs: Vec<(u32, u32)> = Vec::with_capacity(distinct.min(n));
+        let mut cur = u32::MAX;
+        let mut run_len = 0u32;
+        for row in 0..n {
+            let mut s = self.slot[row];
+            if s == u32::MAX {
+                let first = self.first[row];
+                s = self.slot[first as usize];
+            }
+            assert!(
+                (s as usize) < distinct,
+                "run index {s} out of bounds for {distinct} distinct rows"
+            );
+            out_model_year.push(model_year[s as usize]);
+            if s == cur {
+                run_len += 1;
+            } else {
+                if run_len != 0 {
+                    runs.push((cur, run_len));
+                }
+                cur = s;
+                run_len = 1;
             }
         }
-        let model_year = slot.iter().map(|&s| model_year[s as usize]).collect();
+        if run_len != 0 {
+            runs.push((cur, run_len));
+        }
         Ok((
-            model_year,
-            Runs::of(&slot, columns.first().map_or(0, |c| c.len())).gather(&columns, dictionary),
+            out_model_year,
+            Runs {
+                runs,
+                rows: n,
+                distinct,
+            }
+            .gather(&columns, dictionary),
         ))
     }
 }
@@ -1184,37 +1233,6 @@ struct Runs {
 }
 
 impl Runs {
-    fn of(slot: &[u32], distinct: usize) -> Self {
-        let mut runs: Vec<(u32, u32)> = Vec::with_capacity(distinct.min(slot.len()));
-        if let Some((&first, rest)) = slot.split_first() {
-            assert!(
-                (first as usize) < distinct,
-                "run index {first} out of bounds for {distinct} distinct rows"
-            );
-            let mut cur = first;
-            let mut n = 1u32;
-            for &s in rest {
-                assert!(
-                    (s as usize) < distinct,
-                    "run index {s} out of bounds for {distinct} distinct rows"
-                );
-                if s == cur {
-                    n += 1;
-                } else {
-                    runs.push((cur, n));
-                    cur = s;
-                    n = 1;
-                }
-            }
-            runs.push((cur, n));
-        }
-        Self {
-            runs,
-            rows: slot.len(),
-            distinct,
-        }
-    }
-
     /// Every column's rows, in output order. All-null columns share one set of
     /// zero buffers (skipping allocation and run iteration for ~two thirds of a
     /// wide schema). Active columns allocate buffers here and fill them on the
@@ -1307,9 +1325,29 @@ impl Runs {
             active.push((ci, self.space(column, &counts, dictionary)));
         }
         if !active.is_empty() {
-            // Schedule widest string columns first so heavy columns never sit
-            // at the tail of the parallel barrier.
+            // Sort descending by work bytes and snake-stripe into contiguous
+            // buckets so Rayon's binary split balances heavy string columns
+            // evenly across workers instead of packing them into the left half.
             active.sort_unstable_by_key(|(_, space)| std::cmp::Reverse(space.work_bytes()));
+            let buckets = crate::install_batch_work(rayon::current_num_threads)
+                .clamp(1, 16)
+                .min(active.len());
+            if buckets > 1 {
+                let mut striped: Vec<Vec<(usize, Space)>> = (0..buckets)
+                    .map(|_| Vec::with_capacity(active.len().div_ceil(buckets)))
+                    .collect();
+                for (rank, item) in active.into_iter().enumerate() {
+                    let stripe = rank / buckets;
+                    let col = rank % buckets;
+                    let b = if stripe % 2 == 0 {
+                        col
+                    } else {
+                        buckets - 1 - col
+                    };
+                    striped[b].push(item);
+                }
+                active = striped.into_iter().flatten().collect();
+            }
             let filled: Vec<(usize, ArrayRef)> = crate::install_batch_work(|| {
                 active
                     .into_par_iter()
@@ -3367,6 +3405,7 @@ mod tests {
                 let ((model_year, columns), clean) =
                     decode_rows(vins, years, &metas, NOW, false).expect("direct");
                 let repeats = Repeats::group(vins, years);
+                let first_rows = repeats.first.clone();
                 let (reused_year, reused) = repeats
                     .decode(vins, years, &metas, NOW, false)
                     .expect("reused");
@@ -3375,7 +3414,7 @@ mod tests {
                 for ((got, want), meta) in reused.iter().zip(&columns).zip(&metas) {
                     assert_eq!(got, want, "column {} of rows {range:?}", meta.name);
                 }
-                for (row, &first) in repeats.first.iter().enumerate() {
+                for (row, &first) in first_rows.iter().enumerate() {
                     if first as usize != row {
                         copied |= clean[first as usize];
                         decoded |= !clean[first as usize];
