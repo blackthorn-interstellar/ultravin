@@ -2122,7 +2122,9 @@ fn fused_gather_strings(
     let mut values = Vec::<u8>::with_capacity(total_bytes);
     let mut offsets = Vec::<i32>::with_capacity(total_rows + 1);
     offsets.push(0);
-    let pow2_256 = chunk_rows == 256;
+    let is_pow2 = chunk_rows.is_power_of_two();
+    let shift = chunk_rows.trailing_zeros();
+    let mask = chunk_rows.saturating_sub(1);
     if !any_nulls {
         let slices: Vec<(&[u8], &[i32])> = col_chunks
             .iter()
@@ -2139,8 +2141,8 @@ fn fused_gather_strings(
             let mut v_pos = 0usize;
             for (orig_idx, &pos) in inv.iter().enumerate() {
                 let pos = pos as usize;
-                let (ci, local) = if pow2_256 {
-                    (pos >> 8, pos & 255)
+                let (ci, local) = if is_pow2 {
+                    (pos >> shift, pos & mask)
                 } else {
                     (pos / chunk_rows, pos % chunk_rows)
                 };
@@ -2192,8 +2194,8 @@ fn fused_gather_strings(
         let mut v_pos = 0usize;
         for (orig_idx, &pos) in inv.iter().enumerate() {
             let pos = pos as usize;
-            let (ci, local) = if pow2_256 {
-                (pos >> 8, pos & 255)
+            let (ci, local) = if is_pow2 {
+                (pos >> shift, pos & mask)
             } else {
                 (pos / chunk_rows, pos % chunk_rows)
             };

@@ -301,7 +301,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
     // costs 210 MiB at 65,536 x 140 cells.
     crate::install_batch_work(|| {
         let workers = rayon::current_num_threads().max(1);
-        let chunk_rows = inputs.len().div_ceil(workers * 4).clamp(32, 256);
+        let chunk_rows = inputs.len().div_ceil(workers * 4).clamp(32, 1024);
         inputs
             .par_chunks(chunk_rows)
             .enumerate()
