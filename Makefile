@@ -50,6 +50,18 @@ build-wheel:  ## Build a release wheel into target/wheels/ (local dry-run of the
 	@uv run -- maturin build --release --locked --out target/wheels
 	@echo -e "✅ wheel(s) in target/wheels/ ✨ 🍰 ✨"
 
+build-wheel-pgo:  ## Build a PGO-optimized release wheel for the host triple into target/wheels/.
+	@set -euo pipefail; \
+	host=$$(rustc -vV | sed -n 's/^host: //p'); \
+	pgo_dir=$$(python3 -c 'from pathlib import Path; print((Path.cwd() / ".pgo").as_posix())'); \
+	rm -rf .pgo pgo-dist target/wheels; \
+	mkdir -p .pgo/raw target/wheels; \
+	RUSTFLAGS="-Cprofile-generate=$$pgo_dir/raw" uv run -- maturin build --release --locked --target "$$host" --out pgo-dist; \
+	python3 scripts/pgo_train.py pgo-dist/*.whl --out .pgo/merged.profdata; \
+	RUSTFLAGS="-Cprofile-use=$$pgo_dir/merged.profdata" uv run -- maturin build --release --locked --target "$$host" --out target/wheels; \
+	rm -rf .pgo pgo-dist
+	@echo -e "✅ PGO wheel(s) in target/wheels/ ✨ 🍰 ✨"
+
 wheel-smoke: build-wheel  ## Build a wheel then prove the installed artifact really decodes.
 	@python3 scripts/wheel_smoke.py target/wheels/*.whl
 

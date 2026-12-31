@@ -18,6 +18,8 @@ htmlcov/
 # Packaging output / downloaded dumps
 dist/
 downloads/
+.pgo/
+pgo-dist/
 
 # Editors and OS
 .idea
