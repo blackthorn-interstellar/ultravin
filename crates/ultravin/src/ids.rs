@@ -372,6 +372,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                             }
                         }
                         workspace.put_items(r.items);
+                        workspace.put_str_bufs(r.vin, r.wmi, r.descriptor);
                     }
                     for column in &mut columns {
                         column.finish_rows(vins.len());

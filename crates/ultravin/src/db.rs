@@ -164,10 +164,10 @@ pub struct Db {
     make_texts: OnceLock<Option<MakeTexts>>,
     /// Elements some conversion reads: most items have none to look up.
     conversion_sources: OnceLock<crate::hash::ElementSet>,
-    /// Direct-mapped lock-free memo of `(conv_id, formula_id, value)` ->
+    /// 4-way set-associative lock-free memo of `(conv_id, formula_id, value)` ->
     /// `(result, source)` so recurring displacement conversions avoid decimal
-    /// arithmetic and heap allocations.
-    conversion_cache: OnceLock<Box<[OnceLock<ConversionCacheEntry>]>>,
+    /// arithmetic and heap allocations without permanent direct-mapped collisions.
+    conversion_cache: OnceLock<Box<[ConversionCacheSet]>>,
     /// Per WMI string (slot = its first row), the deepest VIN position any of
     /// its pattern keys constrains, filled on first use via `OnceLock` so
     /// concurrent workers share one computation instead of racing on the same
@@ -237,7 +237,10 @@ pub(crate) struct CompiledVSpecSchema {
     pub patterns: Box<[CompiledVSpecPattern]>,
 }
 
-const CONVERSION_CACHE_SLOTS: usize = 2048;
+const CONVERSION_CACHE_SETS: usize = 2048;
+const CONVERSION_CACHE_WAYS: usize = 4;
+
+type ConversionCacheSet = [OnceLock<Box<ConversionCacheEntry>>; CONVERSION_CACHE_WAYS];
 
 struct ConversionCacheEntry {
     conv_id: i32,
@@ -1222,27 +1225,33 @@ impl Db {
         h.write_i32(conv_id);
         h.write_u32(formula_id);
         h.write(value.as_bytes());
-        let idx = h.finish() as usize & (CONVERSION_CACHE_SLOTS - 1);
-        let slots = self.conversion_cache.get_or_init(|| {
-            (0..CONVERSION_CACHE_SLOTS)
-                .map(|_| OnceLock::new())
+        let idx = h.finish() as usize & (CONVERSION_CACHE_SETS - 1);
+        let sets = self.conversion_cache.get_or_init(|| {
+            std::iter::repeat_with(|| std::array::from_fn(|_| OnceLock::new()))
+                .take(CONVERSION_CACHE_SETS)
                 .collect()
         });
-        let slot = &slots[idx];
-        if let Some(e) = slot.get() {
-            if e.conv_id == conv_id && e.formula_id == formula_id && e.value.as_ref() == value {
-                return (Cow::Borrowed(&e.result), Cow::Borrowed(&e.source));
+        let set = &sets[idx];
+        let can_insert = value.len() <= 64;
+        for way in set {
+            if let Some(e) = way.get() {
+                if e.conv_id == conv_id && e.formula_id == formula_id && e.value.as_ref() == value {
+                    return (Cow::Borrowed(&e.result), Cow::Borrowed(&e.source));
+                }
+                continue;
             }
-        } else if value.len() <= 64 {
-            let e = slot.get_or_init(|| {
+            if !can_insert {
+                break;
+            }
+            let e = way.get_or_init(|| {
                 let formula = self.s(formula_id);
-                ConversionCacheEntry {
+                Box::new(ConversionCacheEntry {
                     conv_id,
                     formula_id,
                     value: value.into(),
                     result: crate::conversion::eval(formula, value).into(),
                     source: crate::conversion::format_source(conv_id, formula, value).into(),
-                }
+                })
             });
             if e.conv_id == conv_id && e.formula_id == formula_id && e.value.as_ref() == value {
                 return (Cow::Borrowed(&e.result), Cow::Borrowed(&e.source));

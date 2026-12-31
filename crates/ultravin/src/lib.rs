@@ -1961,6 +1961,9 @@ pub(crate) struct DecodeWorkspace<'a> {
     /// Emptied element lists: a cache hit leaves its row's list here, and a
     /// decode into a row whose list is shared takes one.
     spare_elements: Vec<Vec<DecodedElement<'a>>>,
+    vin_buf: String,
+    wmi_buf: String,
+    descriptor_buf: String,
 }
 
 impl Default for DecodeWorkspace<'_> {
@@ -1971,6 +1974,9 @@ impl Default for DecodeWorkspace<'_> {
             passes: Vec::new(),
             results: result_cache::Worker::default(),
             spare_elements: Vec::new(),
+            vin_buf: String::new(),
+            wmi_buf: String::new(),
+            descriptor_buf: String::new(),
         }
     }
 }
@@ -2028,6 +2034,27 @@ impl<'a> DecodeWorkspace<'a> {
         passes.clear();
         if passes.capacity() <= MAX_RETAINED_PASSES {
             self.passes = passes;
+        }
+    }
+
+    fn take_str_bufs(&mut self) -> (String, String, String) {
+        (
+            std::mem::take(&mut self.vin_buf),
+            std::mem::take(&mut self.wmi_buf),
+            std::mem::take(&mut self.descriptor_buf),
+        )
+    }
+
+    pub(crate) fn put_str_bufs(&mut self, vin: String, wmi: String, descriptor: String) {
+        const MAX_CAP: usize = 64;
+        if vin.capacity() <= MAX_CAP {
+            self.vin_buf = vin;
+        }
+        if wmi.capacity() <= MAX_CAP {
+            self.wmi_buf = wmi;
+        }
+        if descriptor.capacity() <= MAX_CAP {
+            self.descriptor_buf = descriptor;
         }
     }
 }
@@ -2449,6 +2476,7 @@ pub(crate) fn decode_items_with_workspace<'a>(
     caller_year: Option<i32>,
     workspace: &mut DecodeWorkspace<'a>,
 ) -> RawResult<'a> {
+    let (vin, wmi, descriptor) = workspace.take_str_bufs();
     decode_items_with_pruning_and_buffers_workspace(
         db,
         input,
@@ -2456,9 +2484,9 @@ pub(crate) fn decode_items_with_workspace<'a>(
         current_year,
         caller_year,
         true,
-        String::new(),
-        String::new(),
-        String::new(),
+        vin,
+        wmi,
+        descriptor,
         workspace,
     )
 }
@@ -3093,13 +3121,20 @@ fn projected_item<'a>(
     meta: &'a db::ProjectionMeta,
     it: &mut decode::DecodingItem<'a>,
 ) -> DecodedElement<'a> {
+    let value = std::mem::take(&mut it.value);
+    let mut attribute_id = std::mem::take(&mut it.attribute_id);
+    // Owned correction rows defer cloning `value` into `attribute_id` until
+    // full projection needs it (see `append_correction`).
+    if attribute_id.is_empty() && !value.is_empty() && it.source == "Corrections" {
+        attribute_id = value.clone();
+    }
     DecodedElement {
         group_name: &meta.group_name,
         variable: &meta.variable,
         // `resolve_xxx` already scrubbed it.
-        value: std::mem::take(&mut it.value),
+        value,
         element_id: it.element_id,
-        attribute_id: std::mem::take(&mut it.attribute_id),
+        attribute_id,
         code: &meta.code,
         data_type: &meta.data_type,
         decode: &meta.decode,
@@ -3251,10 +3286,13 @@ fn append_correction<'a>(
     value: impl Into<std::borrow::Cow<'a, str>>,
 ) {
     let value = value.into();
-    let attribute_id = if value.is_empty() {
-        std::borrow::Cow::Borrowed("")
-    } else {
-        value.clone()
+    // Defer cloning owned correction text into `attribute_id` until full
+    // projection (`projected_item`); flat/arrow/json-flat/discard paths never
+    // read `attribute_id` on correction rows unless `value == "XXX"`.
+    let attribute_id = match &value {
+        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(*s),
+        std::borrow::Cow::Owned(s) if simd::eq_bytes_3(s, b"XXX") => value.clone(),
+        std::borrow::Cow::Owned(_) => std::borrow::Cow::Borrowed(""),
     };
     items.push(decode::DecodingItem {
         created_on: tables::NULL_I64,

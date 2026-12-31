@@ -693,7 +693,7 @@ impl CorrectedChars {
 
 /// Output of the `spvindecode_errorcode` helper.
 struct ErrorCodeOut {
-    codes: Vec<i32>,
+    codes: ErrorCodes,
     corrected_vin: String,
     error_bytes: String,
     /// `None` mirrors the SQL OUT param left NULL (no unused positions); bit
@@ -746,7 +746,7 @@ fn errorcode<'a>(
         let vc = vin_chars_opt.insert(VinChars::new(vin));
         vc.as_slice().len() as i32
     };
-    let mut codes: Vec<i32> = Vec::new();
+    let mut codes = ErrorCodes::default();
     let mut corrected_vin = String::new();
     let mut error_bytes = String::new();
     let mut unused_positions: Option<u8> = None;
@@ -759,7 +759,7 @@ fn errorcode<'a>(
     if wmi_len < 3 {
         // 2026_09: spvindecode_errorcode appends code 6 and returns, skipping
         // the charset scan and the unused-position walk.
-        codes.push(6);
+        codes.insert(6);
         return ErrorCodeOut {
             codes,
             corrected_vin,
@@ -837,7 +837,7 @@ fn errorcode<'a>(
             if last_replacements.chars().count() == 1 {
                 // E4(a): single candidate -> auto-correct (code 2).
                 corrected_vin = build_replace(vb, last_error_pos, last_replacements);
-                codes.push(2);
+                codes.insert(2);
                 error_bytes = replacements;
             } else {
                 // E4(b): check digit disambiguates among the candidates.
@@ -855,17 +855,17 @@ fn errorcode<'a>(
                     }
                 }
                 if good == 1 {
-                    codes.push(3);
+                    codes.insert(3);
                     corrected_vin = corrected1;
                     push_replacement(&mut error_bytes, last_error_pos, &new_repl);
                 } else {
-                    codes.push(4);
+                    codes.insert(4);
                     corrected_vin = compose_corrected();
                     push_replacement(&mut error_bytes, last_error_pos, last_replacements);
                 }
             }
         } else {
-            codes.push(5);
+            codes.insert(5);
             corrected_vin = compose_corrected();
             error_bytes = replacements;
         }
@@ -892,7 +892,7 @@ fn errorcode<'a>(
         .filter(|&(_, &i)| i <= ubound && !used[(i - 4) as usize])
         .fold(0u8, |mask, (k, _)| mask | 1 << k);
     if unused != 0 {
-        codes.push(14);
+        codes.insert(14);
         unused_positions = Some(unused);
     }
 
@@ -1500,9 +1500,7 @@ pub(crate) fn compute_errors_with_context(
             .filter(|it| !it.keys.is_empty() && pattern_source(it.source.as_ref()))
             .map(|it| it.keys.as_ref());
         let ec = errorcode(db, vin, var_wmi, model_year, matched_keys);
-        for c in ec.codes {
-            raw.insert(c);
-        }
+        raw.0 |= ec.codes.0;
         corrected_vin = ec.corrected_vin;
         error_bytes = ec.error_bytes;
         unused_positions = ec.unused_positions;

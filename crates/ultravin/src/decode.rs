@@ -840,7 +840,7 @@ fn append_formula_patterns<'a>(
                 wmi_id: NULL_I32,
                 element_id: p.elementid.to_native(),
                 attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
-                value: Cow::Owned(formula_value(var_keys, keys)),
+                value: formula_value(var_keys, keys),
                 source: Cow::Borrowed("Formula Pattern"),
                 priority: 100,
                 to_be_qced: false,
@@ -849,23 +849,53 @@ fn append_formula_patterns<'a>(
     }
 }
 
+const ASCII_1: [u8; 128] = {
+    let mut table = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        table[i] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+const DECIMAL_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 /// `SUBSTRING(var_keys, STRPOS(keys,'#'), last_hash - first_hash + 1)` — the
 /// slice of `var_keys` covering the pattern's first-to-last `#` (1-based, port
 /// of the L163 STRPOS/REVERSE expression).
-fn formula_value(var_keys: &str, keys: &str) -> String {
+fn formula_value(var_keys: &str, keys: &str) -> Cow<'static, str> {
     let kb = keys.as_bytes();
     let (Some(first), Some(last)) = (
         kb.iter().position(|&c| c == b'#'),
         kb.iter().rposition(|&c| c == b'#'),
     ) else {
-        return String::new();
+        return Cow::Borrowed("");
     };
     let vb = var_keys.as_bytes();
     if first >= vb.len() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let end = (last + 1).min(vb.len());
-    String::from_utf8_lossy(&vb[first..end]).into_owned()
+    let slice = &vb[first..end];
+    if slice.len() == 1 && slice[0] < 128 {
+        let i = usize::from(slice[0]);
+        // SAFETY: ASCII_1[i] == i < 128 is valid 1-byte UTF-8.
+        return Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&ASCII_1[i..i + 1]) });
+    }
+    if slice.len() == 2 && slice[0].is_ascii_digit() && slice[1].is_ascii_digit() {
+        let idx = (usize::from(slice[0] - b'0') * 10 + usize::from(slice[1] - b'0')) * 2;
+        // SAFETY: DECIMAL_PAIRS contains only ASCII digits.
+        return Cow::Borrowed(unsafe {
+            std::str::from_utf8_unchecked(&DECIMAL_PAIRS[idx..idx + 2])
+        });
+    }
+    Cow::Owned(String::from_utf8_lossy(slice).into_owned())
 }
 
 /// Pick the element-18 item by (Priority DESC, CreatedOn DESC, id DESC).
