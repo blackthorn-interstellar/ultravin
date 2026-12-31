@@ -1500,26 +1500,27 @@ pub(crate) fn decode_full_reusing<'a>(
 /// table when an earlier VIN differing only by serial was clean. Also returns
 /// the result's id and whether this call decoded it: a hit returns the id of
 /// the row its entry was decoded for, and anything else a new one.
-// The decode inputs, the reused output, then the shared and per-worker state.
+// The decode inputs, the reused output slot, then the shared and per-worker state.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn decode_full_cached<'a>(
     db: &'a Db,
     input: &str,
     now_micros: i64,
     current_year: i32,
     caller_year: Option<i32>,
-    previous: Option<DecodeResult<'a>>,
+    slot: &mut Option<DecodeResult<'a>>,
     table: &result_cache::Table<'a>,
     workspace: &mut DecodeWorkspace<'a>,
-) -> (DecodeResult<'a>, u64, bool) {
-    let mut out = previous.unwrap_or_else(empty_result);
+) -> (u64, bool) {
+    let out = slot.get_or_insert_with(empty_result);
     let mut miss = None;
     if workspace.results.wants_probe(table) {
         out.vin = sanitize_into(input, std::mem::take(&mut out.vin));
         match workspace.results.probe(table, db, &out.vin, caller_year) {
             result_cache::Probe::Hit(hit) => {
                 let id = hit.id();
-                let displaced = hit.fill(&mut out);
+                let displaced = hit.fill(out);
                 drop(hit);
                 match displaced {
                     Some(displaced) => workspace.park_elements(displaced),
@@ -1527,16 +1528,44 @@ pub(crate) fn decode_full_cached<'a>(
                 }
                 #[cfg(debug_assertions)]
                 assert_eq!(
-                    out,
+                    *out,
                     decode_full(db, input, now_micros, current_year, caller_year),
                     "result cache hit differs from a full decode of {input:?}"
                 );
-                return (out, id, false);
+                return (id, false);
             }
             result_cache::Probe::Miss(index, key) => miss = Some((index, key)),
             result_cache::Probe::Skip => {}
         }
     }
+    decode_full_cached_miss(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        slot,
+        table,
+        workspace,
+        miss,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_full_cached_miss<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    slot: &mut Option<DecodeResult<'a>>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+    miss: Option<(usize, result_cache::Key)>,
+) -> (u64, bool) {
+    let out = slot.take().unwrap_or_else(empty_result);
     let mut result = decode_full_reusing(
         db,
         input,
@@ -1552,7 +1581,8 @@ pub(crate) fn decode_full_cached<'a>(
             workspace.park_elements(spare.into());
         }
     }
-    (result, id, true)
+    *slot = Some(result);
+    (id, true)
 }
 
 fn empty_result<'a>() -> DecodeResult<'a> {

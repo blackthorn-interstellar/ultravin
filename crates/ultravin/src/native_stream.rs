@@ -576,7 +576,6 @@ fn worker<'db, S, T, C>(
                 }
                 let hits = decode_workspace.results.hits();
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let input = |row: usize| job.order.map_or(row, |order| order[row] as usize);
                     let need_sort = if job.order.is_some() {
                         false
                     } else {
@@ -599,22 +598,12 @@ fn worker<'db, S, T, C>(
                         output,
                         ..
                     } = &mut *slot;
-                    let mut decode_row = |row: usize| {
-                        let index = input(row);
-                        let result_slot = &mut results[row - start];
-                        let (result, id, decoded) = decode_full_cached(
-                            job.db,
-                            inputs[index].as_ref(),
-                            job.now_micros,
-                            job.current_year,
-                            job.years.at(index),
-                            result_slot.take(),
-                            job.result_table,
-                            &mut decode_workspace,
-                        );
-                        *result_slot = Some(result);
-                        (ids[row - start], fresh[row - start]) = (id, decoded);
-                        #[cfg(test)]
+                    let batch_len = end - start;
+                    let results = &mut results[..batch_len];
+                    let ids = &mut ids[..batch_len];
+                    let fresh = &mut fresh[..batch_len];
+                    #[cfg(test)]
+                    let check_panic = || {
                         if PANIC_DECODE_INPUT.load(std::sync::atomic::Ordering::SeqCst)
                             == inputs.as_ptr() as usize
                             && PANIC_DECODE_BATCH
@@ -637,20 +626,76 @@ fn worker<'db, S, T, C>(
                         );
                         order.sort_unstable_by_key(|&(key, _)| key);
                         for (_, row) in order.iter().copied() {
-                            decode_row(row);
+                            let local = row - start;
+                            let (id, decoded) = decode_full_cached(
+                                job.db,
+                                inputs[row].as_ref(),
+                                job.now_micros,
+                                job.current_year,
+                                job.years.at(row),
+                                &mut results[local],
+                                job.result_table,
+                                &mut decode_workspace,
+                            );
+                            ids[local] = id;
+                            fresh[local] = decoded;
+                            #[cfg(test)]
+                            check_panic();
+                        }
+                    } else if let Some(order_slice) = job.order {
+                        for (((result_slot, id_slot), fresh_slot), &idx) in results
+                            .iter_mut()
+                            .zip(ids.iter_mut())
+                            .zip(fresh.iter_mut())
+                            .zip(&order_slice[start..end])
+                        {
+                            let index = idx as usize;
+                            let (id, decoded) = decode_full_cached(
+                                job.db,
+                                inputs[index].as_ref(),
+                                job.now_micros,
+                                job.current_year,
+                                job.years.at(index),
+                                result_slot,
+                                job.result_table,
+                                &mut decode_workspace,
+                            );
+                            *id_slot = id;
+                            *fresh_slot = decoded;
+                            #[cfg(test)]
+                            check_panic();
                         }
                     } else {
-                        for row in start..end {
-                            decode_row(row);
+                        for (local, (((result_slot, id_slot), fresh_slot), vin)) in results
+                            .iter_mut()
+                            .zip(ids.iter_mut())
+                            .zip(fresh.iter_mut())
+                            .zip(&inputs[start..end])
+                            .enumerate()
+                        {
+                            let (id, decoded) = decode_full_cached(
+                                job.db,
+                                vin.as_ref(),
+                                job.now_micros,
+                                job.current_year,
+                                job.years.at(start + local),
+                                result_slot,
+                                job.result_table,
+                                &mut decode_workspace,
+                            );
+                            *id_slot = id;
+                            *fresh_slot = decoded;
+                            #[cfg(test)]
+                            check_panic();
                         }
                     }
                     *output = Some((job.convert)(&mut NativeBatch {
                         batch_index: batch,
                         start_index: start,
-                        results: &mut results[..end - start],
+                        results,
                         order: job.order.map(|order| &order[start..end]),
-                        ids: &ids[..end - start],
-                        fresh: &fresh[..end - start],
+                        ids,
+                        fresh,
                     }));
                 }));
                 match decoded {

@@ -834,16 +834,18 @@ mod tests {
         let mut workspace = crate::DecodeWorkspace::default();
         let mut ids = Vec::new();
         let mut decode = |input: &str| {
-            let (result, id, fresh) = crate::decode_full_cached(
+            let mut slot = None;
+            let (id, fresh) = crate::decode_full_cached(
                 db,
                 input,
                 NOW,
                 current_year,
                 None,
-                None,
+                &mut slot,
                 &table,
                 &mut workspace,
             );
+            let result = slot.expect("decode_full_cached populates the slot");
             assert_eq!(result, decode_full(db, input, NOW, current_year, None));
             ids.push((id, fresh));
         };
