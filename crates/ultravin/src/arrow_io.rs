@@ -587,11 +587,7 @@ impl RawStringColumn {
         let vcap = self.values.capacity();
         let olen = self.offsets.len();
         let ocap = self.offsets.capacity();
-        if row == self.len
-            && !bytes.is_empty()
-            && bytes.len() <= vcap - vlen
-            && olen < ocap
-        {
+        if row == self.len && !bytes.is_empty() && bytes.len() <= vcap - vlen && olen < ocap {
             if let Some(bits) = &mut self.nulls {
                 let byte_idx = row >> 3;
                 debug_assert!(row >= self.capacity || byte_idx < bits.len());
@@ -3787,7 +3783,11 @@ unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool, const ALL_STR
     for (ci_idx, chunk16) in chunks16.iter().enumerate() {
         let cur_slot = ci_idx & 1;
         let mut valid_word = 0u16;
-        for (k, (&pos, slot)) in chunk16.iter().zip(resolved[cur_slot].iter_mut()).enumerate() {
+        for (k, (&pos, slot)) in chunk16
+            .iter()
+            .zip(resolved[cur_slot].iter_mut())
+            .enumerate()
+        {
             let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
             let (valid, src_ptr, vlen) =
                 resolve_str_at::<ALL_STR, HAS_NULLS>(views, str_views, ci, local);
@@ -7370,7 +7370,9 @@ mod tests {
 
     #[test]
     fn copy_gather_nonoverlapping_preserves_bytes_and_canaries() {
-        let src: Vec<u8> = (0u8..160u8).map(|i| i.wrapping_mul(29).wrapping_add(7)).collect();
+        let src: Vec<u8> = (0u8..160u8)
+            .map(|i| i.wrapping_mul(29).wrapping_add(7))
+            .collect();
         for len in 0..=160 {
             let mut dst = vec![0xCCu8; len + 16];
             unsafe {
