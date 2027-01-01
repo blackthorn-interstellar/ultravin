@@ -155,6 +155,65 @@ impl<'a> LookupResolver<'a> {
     }
 }
 
+/// Hoisted vinschema and pattern-index handle avoiding repeated `OnceLock`
+/// acquires and archive root loads inside per-`wmi_vinschema` loops.
+pub(crate) struct SchemaResolver<'a> {
+    db: &'a Db,
+    schemas: &'a [ArchivedVinSchema],
+    positions: Option<&'a RowIndex>,
+    indexes: &'a [OnceLock<PatternIndex>],
+}
+
+impl<'a> SchemaResolver<'a> {
+    #[inline]
+    fn position(&self, id: i32) -> Option<usize> {
+        if let Some(index) = self.positions {
+            let (start, end) = index.range(id)?;
+            if end == start + 1 {
+                return Some(start);
+            }
+        }
+        // Preserve binary_search's row choice for duplicate or sparse ids.
+        self.schemas
+            .binary_search_by_key(&id, |r| r.id.to_native())
+            .ok()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_index(&self, slot: &'a OnceLock<PatternIndex>, id: i32) -> &'a PatternIndex {
+        slot.get_or_init(|| {
+            let (start, end) = self.db.pattern_range(id);
+            let patterns = self.db.patterns();
+            PatternIndex::build(self.db, start as u32, &patterns[start..end])
+        })
+    }
+
+    #[inline]
+    pub(crate) fn vinschema_and_pattern_index(
+        &self,
+        id: i32,
+    ) -> Option<(&'a ArchivedVinSchema, &'a PatternIndex)> {
+        let i = self.position(id)?;
+        let slot = &self.indexes[i];
+        let index = match slot.get() {
+            Some(index) => index,
+            None => self.init_index(slot, id),
+        };
+        Some((&self.schemas[i], index))
+    }
+
+    #[inline]
+    pub(crate) fn pattern_index(&self, id: i32) -> Option<&'a PatternIndex> {
+        let i = self.position(id)?;
+        let slot = &self.indexes[i];
+        Some(match slot.get() {
+            Some(index) => index,
+            None => self.init_index(slot, id),
+        })
+    }
+}
+
 /// The decode database: validated archived bytes plus a pointer to the root.
 ///
 /// The pointer references the heap/static buffer owned by `_backing`; that buffer
@@ -253,6 +312,9 @@ pub struct Db {
     /// Number of `patterns_for` lookups before building the O(1) `pattern_ranges`
     /// index; keeps cold single-VIN decodes off the 67 MiB pattern table scan.
     pattern_lookups: std::sync::atomic::AtomicU32,
+    /// Single-builder claim so concurrent threads fall back to `slice_eq_range`
+    /// instead of piling up behind `OnceLock` while `pattern_ranges` builds.
+    pattern_ranges_building: std::sync::atomic::AtomicBool,
     /// `vinschemaid -> pattern` slice bounds, built lazily on batch workloads.
     pattern_ranges: OnceLock<Option<RowIndex>>,
 }
@@ -459,6 +521,7 @@ impl Db {
             schema_key_depths: OnceLock::new(),
             orphan_schema_key_depths: OnceLock::new(),
             pattern_lookups: std::sync::atomic::AtomicU32::new(0),
+            pattern_ranges_building: std::sync::atomic::AtomicBool::new(false),
             pattern_ranges: OnceLock::new(),
         }
     }
@@ -697,12 +760,16 @@ impl Db {
         }
         // Build the O(1) index once a workload has touched enough schemas to
         // amortize one sequential scan, avoiding thousands of random 21-step
-        // binary searches across the 67 MiB pattern table.
-        if self.pattern_lookups.fetch_add(1, Ordering::Relaxed) >= 64 {
-            if let Some(index) = self
-                .pattern_ranges
-                .get_or_init(|| RowIndex::build(rows, |p| p.vinschemaid.to_native()))
-            {
+        // binary searches across the 67 MiB pattern table. Only one thread
+        // builds it; concurrent callers fall back to `slice_eq_range` instead
+        // of blocking behind `OnceLock` initialization.
+        if !self.pattern_ranges_building.load(Ordering::Relaxed)
+            && self.pattern_lookups.fetch_add(1, Ordering::Relaxed) >= 64
+            && !self.pattern_ranges_building.swap(true, Ordering::AcqRel)
+        {
+            let built = RowIndex::build(rows, |p| p.vinschemaid.to_native());
+            let _ = self.pattern_ranges.set(built);
+            if let Some(Some(index)) = self.pattern_ranges.get() {
                 return index.range(vinschemaid).unwrap_or((0, 0));
             }
         }
@@ -735,25 +802,37 @@ impl Db {
             .map(|i| &self.a().vinschema.as_slice()[i])
     }
 
+    /// Hoist vinschema table, position index, and pattern-index slots once
+    /// outside per-`wmi_vinschema` loops.
+    #[inline]
+    pub(crate) fn schema_resolver(&self) -> SchemaResolver<'_> {
+        let schemas = self.a().vinschema.as_slice();
+        let positions = self
+            .schema_positions
+            .get_or_init(|| RowIndex::build(schemas, |r| r.id.to_native()))
+            .as_ref();
+        let indexes = self
+            .pattern_indexes
+            .get_or_init(|| (0..schemas.len()).map(|_| OnceLock::new()).collect());
+        SchemaResolver {
+            db: self,
+            schemas,
+            positions,
+            indexes,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn vinschema_and_pattern_index(
         &self,
         id: i32,
     ) -> Option<(&ArchivedVinSchema, &PatternIndex)> {
-        let schemas = self.a().vinschema.as_slice();
-        let i = self.schema_position(id)?;
-        let indexes = self
-            .pattern_indexes
-            .get_or_init(|| (0..schemas.len()).map(|_| OnceLock::new()).collect());
-        let index = indexes[i].get_or_init(|| {
-            let (start, end) = self.pattern_range(id);
-            let patterns = self.patterns();
-            PatternIndex::build(self, start as u32, &patterns[start..end])
-        });
-        Some((&schemas[i], index))
+        self.schema_resolver().vinschema_and_pattern_index(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn pattern_index(&self, id: i32) -> Option<&PatternIndex> {
-        self.vinschema_and_pattern_index(id).map(|(_, index)| index)
+        self.schema_resolver().pattern_index(id)
     }
 
     /// `wmi` is the row returned by this database's WMI lookup. Row positions
@@ -1893,6 +1972,38 @@ impl RowIndex {
             return None;
         }
         let mut ranges = vec![(0, 0); span];
+        let mut cur_key = first;
+        let mut run_start = 0u32;
+        for (i, row) in rows.iter().enumerate().skip(1) {
+            let k = key(row);
+            if k == cur_key {
+                continue;
+            }
+            let offset = usize::try_from(i64::from(cur_key) - i64::from(first)).ok()?;
+            *ranges.get_mut(offset)? = (run_start, i as u32);
+            if k < cur_key {
+                return Self::build_unsorted(rows, first, ranges, key);
+            }
+            cur_key = k;
+            run_start = i as u32;
+        }
+        let offset = usize::try_from(i64::from(cur_key) - i64::from(first)).ok()?;
+        *ranges.get_mut(offset)? = (run_start, rows.len() as u32);
+        Some(Self {
+            first,
+            ranges: ranges.into_boxed_slice(),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_unsorted<T>(
+        rows: &[T],
+        first: i32,
+        mut ranges: Vec<(u32, u32)>,
+        key: impl Fn(&T) -> i32,
+    ) -> Option<Self> {
+        ranges.fill((0, 0));
         for (i, row) in rows.iter().enumerate() {
             let offset = usize::try_from(i64::from(key(row)) - i64::from(first)).ok()?;
             let range = ranges.get_mut(offset)?;
@@ -1907,6 +2018,7 @@ impl RowIndex {
         })
     }
 
+    #[inline]
     fn range(&self, id: i32) -> Option<(usize, usize)> {
         let offset = usize::try_from(i64::from(id) - i64::from(self.first)).ok()?;
         let &(start, end) = self.ranges.get(offset)?;
@@ -2070,6 +2182,7 @@ mod tests {
     fn row_range_index_keeps_duplicates_gaps_and_extreme_keys() {
         for rows in [
             &[][..],
+            &[42][..],
             &[i32::MIN, i32::MIN, i32::MIN + 2][..],
             &[-2, -1, -1, 1][..],
             &[0, 0, 2][..],
@@ -2080,7 +2193,7 @@ mod tests {
             for id in rows
                 .iter()
                 .copied()
-                .chain([i32::MIN, -3, -2, -1, 0, 1, 2, i32::MAX])
+                .chain([i32::MIN, -3, -2, -1, 0, 1, 2, 42, i32::MAX])
             {
                 let expected = slice_eq(rows, id, |&id| id);
                 let actual = index.as_ref().map_or_else(
@@ -2092,6 +2205,56 @@ mod tests {
         }
         assert!(RowIndex::build(&[i32::MIN, i32::MAX], |&id| id).is_none());
         assert!(RowIndex::build(&[-2, 0], |&id| id).is_some());
+        // Unsorted fallback keeps original span-covering behavior.
+        let unsorted = [1, 3, 2, 3];
+        let idx = RowIndex::build(&unsorted, |&id| id).unwrap();
+        assert_eq!(idx.range(1), Some((0, 1)));
+        assert_eq!(idx.range(2), Some((2, 3)));
+        assert_eq!(idx.range(3), Some((1, 4)));
+        assert!(RowIndex::build(&[1, 2, 0, 2], |&id| id).is_none());
+    }
+
+    #[test]
+    fn pattern_range_and_schema_resolver_match_across_threshold() {
+        let Some(db) = Db::try_embedded() else { return };
+        let rows = db.patterns();
+        let schemas = db.schema_resolver();
+        let mut seen = crate::hash::IntSet::default();
+        let mut checked = 0usize;
+        for s in db.a().vinschema.as_slice() {
+            let id = s.id.to_native();
+            if !seen.insert(id) {
+                continue;
+            }
+            let expected = slice_eq_range(rows, id, |p| p.vinschemaid.to_native());
+            assert_eq!(db.pattern_range(id), expected, "schema {id}");
+            assert_eq!(
+                db.patterns_for(id).len(),
+                expected.1 - expected.0,
+                "patterns_for {id}"
+            );
+            let (vs, idx) = schemas.vinschema_and_pattern_index(id).expect("schema");
+            let (vs2, idx2) = db.vinschema_and_pattern_index(id).expect("schema");
+            assert!(std::ptr::eq(vs, vs2));
+            assert!(std::ptr::eq(idx, idx2));
+            assert!(std::ptr::eq(schemas.pattern_index(id).unwrap(), idx));
+            checked += 1;
+            if checked >= 128 {
+                break;
+            }
+        }
+        assert!(checked > 64, "expected to cross the 64-lookup threshold");
+        assert!(
+            db.pattern_ranges.get().is_some()
+                || db
+                    .pattern_ranges_building
+                    .load(std::sync::atomic::Ordering::Acquire)
+        );
+        for missing in [i32::MIN, -1, i32::MAX] {
+            assert_eq!(db.pattern_range(missing), (0, 0));
+            assert!(schemas.vinschema_and_pattern_index(missing).is_none());
+            assert!(schemas.pattern_index(missing).is_none());
+        }
     }
 
     #[test]

@@ -8,10 +8,12 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
-use crate::db::Db;
+use crate::db::{Db, SchemaResolver};
 use crate::hash::{ElementIndex, ElementSet, IntMap, IntSet};
 use crate::matcher::like_match;
-use crate::tables::{is_exempt, ArchivedWmi, NULL_I32, NULL_I64};
+use crate::tables::{
+    is_exempt, ArchivedPattern, ArchivedWmi, ArchivedWmiVinSchema, NULL_I32, NULL_I64,
+};
 
 /// A single decoding item (the `tblDecodingItem` ROW), pre-resolution.
 ///
@@ -584,8 +586,10 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
     let mut prev_id = i32::MIN;
     let mut needs_sort = false;
     let mut has_formula = false;
+    let wvs_rows = db.wmi_vinschema_for(wmiid);
     let patterns = db.patterns();
-    for wvs in db.wmi_vinschema_for(wmiid) {
+    let mut schema_resolver: Option<SchemaResolver<'a>> = None;
+    for wvs in wvs_rows {
         if let Some(my) = model_year {
             if my < wvs.yearfrom.to_native() || my > wvs.yearto_or(2999) {
                 continue;
@@ -595,7 +599,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         let yearfrom = scratch
             .schema_yearfrom
             .get_or_insert(sid, wvs.yearfrom.to_native());
-        let Some((vs, index)) = db.vinschema_and_pattern_index(sid) else {
+        let schemas = schema_resolver.get_or_insert_with(|| db.schema_resolver());
+        let Some((vs, index)) = schemas.vinschema_and_pattern_index(sid) else {
             has_formula = true;
             continue;
         };
@@ -804,7 +809,11 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
     // --- Formula Pattern (priority 100): patterns whose keys carry `#` digit
     // placeholders; the matched VIN digits become the value directly.
     if has_formula {
-        append_formula_patterns(db, &mut items, wmiid, var_keys, model_year);
+        if let Some(ref schemas) = schema_resolver {
+            append_formula_patterns(
+                db, &mut items, wvs_rows, patterns, schemas, var_keys, model_year,
+            );
+        }
     }
 
     // --- Dedup (once).
@@ -850,7 +859,9 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
 fn append_formula_patterns<'a>(
     db: &'a Db,
     items: &mut Vec<DecodingItem<'a>>,
-    wmiid: i32,
+    wvs_rows: &'a [ArchivedWmiVinSchema],
+    patterns: &'a [ArchivedPattern],
+    schemas: &SchemaResolver<'a>,
     var_keys: &str,
     model_year: Option<i32>,
 ) {
@@ -860,14 +871,14 @@ fn append_formula_patterns<'a>(
     let mut seen_inline = [0i32; 8];
     let mut seen_len = 0usize;
     let mut seen_overflow: IntSet<i32> = IntSet::default();
-    for wvs in db.wmi_vinschema_for(wmiid) {
+    for wvs in wvs_rows {
         if let Some(my) = model_year {
             if my < wvs.yearfrom.to_native() || my > wvs.yearto_or(2999) {
                 continue;
             }
         }
         let vsid = wvs.vinschemaid.to_native();
-        let index = db.pattern_index(vsid);
+        let index = schemas.pattern_index(vsid);
         let rows = index
             .map(|index| index.formula_rows.as_slice())
             .unwrap_or(&[]);
@@ -890,11 +901,7 @@ fn append_formula_patterns<'a>(
         } else if !seen_overflow.insert(vsid) {
             continue;
         }
-        for p in rows
-            .iter()
-            .map(|&i| &db.patterns()[i as usize])
-            .chain(unindexed)
-        {
+        for p in rows.iter().map(|&i| &patterns[i as usize]).chain(unindexed) {
             if matches!(p.elementid.to_native(), 26 | 27 | 29 | 39) {
                 continue;
             }
