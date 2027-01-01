@@ -3885,6 +3885,9 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
     let mut passes = workspace.take_passes();
     // Shared by every pass of this decode: the key scan does not vary with year.
     workspace.pattern_scan.reset_for_decode();
+    let element_weights = db.element_weights();
+    let mask_tables = default_mask_tables(db);
+    let corrections_unweighted = db.correction_elements_unweighted();
     let mut model_year_source = std::borrow::Cow::Borrowed(decode::DEFAULT_MODEL_YEAR_SOURCE);
     let mut do3and4 = true;
 
@@ -3907,6 +3910,10 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             i32::MIN,
             None,
             caller_year,
+            false,
+            element_weights,
+            mask_tables,
+            corrections_unweighted,
             &context,
             workspace,
             &mut passes,
@@ -3935,6 +3942,10 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                     i32::MIN,
                     None,
                     caller_year,
+                    false,
+                    element_weights,
+                    mask_tables,
+                    corrections_unweighted,
                     &context,
                     workspace,
                     &mut passes,
@@ -3955,11 +3966,12 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             i32::MIN
         };
         let max_err3 = if e12 { tables::errorcode_weight(12) } else { 0 };
-        let best_so_far = if prune && floor >= max_err3 && db.correction_elements_unweighted() {
+        let best_so_far = if prune && floor >= max_err3 && corrections_unweighted {
             best_pass_with_score(&mut passes, db, caller_year)
         } else {
             None
         };
+        let need_score3 = !passes.is_empty() || plan.omy.is_some();
         run_pass_into(
             db,
             &vin,
@@ -3974,6 +3986,10 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             floor,
             best_so_far,
             caller_year,
+            need_score3,
+            element_weights,
+            mask_tables,
+            corrections_unweighted,
             &context,
             workspace,
             &mut passes,
@@ -3987,11 +4003,12 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                 i32::MIN
             };
             let max_err4 = if e12 { tables::errorcode_weight(12) } else { 0 };
-            let best_so_far = if prune && floor >= max_err4 && db.correction_elements_unweighted() {
+            let best_so_far = if prune && floor >= max_err4 && corrections_unweighted {
                 best_pass_with_score(&mut passes, db, caller_year)
             } else {
                 None
             };
+            let need_score4 = !passes.is_empty();
             run_pass_into(
                 db,
                 &vin,
@@ -4006,6 +4023,10 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                 floor,
                 best_so_far,
                 caller_year,
+                need_score4,
+                element_weights,
+                mask_tables,
+                corrections_unweighted,
                 &context,
                 workspace,
                 &mut passes,
@@ -4079,6 +4100,10 @@ fn run_pass_into<'a>(
     error_floor: i32,
     best_so_far: Option<(i32, Score)>,
     caller_year: Option<i32>,
+    need_score: bool,
+    element_weights: &[i32],
+    mask_tables: Option<&'static DefaultMaskTables>,
+    corrections_unweighted: bool,
     context: &VinPassContext<'a>,
     workspace: &mut DecodeWorkspace<'a>,
     passes: &mut Vec<Pass<'a>>,
@@ -4139,20 +4164,60 @@ fn run_pass_into<'a>(
             pre_score = Some((ew, pat, my, dmask));
         }
     }
-    let mut err = errors::compute_errors_with_context(
-        db,
-        vin,
-        var_wmi,
-        context.wmi_row_idx,
-        &core,
-        model_year,
-        errors::pack_error_flags(
-            error12,
-            conclusive,
-            context.is_car_mpv_lt,
-            context.is_vin_exception,
-        ),
+    let err_flags = errors::pack_error_flags(
+        error12,
+        conclusive,
+        context.is_car_mpv_lt,
+        context.is_vin_exception,
     );
+    let mut err;
+    if need_score && pre_score.is_none() && corrections_unweighted {
+        if let Some(tables) = mask_tables {
+            let mask_entry = core.defaults.and_then(|vt| {
+                tables
+                    .get(&vt)
+                    .map(|(all, all_weight, weights, by_element)| {
+                        (*all, *all_weight, &**weights, &**by_element)
+                    })
+            });
+            let (e, s) = errors::compute_errors_and_score_with_context(
+                db,
+                vin,
+                var_wmi,
+                context.wmi_row_idx,
+                &core,
+                model_year,
+                err_flags,
+                errors::ScoreInputs {
+                    element_weights,
+                    mask_entry,
+                    caller_year,
+                },
+            );
+            err = e;
+            pre_score = Some(s);
+        } else {
+            err = errors::compute_errors_with_context(
+                db,
+                vin,
+                var_wmi,
+                context.wmi_row_idx,
+                &core,
+                model_year,
+                err_flags,
+            );
+        }
+    } else {
+        err = errors::compute_errors_with_context(
+            db,
+            vin,
+            var_wmi,
+            context.wmi_row_idx,
+            &core,
+            model_year,
+            err_flags,
+        );
+    }
 
     let defaults = core
         .defaults
@@ -4163,7 +4228,7 @@ fn run_pass_into<'a>(
     } else {
         err.codes.iter().map(tables::errorcode_weight).sum()
     };
-    let corrections_appended = if db.correction_elements_unweighted() {
+    let corrections_appended = if corrections_unweighted {
         false
     } else {
         append_corrections(db, &mut items, &mut err, descriptor);
@@ -5539,6 +5604,9 @@ mod tests {
         }
         let mut workspace = DecodeWorkspace::default();
         let context = VinPassContext::new(db, "", "", 1_788_739_200_000_000);
+        let element_weights = db.element_weights();
+        let mask_tables = default_mask_tables(db);
+        let corrections_unweighted = db.correction_elements_unweighted();
         let mut run = |floor| {
             let mut passes = Vec::new();
             run_pass_into(
@@ -5555,6 +5623,10 @@ mod tests {
                 floor,
                 None,
                 None,
+                false,
+                element_weights,
+                mask_tables,
+                corrections_unweighted,
                 &context,
                 &mut workspace,
                 &mut passes,

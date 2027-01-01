@@ -1641,6 +1641,15 @@ pub(crate) fn pack_error_flags(
         | (u8::from(is_vin_exception) << 3)
 }
 
+pub(crate) type DefaultMaskEntry<'a> = (u64, i32, &'a [i32], &'a [u64]);
+
+pub(crate) struct ScoreInputs<'a> {
+    pub(crate) element_weights: &'a [i32],
+    pub(crate) mask_entry: Option<DefaultMaskEntry<'a>>,
+    pub(crate) caller_year: Option<i32>,
+}
+
+#[inline(always)]
 pub(crate) fn compute_errors_with_context(
     db: &Db,
     vin: &str,
@@ -1650,6 +1659,45 @@ pub(crate) fn compute_errors_with_context(
     model_year: Option<i32>,
     flags: u8,
 ) -> ErrorState {
+    compute_errors_inner::<false>(db, vin, var_wmi, wmi_row_idx, core, model_year, flags, None).0
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_errors_and_score_with_context(
+    db: &Db,
+    vin: &str,
+    var_wmi: &str,
+    wmi_row_idx: Option<usize>,
+    core: &CoreResult,
+    model_year: Option<i32>,
+    flags: u8,
+    score_inputs: ScoreInputs<'_>,
+) -> (ErrorState, (i32, i32, Option<i32>, u64)) {
+    let (state, score) = compute_errors_inner::<true>(
+        db,
+        vin,
+        var_wmi,
+        wmi_row_idx,
+        core,
+        model_year,
+        flags,
+        Some(score_inputs),
+    );
+    (state, score.expect("WITH_SCORE always returns score"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_errors_inner<const WITH_SCORE: bool>(
+    db: &Db,
+    vin: &str,
+    var_wmi: &str,
+    wmi_row_idx: Option<usize>,
+    core: &CoreResult,
+    model_year: Option<i32>,
+    flags: u8,
+    score_inputs: Option<ScoreInputs<'_>>,
+) -> (ErrorState, Option<(i32, i32, Option<i32>, u64)>) {
     let error12 = (flags & ERR_FLAG_ERROR12) != 0;
     let conclusive = (flags & ERR_FLAG_CONCLUSIVE) != 0;
     let is_car_mpv_lt = (flags & ERR_FLAG_CAR_MPV_LT) != 0;
@@ -1659,6 +1707,26 @@ pub(crate) fn compute_errors_with_context(
     let mut corrected_vin = String::new();
     let mut error_bytes = String::new();
     let mut unused_positions: Option<u8> = None;
+
+    // Score accumulators (compiled out completely when `WITH_SCORE == false`).
+    let mut weighted = crate::hash::ElementSet::default();
+    let mut item_weight = 0i32;
+    let mut patterns = 0i32;
+    let mut seen_year = false;
+    let mut score_model_year: Option<i32> = None;
+    let mut present = 0u64;
+    let (score_weights, score_by_element, score_caller_year) = if WITH_SCORE {
+        let si = score_inputs
+            .as_ref()
+            .expect("WITH_SCORE requires ScoreInputs");
+        (
+            si.element_weights,
+            si.mask_entry.map_or(&[][..], |(_, _, _, by_el)| by_el),
+            si.caller_year,
+        )
+    } else {
+        (&[][..], &[][..], None)
+    };
 
     // C1: code 7 (no WMI) / code 8 (no PatternId-bearing item) / else the
     // errorcode helper. Per spvindecode_core L380 the code-8 gate counts EVERY
@@ -1689,6 +1757,33 @@ pub(crate) fn compute_errors_with_context(
     let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
     for it in items {
         has_pattern |= it.pattern_id != NULL_I32;
+        if WITH_SCORE {
+            let id = it.element_id;
+            if let Some(&bits) = usize::try_from(id)
+                .ok()
+                .and_then(|idx| score_by_element.get(idx))
+            {
+                present |= bits;
+            }
+            let val = it.value.as_ref();
+            let val_non_empty = !val.is_empty();
+            if val_non_empty && weighted.insert(id) {
+                if let Some(&w) = score_weights.get(id as usize) {
+                    item_weight += w;
+                }
+            }
+            if val_non_empty
+                && it.source_kind == crate::decode::SourceKind::Pattern
+                && !crate::simd::eq_bytes_14(val, b"Not Applicable")
+            {
+                patterns += 1;
+            }
+            if !seen_year && id == 29 {
+                seen_year = true;
+                score_model_year = crate::resolve::parse_id(val)
+                    .map(|y| y + if score_caller_year == Some(y) { 10000 } else { 0 });
+            }
+        }
         if remaining != 0 {
             let is_pat = match it.source_kind {
                 crate::decode::SourceKind::Pattern | crate::decode::SourceKind::PatternModel => {
@@ -1929,15 +2024,53 @@ pub(crate) fn compute_errors_with_context(
         Cow::Borrowed(text)
     };
 
-    ErrorState {
-        codes: raw,
-        corrected_vin,
-        error_bytes,
-        additional_info: info,
-        is_off_road,
-        is_vin_exception,
-        check_digit_valid,
-    }
+    let score = if WITH_SCORE {
+        let si = score_inputs
+            .as_ref()
+            .expect("WITH_SCORE requires ScoreInputs");
+        let (default_weight, default_mask) = match si.mask_entry {
+            Some((all, all_weight, weights, _)) => {
+                let mask = all & !present;
+                let w = if mask == 0 {
+                    0
+                } else if mask == all {
+                    all_weight
+                } else {
+                    let mut bits = mask;
+                    let mut sum = 0i32;
+                    while bits != 0 {
+                        let i = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        sum += weights[i];
+                    }
+                    sum
+                };
+                (w, mask)
+            }
+            None => (0, 0),
+        };
+        Some((
+            item_weight + default_weight,
+            patterns,
+            score_model_year,
+            default_mask,
+        ))
+    } else {
+        None
+    };
+
+    (
+        ErrorState {
+            codes: raw,
+            corrected_vin,
+            error_bytes,
+            additional_info: info,
+            is_off_road,
+            is_vin_exception,
+            check_digit_valid,
+        },
+        score,
+    )
 }
 
 #[cfg(test)]
