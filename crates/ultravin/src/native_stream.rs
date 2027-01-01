@@ -612,11 +612,7 @@ fn prepare_slot_reuse<T>(slot: &mut Slot<'_, T>, len: usize, base: usize) {
         if result.corrected_vin.capacity() > MAX_RETAINED_VIN_BYTES {
             result.corrected_vin = String::new();
         }
-        let elements = result.elements.to_mut();
-        crate::clear_elements(elements);
-        if elements.capacity() > crate::MAX_RETAINED_ELEMENTS {
-            *elements = Vec::new();
-        }
+        result.elements.clear_for_reuse();
     }
 }
 

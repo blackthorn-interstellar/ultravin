@@ -1725,6 +1725,7 @@ struct Pass<'a> {
     /// they would have followed (before the correction items).
     defaults: Option<(i32, usize)>,
     err: errors::ErrorState,
+    err_value: i32,
     corrections_appended: bool,
     cached_score: Option<Score>,
     cached_default_mask: Option<u64>,
@@ -2464,6 +2465,38 @@ pub(crate) struct DefaultGroup {
 /// One vehicle type's finished default records and the mask of those that apply.
 pub(crate) type DefaultRecords = Option<(&'static DefaultGroup, u64)>;
 
+type DefaultMaskTables = hash::IntMap<i32, (u64, Box<[u64]>)>;
+
+fn default_mask_tables(db: &Db) -> Option<&'static DefaultMaskTables> {
+    static MASKS: std::sync::OnceLock<DefaultMaskTables> = std::sync::OnceLock::new();
+    let embedded = Db::embedded_raw();
+    if !std::ptr::eq(db, embedded) || !embedded.defaults_independent() {
+        return None;
+    }
+    Some(MASKS.get_or_init(|| {
+        embedded
+            .default_vehicle_types()
+            .map(|vehicle_type| {
+                let rows = embedded.default_templates_for(vehicle_type);
+                let mut all = 0u64;
+                let mut by_element = Vec::new();
+                for (i, row) in rows.iter().enumerate().take(64) {
+                    all |= 1 << i;
+                    if row.element_id <= tables::MAX_ELEMENT_ID {
+                        if let Ok(element) = usize::try_from(row.element_id) {
+                            if by_element.len() <= element {
+                                by_element.resize(element + 1, 0);
+                            }
+                            by_element[element] |= 1 << i;
+                        }
+                    }
+                }
+                (vehicle_type, (all, by_element.into_boxed_slice()))
+            })
+            .collect()
+    }))
+}
+
 fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
     static ELEMENTS: std::sync::OnceLock<DefaultElements> = std::sync::OnceLock::new();
     let embedded = Db::embedded_raw();
@@ -2682,7 +2715,7 @@ impl<'a> RawResult<'a> {
             error_codes: self.error_codes,
             check_digit_valid: self.check_digit_valid,
             corrected_vin: self.corrected_vin,
-            elements: project(self.db, self.items, defaults).into(),
+            elements: project(self.db, self.items, defaults),
         }
     }
 
@@ -2746,6 +2779,8 @@ impl<'a> RawResult<'a> {
         let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
         let mut dup_len = 0usize;
         let ranks = self.db.output_ranks();
+        let meta_by_rank = self.db.projection_meta_by_rank();
+        let max_rank = (RANK_WORDS * 64).min(meta_by_rank.len());
         let mut placed_count = 0usize;
         let placed = self.items.len() <= usize::from(u16::MAX)
             && self.items.iter().enumerate().all(|(index, it)| {
@@ -2756,10 +2791,10 @@ impl<'a> RawResult<'a> {
                 if rank == u16::MAX {
                     return true;
                 }
-                let (word, bit) = (usize::from(rank / 64), rank % 64);
-                if word >= RANK_WORDS {
+                if usize::from(rank) >= max_rank {
                     return false;
                 }
+                let (word, bit) = (usize::from(rank / 64), rank % 64);
                 if ranked[word] >> bit & 1 != 0 {
                     if dup_len >= MAX_INLINE_DUPS {
                         return false;
@@ -2769,7 +2804,7 @@ impl<'a> RawResult<'a> {
                     return true;
                 }
                 ranked[word] |= 1 << bit;
-                // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
+                // SAFETY: rank < max_rank <= RANK_WORDS * 64.
                 unsafe { item_at.get_unchecked_mut(usize::from(rank)) }.write(index as u16);
                 placed_count += 1;
                 true
@@ -2797,7 +2832,6 @@ impl<'a> RawResult<'a> {
             placed_count + mask.count_ones() as usize,
         );
         let db = self.db;
-        let projection_meta = db.projection_meta_lookup();
         let mut next = 0usize;
         let push_default = |builder: &mut B, rec: &DecodedElement<'static>| {
             let val = rec.value.as_ref();
@@ -2820,44 +2854,40 @@ impl<'a> RawResult<'a> {
                 // SAFETY: bit set in `ranked` guarantees `item_at[rank]` was written with `< self.items.len()`.
                 let index = usize::from(unsafe { *item_at[rank as usize].assume_init_ref() });
                 let id = self.items[index].element_id;
-                if let Some(meta) = projection_meta(id) {
-                    let first = {
-                        let it = &mut self.items[index];
-                        if simd::eq_bytes_3(&it.value, b"XXX") {
-                            resolve::felement_attribute_value(
-                                db,
-                                id,
-                                std::mem::take(&mut it.attribute_id),
-                            )
-                        } else {
-                            scrub_value(std::mem::take(&mut it.value))
-                        }
-                    };
-                    if tables::is_exempt(id) {
-                        builder.attr(&meta.variable, RawFlatValue::ManyFirst(first.as_ref()));
-                        if dup_len != 0 {
-                            for &(dup_rank, dup_idx) in &dups[..dup_len] {
-                                if u32::from(dup_rank) == rank {
-                                    let dit = &mut self.items[usize::from(dup_idx)];
-                                    let dval = if simd::eq_bytes_3(&dit.value, b"XXX") {
-                                        resolve::felement_attribute_value(
-                                            db,
-                                            id,
-                                            std::mem::take(&mut dit.attribute_id),
-                                        )
-                                    } else {
-                                        scrub_value(std::mem::take(&mut dit.value))
-                                    };
-                                    builder.attr(
-                                        &meta.variable,
-                                        RawFlatValue::ManyNext(dval.as_ref()),
-                                    );
-                                }
+                let meta = &meta_by_rank[rank as usize];
+                let first = {
+                    let it = &mut self.items[index];
+                    if simd::eq_bytes_3(&it.value, b"XXX") {
+                        resolve::felement_attribute_value(
+                            db,
+                            id,
+                            std::mem::take(&mut it.attribute_id),
+                        )
+                    } else {
+                        scrub_value(std::mem::take(&mut it.value))
+                    }
+                };
+                if tables::is_exempt(id) {
+                    builder.attr(&meta.variable, RawFlatValue::ManyFirst(first.as_ref()));
+                    if dup_len != 0 {
+                        for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                            if u32::from(dup_rank) == rank {
+                                let dit = &mut self.items[usize::from(dup_idx)];
+                                let dval = if simd::eq_bytes_3(&dit.value, b"XXX") {
+                                    resolve::felement_attribute_value(
+                                        db,
+                                        id,
+                                        std::mem::take(&mut dit.attribute_id),
+                                    )
+                                } else {
+                                    scrub_value(std::mem::take(&mut dit.value))
+                                };
+                                builder.attr(&meta.variable, RawFlatValue::ManyNext(dval.as_ref()));
                             }
                         }
-                    } else {
-                        builder.attr(&meta.variable, RawFlatValue::One(first.as_ref()));
                     }
+                } else {
+                    builder.attr(&meta.variable, RawFlatValue::One(first.as_ref()));
                 }
             }
         }
@@ -2885,6 +2915,8 @@ impl<'a> RawResult<'a> {
         let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
         let mut dup_len = 0usize;
         let ranks = self.db.output_ranks();
+        let meta_by_rank = self.db.projection_meta_by_rank();
+        let max_rank = (RANK_WORDS * 64).min(meta_by_rank.len());
         let mut placed_count = 0usize;
         let placed = self.items.len() <= usize::from(u16::MAX)
             && self.items.iter().enumerate().all(|(index, it)| {
@@ -2895,10 +2927,10 @@ impl<'a> RawResult<'a> {
                 if rank == u16::MAX {
                     return true;
                 }
-                let (word, bit) = (usize::from(rank / 64), rank % 64);
-                if word >= RANK_WORDS {
+                if usize::from(rank) >= max_rank {
                     return false;
                 }
+                let (word, bit) = (usize::from(rank / 64), rank % 64);
                 if ranked[word] >> bit & 1 != 0 {
                     if dup_len >= MAX_INLINE_DUPS {
                         return false;
@@ -2908,7 +2940,7 @@ impl<'a> RawResult<'a> {
                     return true;
                 }
                 ranked[word] |= 1 << bit;
-                // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
+                // SAFETY: rank < max_rank <= RANK_WORDS * 64.
                 unsafe { item_at.get_unchecked_mut(usize::from(rank)) }.write(index as u16);
                 placed_count += 1;
                 true
@@ -2926,7 +2958,6 @@ impl<'a> RawResult<'a> {
             None => (&[][..], &[][..], 0),
         };
         let db = self.db;
-        let projection_meta = db.projection_meta_lookup();
         let mut attributes: Vec<(&'a str, FlatValue)> =
             Vec::with_capacity(placed_count + mask.count_ones() as usize);
         let mut next = 0usize;
@@ -2955,44 +2986,43 @@ impl<'a> RawResult<'a> {
                 // SAFETY: bit set in `ranked` guarantees `item_at[rank]` was written with `< self.items.len()`.
                 let index = usize::from(unsafe { *item_at[rank as usize].assume_init_ref() });
                 let id = self.items[index].element_id;
-                if let Some(meta) = projection_meta(id) {
-                    let first = {
-                        let it = &mut self.items[index];
-                        if simd::eq_bytes_3(&it.value, b"XXX") {
-                            resolve::felement_attribute_value(
-                                db,
-                                id,
-                                std::mem::take(&mut it.attribute_id),
-                            )
-                        } else {
-                            scrub_value(std::mem::take(&mut it.value))
-                        }
-                        .into_owned()
-                    };
-                    if tables::is_exempt(id) {
-                        let mut values = vec![first];
-                        if dup_len != 0 {
-                            for &(dup_rank, dup_idx) in &dups[..dup_len] {
-                                if u32::from(dup_rank) == rank {
-                                    let dit = &mut self.items[usize::from(dup_idx)];
-                                    let dval = if simd::eq_bytes_3(&dit.value, b"XXX") {
-                                        resolve::felement_attribute_value(
-                                            db,
-                                            id,
-                                            std::mem::take(&mut dit.attribute_id),
-                                        )
-                                    } else {
-                                        scrub_value(std::mem::take(&mut dit.value))
-                                    }
-                                    .into_owned();
-                                    values.push(dval);
+                let meta = &meta_by_rank[rank as usize];
+                let first = {
+                    let it = &mut self.items[index];
+                    if simd::eq_bytes_3(&it.value, b"XXX") {
+                        resolve::felement_attribute_value(
+                            db,
+                            id,
+                            std::mem::take(&mut it.attribute_id),
+                        )
+                    } else {
+                        scrub_value(std::mem::take(&mut it.value))
+                    }
+                    .into_owned()
+                };
+                if tables::is_exempt(id) {
+                    let mut values = vec![first];
+                    if dup_len != 0 {
+                        for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                            if u32::from(dup_rank) == rank {
+                                let dit = &mut self.items[usize::from(dup_idx)];
+                                let dval = if simd::eq_bytes_3(&dit.value, b"XXX") {
+                                    resolve::felement_attribute_value(
+                                        db,
+                                        id,
+                                        std::mem::take(&mut dit.attribute_id),
+                                    )
+                                } else {
+                                    scrub_value(std::mem::take(&mut dit.value))
                                 }
+                                .into_owned();
+                                values.push(dval);
                             }
                         }
-                        attributes.push((&meta.variable, FlatValue::Many(values)));
-                    } else {
-                        attributes.push((&meta.variable, FlatValue::One(first)));
                     }
+                    attributes.push((&meta.variable, FlatValue::Many(values)));
+                } else {
+                    attributes.push((&meta.variable, FlatValue::One(first)));
                 }
             }
         }
@@ -3022,7 +3052,7 @@ impl<'a> RawResult<'a> {
         workspace: &mut DecodeWorkspace<'a>,
     ) -> DecodeResult<'a> {
         resolve::resolve_xxx(self.db, &mut self.items);
-        project_reusing(self.db, &mut self.items, defaults, &mut elements);
+        let owned = project_reusing(self.db, &mut self.items, defaults, &mut elements);
         let result = DecodeResult {
             vin: self.vin,
             wmi: self.wmi,
@@ -3031,7 +3061,7 @@ impl<'a> RawResult<'a> {
             error_codes: self.error_codes,
             check_digit_valid: self.check_digit_valid,
             corrected_vin: self.corrected_vin,
-            elements: elements.into(),
+            elements: Elements::from_vec_with_owned(elements, owned),
         };
         workspace.put_items(self.items);
         result
@@ -3297,13 +3327,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
 fn best_error_value(passes: &[Pass]) -> i32 {
     passes
         .iter()
-        .map(|p| {
-            p.err
-                .codes
-                .iter()
-                .map(|c| tables::errorcode_weight(*c))
-                .sum()
-        })
+        .map(|p| p.cached_score.map_or(p.err_value, |s| s.0))
         .max()
         .unwrap_or(i32::MIN)
 }
@@ -3327,13 +3351,13 @@ fn run_pass<'a>(
     context: &VinPassContext<'a>,
     workspace: &mut DecodeWorkspace<'a>,
 ) -> Option<Pass<'a>> {
+    if error12 && error_floor > tables::errorcode_weight(12) {
+        return None;
+    }
     // No WMI means error 7; no PatternId-bearing item means error 8. All
     // additional code weights are non-positive, so this bounds either score.
     let ceiling = tables::errorcode_weight(7).max(tables::errorcode_weight(8));
     if error_floor > ceiling && !db.may_have_pattern_rows_for(context.public_wmi, model_year) {
-        return None;
-    }
-    if error12 && error_floor > tables::errorcode_weight(12) {
         return None;
     }
     if error_floor > -100 && errors::has_charset_error(db, vin, var_wmi, model_year) {
@@ -3403,9 +3427,9 @@ fn run_pass<'a>(
         append_corrections(db, &mut items, &err, descriptor);
         true
     };
+    let err_value: i32 = err.codes.iter().map(|c| tables::errorcode_weight(*c)).sum();
     let (cached_score, cached_default_mask) = match pre_score {
         Some((ew, pat, my, dmask)) if !corrections_appended => {
-            let err_value: i32 = err.codes.iter().map(|c| tables::errorcode_weight(*c)).sum();
             (Some((err_value, ew, pat, my)), defaults.map(|_| dmask))
         }
         _ => (None, None),
@@ -3417,6 +3441,7 @@ fn run_pass<'a>(
         items,
         defaults,
         err,
+        err_value,
         corrections_appended,
         cached_score,
         cached_default_mask,
@@ -3441,14 +3466,8 @@ fn best_pass_with_score(
         let s = match pass.cached_score {
             Some(cached) => cached,
             None => {
-                let err_value: i32 = pass
-                    .err
-                    .codes
-                    .iter()
-                    .map(|c| tables::errorcode_weight(*c))
-                    .sum();
                 let (ew, pat, my, dmask) = score_core(&pass.items, pass.defaults, db, caller_year);
-                let s = (err_value, ew, pat, my);
+                let s = (pass.err_value, ew, pat, my);
                 pass.cached_score = Some(s);
                 if pass.defaults.is_some() {
                     pass.cached_default_mask = Some(dmask);
@@ -3492,22 +3511,39 @@ fn score_core(
     let mut patterns = 0i32;
     let mut seen_year = false;
     let mut model_year = None;
-    for it in items {
+    let mask_tables = defaults.and_then(|_| default_mask_tables(db));
+    let mask_entry = match (defaults, mask_tables) {
+        (Some((vehicle_type, at)), Some(tables)) => tables
+            .get(&vehicle_type)
+            .map(|(all, by_element)| (at, *all, &**by_element)),
+        _ => None,
+    };
+    let at_limit = mask_entry.map_or(0, |(at, _, _)| at);
+    let by_element = mask_entry.map_or(&[][..], |(_, _, by_el)| by_el);
+    let mut present = 0u64;
+    for (i, it) in items.iter().enumerate() {
         let id = it.element_id;
+        if i < at_limit {
+            if let Some(&bits) = usize::try_from(id).ok().and_then(|idx| by_element.get(idx)) {
+                present |= bits;
+            }
+        }
         let val = it.value.as_ref();
-        if !val.is_empty() && weighted.insert(id) {
+        let val_non_empty = !val.is_empty();
+        if val_non_empty && weighted.insert(id) {
             if let Some(&w) = weights.get(id as usize) {
                 item_weight += w;
             }
         }
-        let src = it.source.as_ref();
-        if (simd::eq_bytes_7(src, b"Pattern")
-            || simd::eq_bytes_15(src, b"Formula Pattern")
-            || simd::eq_bytes_18(src, b"EngineModelPattern"))
-            && !val.is_empty()
-            && !simd::eq_bytes_14(val, b"Not Applicable")
-        {
-            patterns += 1;
+        if val_non_empty {
+            let src = it.source.as_ref();
+            if (simd::eq_bytes_7(src, b"Pattern")
+                || simd::eq_bytes_15(src, b"Formula Pattern")
+                || simd::eq_bytes_18(src, b"EngineModelPattern"))
+                && !simd::eq_bytes_14(val, b"Not Applicable")
+            {
+                patterns += 1;
+            }
         }
         if !seen_year && id == 29 {
             seen_year = true;
@@ -3521,14 +3557,21 @@ fn score_core(
     // no item shares, so it adds exactly its element's weight.
     let (default_weight, default_mask) = match defaults {
         Some((vehicle_type, at)) => {
-            let mask = decode::default_mask(db, vehicle_type, &items[..at]);
-            let w: i32 = db
-                .default_templates_for(vehicle_type)
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask >> i & 1 != 0)
-                .map(|(_, dv)| dv.weight)
-                .sum();
+            let mask = match mask_entry {
+                Some((_, all, _)) => all & !present,
+                None if mask_tables.is_some() => 0,
+                None => decode::default_mask(db, vehicle_type, &items[..at]),
+            };
+            let w: i32 = if mask == 0 {
+                0
+            } else {
+                db.default_templates_for(vehicle_type)
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask >> i & 1 != 0)
+                    .map(|(_, dv)| dv.weight)
+                    .sum()
+            };
             (w, mask)
         }
         None => (0, 0),
@@ -3670,10 +3713,10 @@ fn project<'a>(
     db: &'a Db,
     mut items: Vec<decode::DecodingItem<'a>>,
     defaults: DefaultRecords,
-) -> Vec<DecodedElement<'a>> {
+) -> Elements<'a> {
     let mut elements = Vec::new();
-    project_into(db, &mut items, defaults, &mut elements);
-    elements
+    let owned = project_into(db, &mut items, defaults, &mut elements);
+    Elements::from_vec_with_owned(elements, owned)
 }
 
 /// Project into `elements`: the items in output order merged with the applied
@@ -3685,7 +3728,7 @@ fn project_into<'a>(
     items: &mut [decode::DecodingItem<'a>],
     defaults: DefaultRecords,
     elements: &mut Vec<DecodedElement<'a>>,
-) {
+) -> elements::OwnedInline {
     const RANK_WORDS: usize = 4;
     const MAX_INLINE_DUPS: usize = 8;
     let mut ranked = [0u64; RANK_WORDS];
@@ -3729,13 +3772,19 @@ fn project_into<'a>(
         None => (&[][..], &[][..], 0),
     };
     if !placed {
-        project_into_slow(db, items, keys, records, mask, elements);
-        return;
+        return project_into_slow(db, items, keys, records, mask, elements);
     }
     assert_eq!(keys.len(), records.len());
     let mut next = 0usize;
+    let mut remaining_mask = mask;
+    let mut owned = if elements.is_empty() {
+        elements::OwnedInline::EMPTY
+    } else {
+        elements::OwnedInline::UNKNOWN
+    };
     elements.reserve(placed_count + mask.count_ones() as usize);
     let base = elements.len();
+    let mut out_idx = base;
     // SAFETY: `reserve` allocated at least `placed_count + mask.count_ones()`
     // spare slots; every `next` index is `< keys.len() == records.len()`; every
     // set bit in `ranked` has `rank < max_rank <= meta_by_rank.len()` and
@@ -3746,31 +3795,47 @@ fn project_into<'a>(
             while bits != 0 {
                 let rank = (word * 64 + bits.trailing_zeros() as usize) as u32;
                 bits &= bits - 1;
-                while next < keys.len() && keys.get_unchecked(next).0 < rank {
-                    if mask & keys.get_unchecked(next).1 != 0 {
+                while remaining_mask != 0 && next < keys.len() && keys.get_unchecked(next).0 < rank
+                {
+                    let bit = keys.get_unchecked(next).1;
+                    if remaining_mask & bit != 0 {
+                        remaining_mask &= !bit;
                         out.write(copy_default_record(records.get_unchecked(next)));
                         out = out.add(1);
+                        out_idx += 1;
                     }
                     next += 1;
                 }
                 let index = usize::from(*item_at.get_unchecked(rank as usize).assume_init_ref());
                 let it = items.get_unchecked_mut(index);
                 let meta = meta_by_rank.get_unchecked(rank as usize);
-                out.write(projected_item(meta, it));
+                let el = projected_item(meta, it);
+                if elements::has_owned_text(&el) {
+                    owned.record(out_idx);
+                }
+                out.write(el);
                 out = out.add(1);
+                out_idx += 1;
                 if dup_len != 0 {
                     for &(dup_rank, dup_idx) in &dups[..dup_len] {
                         if u32::from(dup_rank) == rank {
                             let dit = items.get_unchecked_mut(usize::from(dup_idx));
-                            out.write(projected_item(meta, dit));
+                            let el = projected_item(meta, dit);
+                            if elements::has_owned_text(&el) {
+                                owned.record(out_idx);
+                            }
+                            out.write(el);
                             out = out.add(1);
+                            out_idx += 1;
                         }
                     }
                 }
             }
         }
-        while next < keys.len() {
-            if mask & keys.get_unchecked(next).1 != 0 {
+        while remaining_mask != 0 && next < keys.len() {
+            let bit = keys.get_unchecked(next).1;
+            if remaining_mask & bit != 0 {
+                remaining_mask &= !bit;
                 out.write(copy_default_record(records.get_unchecked(next)));
                 out = out.add(1);
             }
@@ -3778,6 +3843,7 @@ fn project_into<'a>(
         }
         elements.set_len(out.offset_from(elements.as_ptr()) as usize);
     }
+    owned
 }
 
 #[cold]
@@ -3789,18 +3855,27 @@ fn project_into_slow<'a>(
     records: &[DecodedElement<'static>],
     mask: u64,
     elements: &mut Vec<DecodedElement<'a>>,
-) {
+) -> elements::OwnedInline {
     let mut order = ProjectionOrderScratch::take();
     fill_projection_order(&mut order, db, items);
     let projection_meta = db.projection_meta_lookup();
     let mut next = 0usize;
     let mut written = 0usize;
+    let mut remaining_mask = mask;
+    let base = elements.len();
+    let mut owned = if base == 0 {
+        elements::OwnedInline::EMPTY
+    } else {
+        elements::OwnedInline::UNKNOWN
+    };
     // Applied defaults are a subset of the mask's rows.
     elements.reserve(order.len() + mask.count_ones() as usize);
     let spare = elements.spare_capacity_mut();
     for &(rank, index) in order.iter().chain([&(u32::MAX, usize::MAX)]) {
-        while next < keys.len() && keys[next].0 < rank {
-            if mask & keys[next].1 != 0 {
+        while remaining_mask != 0 && next < keys.len() && keys[next].0 < rank {
+            let bit = keys[next].1;
+            if remaining_mask & bit != 0 {
+                remaining_mask &= !bit;
                 spare[written].write(copy_default_record(&records[next]));
                 written += 1;
             }
@@ -3810,12 +3885,25 @@ fn project_into_slow<'a>(
             break;
         };
         if let Some(meta) = projection_meta(it.element_id) {
-            spare[written].write(projected_item(meta, it));
+            let el = projected_item(meta, it);
+            if elements::has_owned_text(&el) {
+                owned.record(base + written);
+            }
+            spare[written].write(el);
             written += 1;
         }
     }
     // SAFETY: the first `written` spare slots were initialized above.
     unsafe { elements.set_len(elements.len() + written) };
+    owned
+}
+
+#[inline(always)]
+fn take_cow_fast<'a>(cow: &mut std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+    match *cow {
+        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s),
+        std::borrow::Cow::Owned(_) => std::mem::take(cow),
+    }
 }
 
 /// An item's output element, moving its owned text out of the item.
@@ -3824,13 +3912,15 @@ fn projected_item<'a>(
     meta: &'a db::ProjectionMeta,
     it: &mut decode::DecodingItem<'a>,
 ) -> DecodedElement<'a> {
-    let value = std::mem::take(&mut it.value);
-    let mut attribute_id = std::mem::take(&mut it.attribute_id);
+    let value = take_cow_fast(&mut it.value);
+    let mut attribute_id = take_cow_fast(&mut it.attribute_id);
     // Owned correction rows defer cloning `value` into `attribute_id` until
     // full projection needs it (see `append_correction`).
     if attribute_id.is_empty() && !value.is_empty() && it.source == "Corrections" {
         attribute_id = value.clone();
     }
+    let source = take_cow_fast(&mut it.source);
+    let keys = take_cow_fast(&mut it.keys);
     DecodedElement {
         group_name: &meta.group_name,
         variable: &meta.variable,
@@ -3841,10 +3931,10 @@ fn projected_item<'a>(
         code: &meta.code,
         data_type: &meta.data_type,
         decode: &meta.decode,
-        source: std::mem::take(&mut it.source),
+        source,
         pattern_id: opt_i32(it.pattern_id),
         vin_schema_id: opt_i32(it.vin_schema_id),
-        keys: std::mem::take(&mut it.keys),
+        keys,
         created_on: opt_i64(it.created_on),
         wmi_id: opt_i32(it.wmi_id),
         to_be_qced: it.to_be_qced,
@@ -3856,9 +3946,9 @@ fn project_reusing<'a>(
     items: &mut [decode::DecodingItem<'a>],
     defaults: DefaultRecords,
     elements: &mut Vec<DecodedElement<'a>>,
-) {
+) -> elements::OwnedInline {
     debug_assert!(elements.is_empty());
-    project_into(db, items, defaults, elements);
+    project_into(db, items, defaults, elements)
 }
 
 fn error_codes_csv(codes: &[i32]) -> String {
@@ -4454,11 +4544,15 @@ mod tests {
             let mut slow = Vec::new();
             let mut items_fast = items.clone();
             let mut items_slow = items.clone();
-            project_into(db, &mut items_fast, None, &mut fast);
-            project_into_slow(db, &mut items_slow, &[], &[], 0, &mut slow);
+            let owned_fast = project_into(db, &mut items_fast, None, &mut fast);
+            let owned_slow = project_into_slow(db, &mut items_slow, &[], &[], 0, &mut slow);
             assert_eq!(
                 fast, slow,
                 "project_into mismatch for dup_count={dup_count}"
+            );
+            assert_eq!(
+                owned_fast, owned_slow,
+                "project_into owned mismatch for dup_count={dup_count}"
             );
 
             let raw = RawResult {
@@ -5200,6 +5294,86 @@ mod tests {
             .map(|i| format!("1HGCM826{}HA{:06}", i % 10, i))
             .collect();
         assert!(!low_prefix_locality_ordered(&repeated_prefix, None));
+    }
+
+    #[test]
+    fn take_cow_fast_skips_writeback_for_borrowed() {
+        let mut borrowed = std::borrow::Cow::Borrowed("HONDA");
+        let ptr_before = borrowed.as_ptr();
+        let taken = take_cow_fast(&mut borrowed);
+        assert_eq!(taken, "HONDA");
+        assert_eq!(borrowed, "HONDA");
+        assert_eq!(borrowed.as_ptr(), ptr_before);
+
+        let mut owned = std::borrow::Cow::Owned(String::from("ACURA"));
+        let taken_owned = take_cow_fast(&mut owned);
+        assert!(matches!(taken_owned, std::borrow::Cow::Owned(_)));
+        assert_eq!(taken_owned, "ACURA");
+        assert!(matches!(owned, std::borrow::Cow::Owned(ref s) if s.is_empty()));
+    }
+
+    #[test]
+    fn score_core_matches_reference_default_mask_and_weights() {
+        let db = db();
+        let vt = db
+            .default_vehicle_types()
+            .next()
+            .expect("embedded db has default vehicle types");
+        let make_item =
+            |element_id: i32, value: &'static str, source: &'static str| decode::DecodingItem {
+                priority: 0,
+                element_id,
+                value: std::borrow::Cow::Borrowed(value),
+                attribute_id: std::borrow::Cow::Borrowed(""),
+                source: std::borrow::Cow::Borrowed(source),
+                pattern_id: tables::NULL_I32,
+                vin_schema_id: tables::NULL_I32,
+                keys: std::borrow::Cow::Borrowed(""),
+                created_on: tables::NULL_I64,
+                wmi_id: tables::NULL_I32,
+                to_be_qced: false,
+            };
+        let default_el = db.default_templates_for(vt)[0].element_id;
+        let items = vec![
+            make_item(26, "HONDA", "WMI"),
+            make_item(29, "2020", "ModelYear"),
+            make_item(default_el, "Displaced", "Pattern"),
+            make_item(31, "", "Pattern"),
+            make_item(32, "Not Applicable", "Formula Pattern"),
+            make_item(33, "V6", "EngineModelPattern"),
+            make_item(default_el, "AfterCutoff", "Pattern"),
+        ];
+        // Cutoff before the last item, and with caller_year bonus matching 2020.
+        let at = items.len() - 1;
+        let (ew, pat, my, dmask) = score_core(&items, Some((vt, at)), db, Some(2020));
+
+        let ref_mask = decode::default_mask(db, vt, &items[..at]);
+        assert_eq!(dmask, ref_mask);
+
+        let ref_default_weight: i32 = db
+            .default_templates_for(vt)
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ref_mask >> i & 1 != 0)
+            .map(|(_, dv)| dv.weight)
+            .sum();
+        let weights = db.element_weights();
+        let mut seen = hash::ElementSet::default();
+        let mut ref_item_weight = 0i32;
+        for it in &items {
+            if !it.value.is_empty() && seen.insert(it.element_id) {
+                if let Some(&w) = weights.get(it.element_id as usize) {
+                    ref_item_weight += w;
+                }
+            }
+        }
+        assert_eq!(ew, ref_item_weight + ref_default_weight);
+        assert_eq!(pat, 3);
+        assert_eq!(my, Some(12020));
+
+        // Also test vt with no defaults present in `default_mask_tables`.
+        let (_, _, _, empty_mask) = score_core(&items, Some((-999, at)), db, None);
+        assert_eq!(empty_mask, 0);
     }
 }
 

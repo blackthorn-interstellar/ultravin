@@ -1336,13 +1336,7 @@ impl<'a> Worker<'a> {
             return None;
         }
         self.recent_stores += 1;
-        let elements = result.elements.to_mut();
-        let spare = (elements.capacity() > elements.len() + elements.len() / 8).then(|| {
-            let exact = Vec::with_capacity(elements.len());
-            let mut spare = std::mem::replace(elements, exact);
-            elements.append(&mut spare);
-            spare
-        });
+        let spare = result.elements.shrink_if_excess();
         let result = DecodeResult {
             vin: String::new(),
             wmi: result.wmi.clone(),
