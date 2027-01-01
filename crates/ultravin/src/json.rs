@@ -786,9 +786,9 @@ impl JsonSink for FixedCursor {
                 self.cur = p.add(73);
             }
             self.push_opt_i32(model_year);
-            match error_codes {
-                &[0] => self.push_bytes(b",\"error_codes\":[0]"),
-                &[code] => {
+            match *error_codes {
+                [0] => self.push_bytes(b",\"error_codes\":[0]"),
+                [code] => {
                     self.push_bytes(b",\"error_codes\":[");
                     self.push_i32(code);
                     self.push_byte(b']');
