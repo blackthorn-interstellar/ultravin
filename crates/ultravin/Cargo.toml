@@ -32,7 +32,7 @@ arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-cast", "dep:arrow-sch
 # The dataset door (`parquet_io`): parquet in, parquet out, i.e. file I/O plus
 # column sniffing layered on `arrow`. Both are off by default so an embedder that
 # only decodes does not compile arrow.
-parquet = ["arrow", "dep:arrow-ipc", "dep:parquet"]
+parquet = ["arrow", "dep:arrow-ipc", "dep:parquet", "dep:snap"]
 # The `ultravin` command (`ultravin::cli`), as the Python wheel ships it.
 cli = ["parquet", "dep:clap"]
 
@@ -74,6 +74,7 @@ arrow-ipc = { version = "59.2", features = ["lz4"], optional = true }
 arrow-schema = { version = "59.2", optional = true }
 arrow-select = { version = "59.2", optional = true }
 parquet = { version = "59.2", default-features = false, features = ["arrow", "snap", "lz4"], optional = true }
+snap = { version = "1.1", optional = true }
 
 [build-dependencies]
 blake3 = { version = "1.8.5", features = ["pure"] }

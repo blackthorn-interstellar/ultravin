@@ -1523,6 +1523,7 @@ dependencies = [
  "rustc-demangle",
  "serde",
  "serde_json",
+ "snap",
  "ureq",
 ]
 

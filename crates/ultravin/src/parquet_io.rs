@@ -41,9 +41,17 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowColumnWriter};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
-use parquet::basic::Compression;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use parquet::schema::types::ColumnPath;
+use parquet::basic::{
+    Compression, ConvertedType, Encoding, EncodingMask, LogicalType, PageType, Type as ParquetType,
+};
+use parquet::column::page::{CompressedPage, Page, PageWriter};
+use parquet::column::writer::ColumnCloseResult;
+use parquet::file::metadata::{ColumnChunkMetaData, PageEncodingStats};
+use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use parquet::file::reader::ChunkReader;
+use parquet::file::writer::{SerializedPageWriter, SerializedRowGroupWriter, TrackedWrite};
+use parquet::schema::types::{ColumnDescPtr, ColumnPath, SchemaDescriptor};
 
 use crate::adaptive::BatchFeedback;
 use crate::arrow_io::{
@@ -1056,7 +1064,13 @@ impl ParquetSink {
                 continue;
             }
             let writers = columns.create_column_writers(groups).map_err(io)?;
-            let chunks = encode_columns(writers, &pending, encoders)?;
+            let chunks = encode_columns(
+                writers,
+                &pending,
+                file.schema_descr(),
+                file.properties(),
+                encoders,
+            )?;
             let mut group = file.next_row_group().map_err(io)?;
             for chunk in chunks {
                 chunk.append_to_row_group(&mut group).map_err(io)?;
@@ -1484,6 +1498,598 @@ fn column_encode_cost(batches: &[RecordBatch], col_idx: usize) -> usize {
     cost
 }
 
+/// Maximum distinct entries handled by the direct flat-nullable Utf8 dictionary
+/// encoder before falling back to [`ArrowColumnWriter`].
+const DIRECT_DICT_MAX_ENTRIES: usize = 4096;
+/// Maximum serialized PLAIN dictionary buffer size (1 MiB, matching Parquet's
+/// default dictionary page threshold) before falling back to [`ArrowColumnWriter`].
+const DIRECT_DICT_MAX_BYTES: usize = 1024 * 1024;
+
+/// A finished column chunk produced by either [`ArrowColumnWriter`] or the
+/// direct dictionary encoder.
+enum EncodedChunk {
+    Arrow(ArrowColumnChunk),
+    Raw {
+        bytes: Vec<u8>,
+        close: ColumnCloseResult,
+    },
+}
+
+impl EncodedChunk {
+    fn append_to_row_group<W: Write + Send>(
+        self,
+        writer: &mut SerializedRowGroupWriter<'_, W>,
+    ) -> WriteResult<()> {
+        match self {
+            EncodedChunk::Arrow(chunk) => chunk.append_to_row_group(writer),
+            EncodedChunk::Raw { bytes, close } => {
+                writer.append_column(&bytes_as_chunk_reader(bytes), close)
+            }
+        }
+    }
+}
+
+/// Move a `Vec<u8>` into a zero-copy `parquet::file::reader::ChunkReader`
+/// without taking a direct Cargo dependency on `bytes`.
+fn bytes_as_chunk_reader(data: Vec<u8>) -> impl ChunkReader {
+    match (Page::DictionaryPage {
+        buf: data.into(),
+        num_values: 0,
+        encoding: Encoding::PLAIN,
+        is_sorted: false,
+    }) {
+        Page::DictionaryPage { buf, .. } => buf,
+        _ => unreachable!(),
+    }
+}
+
+fn can_encode_utf8_dict_direct(
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> bool {
+    field.data_type() == &DataType::Utf8
+        && field.is_nullable()
+        && descr.max_rep_level() == 0
+        && descr.max_def_level() == 1
+        && descr.physical_type() == ParquetType::BYTE_ARRAY
+        && (descr.logical_type_ref() == Some(&LogicalType::String)
+            || descr.converted_type() == ConvertedType::UTF8)
+        && props.writer_version() == WriterVersion::PARQUET_1_0
+        && props.dictionary_enabled(descr.path())
+        && props.dictionary_page_encoding() == Encoding::PLAIN
+        && props.dictionary_data_page_encoding() == Encoding::RLE_DICTIONARY
+        && props.statistics_enabled(descr.path()) == EnabledStatistics::None
+        && props.bloom_filter_properties(descr.path()).is_none()
+        && matches!(
+            props.compression(descr.path()),
+            Compression::SNAPPY | Compression::UNCOMPRESSED
+        )
+}
+
+#[inline]
+fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut hash: u64 = 0;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if rem.len() >= 4 {
+        let word = u32::from_ne_bytes(rem[..4].try_into().expect("4 bytes")) as u64;
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+        for &b in &rem[4..] {
+            hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+    } else {
+        for &b in rem {
+            hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+    }
+    hash ^ (hash >> 32)
+}
+
+#[inline]
+fn push_vlq(buf: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val == 0 {
+            buf.push(byte);
+            return;
+        }
+        buf.push(byte | 0x80);
+    }
+}
+
+#[inline]
+fn push_rle_run(buf: &mut Vec<u8>, bit_width: u8, value: u16, count: usize) {
+    debug_assert!(count > 0);
+    push_vlq(buf, count << 1);
+    let nbytes = usize::from(bit_width).div_ceil(8);
+    if nbytes > 0 {
+        let le = value.to_le_bytes();
+        buf.extend_from_slice(&le[..nbytes]);
+    }
+}
+
+/// Coalescing RLE emitter for `bit_width = 1` definition levels.
+struct DefLevelRle {
+    buf: Vec<u8>,
+    has_pending: bool,
+    pending_val: u16,
+    pending_count: usize,
+}
+
+impl DefLevelRle {
+    fn new(capacity: usize) -> Self {
+        let mut buf = Vec::with_capacity(capacity);
+        // Reserve 4 bytes for the DataPage v1 LE byte-length prefix.
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        Self {
+            buf,
+            has_pending: false,
+            pending_val: 0,
+            pending_count: 0,
+        }
+    }
+
+    #[inline]
+    fn push_run(&mut self, val: u16, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.has_pending && self.pending_val == val {
+            self.pending_count += count;
+        } else {
+            if self.has_pending {
+                push_rle_run(&mut self.buf, 1, self.pending_val, self.pending_count);
+            }
+            self.has_pending = true;
+            self.pending_val = val;
+            self.pending_count = count;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.has_pending {
+            push_rle_run(&mut self.buf, 1, self.pending_val, self.pending_count);
+        }
+        let def_len = (self.buf.len() - 4) as i32;
+        self.buf[..4].copy_from_slice(&def_len.to_le_bytes());
+        self.buf
+    }
+}
+
+#[inline]
+fn pack_group_8(buf: &mut Vec<u8>, bit_width: u8, group: &[u16; 8]) {
+    let bw = usize::from(bit_width);
+    let mut acc: u64 = 0;
+    let mut bits: usize = 0;
+    for &v in group {
+        acc |= u64::from(v) << bits;
+        bits += bw;
+        while bits >= 8 {
+            buf.push(acc as u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+    debug_assert_eq!(bits, 0);
+}
+
+fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
+    const MAX_GROUPS: usize = 63;
+    let bw = usize::from(bit_width);
+    let mut bp_bytes = Vec::with_capacity(MAX_GROUPS * bw);
+    let mut bp_groups = 0usize;
+    let mut pending = [0u16; 8];
+    let mut pending_len = 0usize;
+
+    let flush_bit_packed = |out: &mut Vec<u8>, bytes: &mut Vec<u8>, groups: &mut usize| {
+        if *groups > 0 {
+            out.push(((*groups << 1) | 1) as u8);
+            out.extend_from_slice(bytes);
+            bytes.clear();
+            *groups = 0;
+        }
+    };
+
+    let mut i = 0usize;
+    while i < indices.len() {
+        let v = indices[i];
+        let mut run_end = i + 1;
+        while run_end < indices.len() && indices[run_end] == v {
+            run_end += 1;
+        }
+        let run_len = run_end - i;
+        let mut run_rem = run_len;
+        if pending_len > 0 && run_rem >= 8 {
+            let fill = (8 - pending_len).min(run_rem);
+            pending[pending_len..pending_len + fill].fill(v);
+            pending_len += fill;
+            run_rem -= fill;
+            if pending_len == 8 {
+                pack_group_8(&mut bp_bytes, bit_width, &pending);
+                bp_groups += 1;
+                pending_len = 0;
+                if bp_groups == MAX_GROUPS {
+                    flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+                }
+            }
+        }
+        if run_rem >= 8 {
+            debug_assert_eq!(pending_len, 0);
+            flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+            push_rle_run(buf, bit_width, v, run_rem);
+        } else {
+            for _ in 0..run_rem {
+                pending[pending_len] = v;
+                pending_len += 1;
+                if pending_len == 8 {
+                    pack_group_8(&mut bp_bytes, bit_width, &pending);
+                    bp_groups += 1;
+                    pending_len = 0;
+                    if bp_groups == MAX_GROUPS {
+                        flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+                    }
+                }
+            }
+        }
+        i = run_end;
+    }
+
+    if pending_len > 0 {
+        pending[pending_len..].fill(0);
+        pack_group_8(&mut bp_bytes, bit_width, &pending);
+        bp_groups += 1;
+    }
+    flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+}
+
+fn compress_page_buf(
+    buf: Vec<u8>,
+    compression: Compression,
+    encoder: &mut Option<snap::raw::Encoder>,
+) -> WriteResult<(Vec<u8>, usize)> {
+    let uncompressed_size = buf.len();
+    match compression {
+        Compression::UNCOMPRESSED => Ok((buf, uncompressed_size)),
+        Compression::SNAPPY => {
+            let enc = encoder.get_or_insert_with(snap::raw::Encoder::new);
+            let out = enc
+                .compress_vec(&buf)
+                .map_err(|e| parquet::errors::ParquetError::General(format!("snappy: {e}")))?;
+            Ok((out, uncompressed_size))
+        }
+        other => Err(parquet::errors::ParquetError::General(format!(
+            "unsupported direct compression codec: {other}"
+        ))),
+    }
+}
+
+/// Compact PLAIN-layout dictionary + open-addressed FxHash table with a 1-entry
+/// MRU fast path and lazy table/index allocation so constant columns do zero
+/// hashing and zero index-buffer writes.
+struct DirectUtf8Dict {
+    dict_buf: Vec<u8>,
+    /// `(data_start_in_dict_buf, len)` for each unique entry.
+    entries: Vec<(u32, u32)>,
+    /// Open-addressed table storing `entry_idx + 1` (`0` = empty). Allocated
+    /// lazily when the 2nd distinct value is inserted.
+    slots: Vec<u32>,
+    /// Row indices for non-null values. Allocated lazily when the 2nd distinct
+    /// value is inserted; for 0 or 1 distinct values, `total_non_null` suffices.
+    indices: Vec<u16>,
+    total_non_null: usize,
+    non_null_hint: usize,
+    last_idx: u16,
+    last_start: usize,
+    last_len: usize,
+    max_dict_bytes: usize,
+}
+
+impl DirectUtf8Dict {
+    fn new(non_null_hint: usize, max_dict_bytes: usize) -> Self {
+        Self {
+            dict_buf: Vec::new(),
+            entries: Vec::new(),
+            slots: Vec::new(),
+            indices: Vec::new(),
+            total_non_null: 0,
+            non_null_hint,
+            last_idx: 0,
+            last_start: 0,
+            last_len: 0,
+            max_dict_bytes,
+        }
+    }
+
+    #[inline]
+    fn entry_bytes(&self, idx: usize) -> &[u8] {
+        let (start, len) = self.entries[idx];
+        let s = start as usize;
+        &self.dict_buf[s..s + len as usize]
+    }
+
+    #[inline]
+    fn push(&mut self, val: &[u8]) -> bool {
+        if self.entries.is_empty() {
+            let Some(idx) = self.append_entry(val) else {
+                return false;
+            };
+            self.last_idx = idx;
+            self.total_non_null += 1;
+            return true;
+        }
+        // 1-entry MRU check: 100% hit rate with 0 hashes on constant columns.
+        if val == &self.dict_buf[self.last_start..self.last_start + self.last_len] {
+            if !self.indices.is_empty() {
+                self.indices.push(self.last_idx);
+            }
+            self.total_non_null += 1;
+            return true;
+        }
+        self.push_slow(val)
+    }
+
+    #[inline(never)]
+    fn push_slow(&mut self, val: &[u8]) -> bool {
+        if self.slots.is_empty() {
+            self.slots.resize(32, 0);
+            let h = fx_hash_bytes(self.entry_bytes(0));
+            let mask = self.slots.len() - 1;
+            self.slots[(h as usize) & mask] = 1;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = (fx_hash_bytes(val) as usize) & mask;
+        let idx = loop {
+            let entry = self.slots[slot];
+            if entry == 0 {
+                let Some(new_idx) = self.append_entry(val) else {
+                    return false;
+                };
+                self.slots[slot] = u32::from(new_idx) + 1;
+                if self.entries.len() * 4 > self.slots.len() * 3 {
+                    self.grow_table();
+                }
+                break new_idx;
+            }
+            let cand = (entry - 1) as usize;
+            if self.entry_bytes(cand) == val {
+                break cand as u16;
+            }
+            slot = (slot + 1) & mask;
+        };
+        let (start, len) = self.entries[idx as usize];
+        self.last_idx = idx;
+        self.last_start = start as usize;
+        self.last_len = len as usize;
+        if self.indices.is_empty() {
+            self.indices = Vec::with_capacity(self.non_null_hint.max(self.total_non_null + 1));
+            self.indices.resize(self.total_non_null, 0);
+        }
+        self.indices.push(idx);
+        self.total_non_null += 1;
+        true
+    }
+
+    fn append_entry(&mut self, val: &[u8]) -> Option<u16> {
+        if self.entries.len() >= DIRECT_DICT_MAX_ENTRIES || val.len() > u32::MAX as usize {
+            return None;
+        }
+        let new_len = self
+            .dict_buf
+            .len()
+            .saturating_add(4)
+            .saturating_add(val.len());
+        if new_len > self.max_dict_bytes {
+            return None;
+        }
+        let idx = self.entries.len() as u16;
+        let len_u32 = val.len() as u32;
+        self.dict_buf.extend_from_slice(&len_u32.to_le_bytes());
+        let start = self.dict_buf.len() as u32;
+        self.dict_buf.extend_from_slice(val);
+        self.entries.push((start, len_u32));
+        self.last_start = start as usize;
+        self.last_len = val.len();
+        Some(idx)
+    }
+
+    fn grow_table(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let mask = new_cap - 1;
+        let mut new_slots = vec![0u32; new_cap];
+        for i in 0..self.entries.len() {
+            let mut slot = (fx_hash_bytes(self.entry_bytes(i)) as usize) & mask;
+            while new_slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            new_slots[slot] = (i as u32) + 1;
+        }
+        self.slots = new_slots;
+    }
+}
+
+/// Directly encode a flat nullable `Utf8` dictionary-enabled column as a single
+/// dictionary page (`PLAIN`) plus a single DataPage v1 (`RLE_DICTIONARY`, `RLE`
+/// def levels, no statistics). Returns `Ok(None)` when the column is empty,
+/// ineligible, or exceeds the dictionary entry/byte caps so the caller falls
+/// back to [`ArrowColumnWriter`].
+fn encode_utf8_dict_direct(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> WriteResult<Option<EncodedChunk>> {
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    let mut total_rows = 0usize;
+    let mut non_null_total = 0usize;
+    for batch in batches {
+        let col = batch.column(col_idx);
+        total_rows = total_rows.saturating_add(col.len());
+        non_null_total = non_null_total.saturating_add(col.len().saturating_sub(col.null_count()));
+    }
+    if total_rows == 0 || u32::try_from(total_rows).is_err() {
+        return Ok(None);
+    }
+
+    let max_dict_bytes = props
+        .dictionary_page_size_limit()
+        .min(DIRECT_DICT_MAX_BYTES);
+    let mut dict = DirectUtf8Dict::new(non_null_total, max_dict_bytes);
+    let mut def_encoder = DefLevelRle::new(64);
+
+    for batch in batches {
+        let arr = batch.column(col_idx).as_string::<i32>();
+        let len = arr.len();
+        if len == 0 {
+            continue;
+        }
+        let null_count = arr.null_count();
+        if null_count == len {
+            def_encoder.push_run(0, len);
+            continue;
+        }
+        let offsets = arr.value_offsets();
+        let data = arr.value_data();
+        if null_count == 0 {
+            def_encoder.push_run(1, len);
+            for i in 0..len {
+                let start = offsets[i] as usize;
+                let end = offsets[i + 1] as usize;
+                if !dict.push(&data[start..end]) {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let nulls = arr.nulls().expect("null_count > 0");
+            let mut pos = 0usize;
+            for (run_start, run_end) in nulls.valid_slices() {
+                if run_start > pos {
+                    def_encoder.push_run(0, run_start - pos);
+                }
+                def_encoder.push_run(1, run_end - run_start);
+                for i in run_start..run_end {
+                    let start = offsets[i] as usize;
+                    let end = offsets[i + 1] as usize;
+                    if !dict.push(&data[start..end]) {
+                        return Ok(None);
+                    }
+                }
+                pos = run_end;
+            }
+            if pos < len {
+                def_encoder.push_run(0, len - pos);
+            }
+        }
+    }
+
+    let mut page_buf = def_encoder.finish();
+
+    let num_dict_entries = dict.entries.len();
+    let bit_width = if num_dict_entries <= 1 {
+        0u8
+    } else {
+        (usize::BITS - (num_dict_entries - 1).leading_zeros()) as u8
+    };
+    page_buf.push(bit_width);
+    if num_dict_entries == 1 {
+        push_rle_run(&mut page_buf, 0, 0, dict.total_non_null);
+    } else if num_dict_entries > 1 {
+        encode_rle_indices(&mut page_buf, bit_width, &dict.indices);
+    }
+
+    let compression = props.compression(descr.path());
+    let mut snappy = None;
+    let (dict_bytes, dict_uncompressed_size) =
+        compress_page_buf(dict.dict_buf, compression, &mut snappy)?;
+    let (data_bytes, data_uncompressed_size) =
+        compress_page_buf(page_buf, compression, &mut snappy)?;
+
+    let mut tracked = TrackedWrite::new(Vec::new());
+    let (dict_spec, data_spec) = {
+        let mut page_writer = SerializedPageWriter::new(&mut tracked);
+        let dict_page = CompressedPage::new(
+            Page::DictionaryPage {
+                buf: dict_bytes.into(),
+                num_values: num_dict_entries as u32,
+                encoding: Encoding::PLAIN,
+                is_sorted: false,
+            },
+            dict_uncompressed_size,
+        );
+        let dict_spec = page_writer.write_page(dict_page)?;
+        let data_page = CompressedPage::new(
+            Page::DataPage {
+                buf: data_bytes.into(),
+                num_values: total_rows as u32,
+                encoding: Encoding::RLE_DICTIONARY,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+            data_uncompressed_size,
+        );
+        let data_spec = page_writer.write_page(data_page)?;
+        page_writer.close()?;
+        (dict_spec, data_spec)
+    };
+    let bytes = tracked.into_inner()?;
+
+    let total_compressed_size = (dict_spec.compressed_size + data_spec.compressed_size) as i64;
+    let total_uncompressed_size =
+        (dict_spec.uncompressed_size + data_spec.uncompressed_size) as i64;
+    let bytes_written = dict_spec.bytes_written + data_spec.bytes_written;
+    let encodings = [Encoding::RLE_DICTIONARY, Encoding::PLAIN, Encoding::RLE];
+    let metadata = ColumnChunkMetaData::builder(descr.clone())
+        .set_compression(compression)
+        .set_encodings_mask(EncodingMask::new_from_encodings(encodings.iter()))
+        .set_page_encoding_stats(vec![
+            PageEncodingStats {
+                page_type: PageType::DICTIONARY_PAGE,
+                encoding: Encoding::PLAIN,
+                count: 1,
+            },
+            PageEncodingStats {
+                page_type: PageType::DATA_PAGE,
+                encoding: Encoding::RLE_DICTIONARY,
+                count: 1,
+            },
+        ])
+        .set_total_compressed_size(total_compressed_size)
+        .set_total_uncompressed_size(total_uncompressed_size)
+        .set_num_values(total_rows as i64)
+        .set_dictionary_page_offset(Some(dict_spec.offset as i64))
+        .set_data_page_offset(data_spec.offset as i64)
+        .build()?;
+
+    let offset_index = (!props.offset_index_disabled()).then(|| OffsetIndexMetaData {
+        page_locations: vec![PageLocation {
+            offset: data_spec.offset as i64,
+            compressed_page_size: data_spec.compressed_size as i32,
+            first_row_index: 0,
+        }],
+        unencoded_byte_array_data_bytes: None,
+    });
+
+    Ok(Some(EncodedChunk::Raw {
+        bytes,
+        close: ColumnCloseResult {
+            bytes_written,
+            rows_written: total_rows as u64,
+            metadata,
+            bloom_filter: None,
+            column_index: None,
+            offset_index,
+        },
+    }))
+}
+
 /// Encode column `i` of every batch with `writers[i]` on `encoders`, using
 /// cost-weighted LPT ordering and per-column dynamic scheduling, and return
 /// the finished chunks in schema order. Every column is flat, one parquet leaf
@@ -1491,12 +2097,19 @@ fn column_encode_cost(batches: &[RecordBatch], col_idx: usize) -> usize {
 fn encode_columns(
     writers: Vec<ArrowColumnWriter>,
     batches: &[RecordBatch],
+    parquet_schema: &SchemaDescriptor,
+    props: &WriterProperties,
     encoders: &rayon::ThreadPool,
-) -> Result<Vec<ArrowColumnChunk>, ParquetError> {
+) -> Result<Vec<EncodedChunk>, ParquetError> {
     use rayon::prelude::*;
     let schema = batches[0].schema();
     let num_cols = writers.len();
     assert_eq!(num_cols, schema.fields().len(), "one leaf per column");
+    assert_eq!(
+        num_cols,
+        parquet_schema.num_columns(),
+        "one leaf per column"
+    );
     let mut active: Vec<(usize, usize, ArrowColumnWriter)> = Vec::with_capacity(num_cols);
     let mut nulls: Vec<(usize, ArrowColumnWriter)> = Vec::new();
     for (i, writer) in writers.into_iter().enumerate() {
@@ -1516,14 +2129,20 @@ fn encode_columns(
     work.extend(active.into_iter().map(|(_, i, w)| (i, w)));
     work.extend(nulls);
     let encode = |(i, mut writer): (usize, ArrowColumnWriter)| {
+        let descr = parquet_schema.column(i);
+        if can_encode_utf8_dict_direct(schema.field(i), &descr, props) {
+            if let Some(chunk) = encode_utf8_dict_direct(batches, i, &descr, props)? {
+                return Ok((i, chunk));
+            }
+        }
         for batch in batches {
             for leaf in compute_leaves(schema.field(i), batch.column(i))? {
                 writer.write(&leaf)?;
             }
         }
-        writer.close().map(|chunk| (i, chunk))
+        writer.close().map(|chunk| (i, EncodedChunk::Arrow(chunk)))
     };
-    let encoded: Vec<(usize, ArrowColumnChunk)> = encoders
+    let encoded: Vec<(usize, EncodedChunk)> = encoders
         .install(|| {
             work.into_par_iter()
                 .with_max_len(1)
@@ -1531,7 +2150,7 @@ fn encode_columns(
                 .collect::<Result<_, _>>()
         })
         .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))?;
-    let mut ordered: Vec<Option<ArrowColumnChunk>> = (0..num_cols).map(|_| None).collect();
+    let mut ordered: Vec<Option<EncodedChunk>> = (0..num_cols).map(|_| None).collect();
     for (i, chunk) in encoded {
         ordered[i] = Some(chunk);
     }
@@ -3998,5 +4617,328 @@ mod tests {
         let got = read_all(&dst);
         let expected = arrow_select::concat::concat_batches(&schema, &batches).expect("concat");
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn encode_utf8_dict_direct_matches_arrow_writer_and_metadata() {
+        use parquet::file::writer::SerializedFileWriter;
+
+        let make_props = |compression: Compression| {
+            WriterProperties::builder()
+                .set_compression(compression)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .build()
+        };
+        let make_col = |name: &str, values: Vec<Option<&str>>| {
+            (
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(StringArray::from(values)) as ArrayRef,
+            )
+        };
+
+        let write_direct_vs_arrow = |batches: &[RecordBatch], compression: Compression| {
+            let schema = batches[0].schema();
+            let props = make_props(compression);
+            let dir = Scratch::new();
+
+            // Reference file via ArrowWriter.
+            let ref_path = dir.join("ref.parquet");
+            {
+                let mut w = ArrowWriter::try_new(
+                    File::create(&ref_path).unwrap(),
+                    schema.clone(),
+                    Some(props.clone()),
+                )
+                .unwrap();
+                for b in batches {
+                    w.write(b).unwrap();
+                }
+                w.close().unwrap();
+            }
+
+            // Direct file via encode_utf8_dict_direct (with Arrow fallback when None).
+            let direct_path = dir.join("direct.parquet");
+            let mut used_direct = Vec::new();
+            {
+                let arrow = ArrowWriter::try_new(
+                    File::create(&direct_path).unwrap(),
+                    schema.clone(),
+                    Some(props.clone()),
+                )
+                .unwrap();
+                let (mut file, factory): (SerializedFileWriter<File>, _) =
+                    arrow.into_serialized_writer().unwrap();
+                let writers = factory.create_column_writers(0).unwrap();
+                let descrs: Vec<_> = (0..writers.len())
+                    .map(|i| file.schema_descr().column(i))
+                    .collect();
+                let mut group = file.next_row_group().unwrap();
+                for (i, mut writer) in writers.into_iter().enumerate() {
+                    let descr = &descrs[i];
+                    assert!(can_encode_utf8_dict_direct(schema.field(i), descr, &props));
+                    let chunk = match encode_utf8_dict_direct(batches, i, descr, &props).unwrap() {
+                        Some(raw) => {
+                            used_direct.push(true);
+                            raw
+                        }
+                        None => {
+                            used_direct.push(false);
+                            for b in batches {
+                                for leaf in compute_leaves(schema.field(i), b.column(i)).unwrap() {
+                                    writer.write(&leaf).unwrap();
+                                }
+                            }
+                            EncodedChunk::Arrow(writer.close().unwrap())
+                        }
+                    };
+                    chunk.append_to_row_group(&mut group).unwrap();
+                }
+                group.close().unwrap();
+                file.close().unwrap();
+            }
+
+            // Exact row-for-row and schema-for-schema parity.
+            let ref_builder =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&ref_path).unwrap()).unwrap();
+            let direct_builder =
+                ParquetRecordBatchReaderBuilder::try_new(File::open(&direct_path).unwrap())
+                    .unwrap();
+            assert_eq!(ref_builder.schema(), direct_builder.schema());
+            assert_eq!(
+                ref_builder.metadata().num_row_groups(),
+                direct_builder.metadata().num_row_groups()
+            );
+
+            let ref_rg = ref_builder.metadata().row_group(0);
+            let direct_rg = direct_builder.metadata().row_group(0);
+            assert_eq!(ref_rg.num_rows(), direct_rg.num_rows());
+            for (i, &was_direct) in used_direct.iter().enumerate() {
+                let dm = direct_rg.column(i);
+                assert_eq!(dm.num_values(), ref_rg.column(i).num_values());
+                assert!(dm.statistics().is_none());
+                if was_direct {
+                    assert_eq!(dm.compression(), compression);
+                    assert!(dm.dictionary_page_offset().is_some());
+                    assert!(dm.data_page_offset() > dm.dictionary_page_offset().unwrap());
+                    let encs: Vec<Encoding> = dm.encodings().collect();
+                    assert!(encs.contains(&Encoding::RLE_DICTIONARY), "{encs:?}");
+                    assert!(encs.contains(&Encoding::PLAIN), "{encs:?}");
+                    assert!(encs.contains(&Encoding::RLE), "{encs:?}");
+                }
+            }
+
+            let got = read_all(&direct_path);
+            let want = read_all(&ref_path);
+            assert_eq!(got, want);
+            used_direct
+        };
+
+        for compression in [Compression::SNAPPY, Compression::UNCOMPRESSED] {
+            // Single batch covering all-null, constant (bit_width = 0),
+            // constant + interleaved nulls, 2 distinct, 16 distinct, 200 distinct,
+            // empty strings mixed with nulls and multibyte UTF-8.
+            let n = 250usize;
+            let distinct_200: Vec<String> = (0..200).map(|i| format!("val_{i:03}")).collect();
+            let distinct_200_vals: Vec<Option<&str>> = (0..n)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        None
+                    } else {
+                        Some(distinct_200[i % 200].as_str())
+                    }
+                })
+                .collect();
+            let distinct_16: Vec<String> = (0..16).map(|i| format!("k{i}")).collect();
+            let distinct_16_vals: Vec<Option<&str>> =
+                (0..n).map(|i| Some(distinct_16[i % 16].as_str())).collect();
+            let distinct_2_vals: Vec<Option<&str>> = (0..n)
+                .map(|i| Some(if i % 3 == 0 { "yes" } else { "no" }))
+                .collect();
+            let const_nulls_vals: Vec<Option<&str>> = (0..n)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        None
+                    } else {
+                        Some("Not Applicable")
+                    }
+                })
+                .collect();
+            let utf8_empty_vals: Vec<Option<&str>> = (0..n)
+                .map(|i| match i % 5 {
+                    0 => None,
+                    1 => Some(""),
+                    2 => Some("café"),
+                    3 => Some("🚗"),
+                    _ => Some("日本語テスト"),
+                })
+                .collect();
+            let cols = vec![
+                make_col("all_null", vec![None; n]),
+                make_col("constant", vec![Some("Not Applicable"); n]),
+                make_col("const_nulls", const_nulls_vals),
+                make_col("two", distinct_2_vals),
+                make_col("sixteen", distinct_16_vals),
+                make_col("two_hundred", distinct_200_vals),
+                make_col("utf8_empty", utf8_empty_vals),
+            ];
+            let schema = Arc::new(Schema::new(
+                cols.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(),
+            ));
+            let batch =
+                RecordBatch::try_new(schema, cols.into_iter().map(|(_, a)| a).collect()).unwrap();
+            let used = write_direct_vs_arrow(&[batch], compression);
+            assert!(used.iter().all(|&u| u), "expected all direct: {used:?}");
+
+            let mut mixed_runs: Vec<Option<&str>> =
+                vec![Some("a"), Some("b"), Some("c"), Some("d"), Some("e")];
+            // Mid-stream bit-packed -> RLE run transition (pending_len = 5, run_len = 12).
+            mixed_runs.extend(std::iter::repeat_n(Some("run"), 12));
+            mixed_runs.extend([Some("b"), Some("c"), Some("d")]);
+            // Run of 9 after pending_len = 3 (remaining 4 < 8).
+            mixed_runs.extend(std::iter::repeat_n(Some("tail"), 9));
+            // Trigger MAX_GROUPS (63 * 8 = 504) flush boundary with nulls interleaved.
+            for i in 0..600 {
+                mixed_runs.push(if i % 37 == 0 {
+                    None
+                } else {
+                    Some(distinct_200[i % 200].as_str())
+                });
+            }
+            let mixed_schema = Arc::new(Schema::new(vec![Field::new(
+                "mixed_runs",
+                DataType::Utf8,
+                true,
+            )]));
+            let mixed_batch = RecordBatch::try_new(
+                mixed_schema,
+                vec![Arc::new(StringArray::from(mixed_runs)) as ArrayRef],
+            )
+            .unwrap();
+            let used = write_direct_vs_arrow(&[mixed_batch], compression);
+            assert_eq!(used, vec![true]);
+
+            // Multi-batch including sliced arrays with non-zero offsets.
+            let b_schema = Arc::new(Schema::new(vec![
+                Field::new("s", DataType::Utf8, true),
+                Field::new("only_empty", DataType::Utf8, true),
+            ]));
+            let s1_full = StringArray::from(vec![
+                Some("drop0"),
+                Some("alpha"),
+                None,
+                Some("alpha"),
+                Some("β"),
+                Some("drop1"),
+            ]);
+            let s2_full = StringArray::from(vec![
+                Some("drop2"),
+                None,
+                None,
+                Some("γ"),
+                Some(""),
+                Some("α"),
+            ]);
+            let e1_full = StringArray::from(vec![Some("drop"), Some(""), Some(""), Some("")]);
+            let e2_full = StringArray::from(vec![Some("x"), Some(""), None, Some("")]);
+            let b1 = RecordBatch::try_new(
+                b_schema.clone(),
+                vec![
+                    Arc::new(s1_full.slice(1, 3)) as ArrayRef,
+                    Arc::new(e1_full.slice(1, 3)) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let b2 = RecordBatch::try_new(
+                b_schema,
+                vec![
+                    Arc::new(s2_full.slice(2, 3)) as ArrayRef,
+                    Arc::new(e2_full.slice(1, 3)) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let used = write_direct_vs_arrow(&[b1, b2], compression);
+            assert!(used.iter().all(|&u| u), "expected all direct: {used:?}");
+
+            // > 4096 distinct values must cleanly fall back to ArrowColumnWriter.
+            let high_vals: Vec<String> = (0..4100).map(|i| format!("unique_{i:04}")).collect();
+            let high_schema = Arc::new(Schema::new(vec![Field::new("high", DataType::Utf8, true)]));
+            let high_batch = RecordBatch::try_new(
+                high_schema,
+                vec![Arc::new(StringArray::from_iter_values(
+                    high_vals.iter().map(String::as_str),
+                )) as ArrayRef],
+            )
+            .unwrap();
+            let used = write_direct_vs_arrow(&[high_batch], compression);
+            assert_eq!(used, vec![false]);
+        }
+
+        // Oversized dict (> dictionary_page_size_limit) falls back cleanly.
+        let tiny_props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_dictionary_page_size_limit(16)
+            .build();
+        let schema = Arc::new(Schema::new(vec![Field::new("big", DataType::Utf8, true)]));
+        let big_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                Some("aaaaaaaaaaaa"),
+                Some("bbbbbbbbbbbb"),
+            ])) as ArrayRef],
+        )
+        .unwrap();
+        let dir = Scratch::new();
+        let arrow = ArrowWriter::try_new(
+            File::create(dir.join("tmp.parquet")).unwrap(),
+            schema,
+            Some(tiny_props.clone()),
+        )
+        .unwrap();
+        let (file, _) = arrow.into_serialized_writer().unwrap();
+        let descr = file.schema_descr().column(0);
+        assert!(
+            encode_utf8_dict_direct(&[big_batch], 0, &descr, &tiny_props)
+                .unwrap()
+                .is_none()
+        );
+
+        // Ineligible columns (non-nullable, dict disabled, non-Utf8, LZ4_RAW, stats enabled).
+        let check_ineligible = |field: Field, props: WriterProperties| {
+            let schema = Arc::new(Schema::new(vec![field.clone()]));
+            let dir = Scratch::new();
+            let arrow = ArrowWriter::try_new(
+                File::create(dir.join("inelig.parquet")).unwrap(),
+                schema,
+                Some(props.clone()),
+            )
+            .unwrap();
+            let (file, _) = arrow.into_serialized_writer().unwrap();
+            let descr = file.schema_descr().column(0);
+            assert!(!can_encode_utf8_dict_direct(&field, &descr, &props));
+        };
+        let base = make_props(Compression::SNAPPY);
+        check_ineligible(Field::new("nn", DataType::Utf8, false), base.clone());
+        check_ineligible(Field::new("num", DataType::Int64, true), base);
+        check_ineligible(
+            Field::new("nodict", DataType::Utf8, true),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_column_dictionary_enabled(ColumnPath::from("nodict"), false)
+                .build(),
+        );
+        check_ineligible(
+            Field::new("lz4", DataType::Utf8, true),
+            make_props(Compression::LZ4_RAW),
+        );
+        check_ineligible(
+            Field::new("stats", DataType::Utf8, true),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::Chunk)
+                .build(),
+        );
     }
 }
