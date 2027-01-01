@@ -7586,56 +7586,91 @@ fn compact_chunks(
             const VEHICLE_DIRECT_CHUNK: usize = 8_192;
             let id_base = crate::result_cache::alloc_id_block(inputs.len() as u64);
             let ids: Vec<u64> = (id_base..id_base + inputs.len() as u64).collect();
-            let indices: Vec<usize> = match order {
-                Some(order) => order.into_iter().map(|i| i as usize).collect(),
-                None => (0..inputs.len()).collect(),
-            };
             let current_year = crate::current_year_at(now_micros);
             let failed = AtomicBool::new(false);
-            crate::install_batch_work(|| {
-                indices.par_chunks(VEHICLE_DIRECT_CHUNK).for_each_init(
-                    || {
-                        (
-                            crate::DecodeWorkspace::default(),
-                            DirectDefaultCache::default(),
-                        )
-                    },
-                    |(workspace, default_cache), chunk| {
-                        if failed.load(Relaxed) {
-                            return;
-                        }
-                        let mut batch = DirectVehicleBatch::new(
-                            vehicles.projection.metas(),
-                            vehicles.has_year,
-                            chunk.len(),
-                        );
-                        for &index in chunk {
-                            let id = id_base + index as u64;
-                            let caller_year = crate::year_at(years, index);
-                            let raw = crate::decode_items_with_workspace(
-                                db,
-                                inputs[index],
-                                now_micros,
-                                current_year,
-                                caller_year,
-                                workspace,
-                            );
-                            batch.push_raw(
-                                vehicles.direct_proj,
-                                default_cache,
-                                db,
-                                id,
-                                caller_year,
-                                raw,
-                                workspace,
-                            );
-                        }
-                        batch.finish_rows();
-                        if feeds.vehicles.send(Ok(batch)).is_err() {
-                            failed.store(true, Relaxed);
-                        }
-                    },
+            let decode_direct = |workspace: &mut crate::DecodeWorkspace<'_>,
+                                 default_cache: &mut DirectDefaultCache,
+                                 index: usize,
+                                 batch: &mut DirectVehicleBatch| {
+                let id = id_base + index as u64;
+                let caller_year = crate::year_at(years, index);
+                let raw = crate::decode_items_with_workspace(
+                    db,
+                    inputs[index],
+                    now_micros,
+                    current_year,
+                    caller_year,
+                    workspace,
                 );
+                batch.push_raw(
+                    vehicles.direct_proj,
+                    default_cache,
+                    db,
+                    id,
+                    caller_year,
+                    raw,
+                    workspace,
+                );
+            };
+            crate::install_batch_work(|| match order.as_deref() {
+                Some(order) => {
+                    order.par_chunks(VEHICLE_DIRECT_CHUNK).for_each_init(
+                        || {
+                            (
+                                crate::DecodeWorkspace::default(),
+                                DirectDefaultCache::default(),
+                            )
+                        },
+                        |(workspace, default_cache), chunk| {
+                            if failed.load(Relaxed) {
+                                return;
+                            }
+                            let mut batch = DirectVehicleBatch::new(
+                                vehicles.projection.metas(),
+                                vehicles.has_year,
+                                chunk.len(),
+                            );
+                            for &index in chunk {
+                                decode_direct(workspace, default_cache, index as usize, &mut batch);
+                            }
+                            batch.finish_rows();
+                            if feeds.vehicles.send(Ok(batch)).is_err() {
+                                failed.store(true, Relaxed);
+                            }
+                        },
+                    );
+                }
+                None => {
+                    let total = inputs.len();
+                    let chunk_count = total.div_ceil(VEHICLE_DIRECT_CHUNK);
+                    (0..chunk_count).into_par_iter().for_each_init(
+                        || {
+                            (
+                                crate::DecodeWorkspace::default(),
+                                DirectDefaultCache::default(),
+                            )
+                        },
+                        |(workspace, default_cache), chunk_idx| {
+                            if failed.load(Relaxed) {
+                                return;
+                            }
+                            let start = chunk_idx * VEHICLE_DIRECT_CHUNK;
+                            let end = (start + VEHICLE_DIRECT_CHUNK).min(total);
+                            let mut batch = DirectVehicleBatch::new(
+                                vehicles.projection.metas(),
+                                vehicles.has_year,
+                                end - start,
+                            );
+                            for index in start..end {
+                                decode_direct(workspace, default_cache, index, &mut batch);
+                            }
+                            batch.finish_rows();
+                            if feeds.vehicles.send(Ok(batch)).is_err() {
+                                failed.store(true, Relaxed);
+                            }
+                        },
+                    );
+                }
             });
             inputs_buf.clear();
             if failed.load(Relaxed) {
