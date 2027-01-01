@@ -2301,6 +2301,38 @@ impl Base {
     }
 }
 
+/// Copy 64 non-overlapping bytes from `src` to `dst` in one 4-load, 4-store burst.
+///
+/// # Safety
+/// `src` must be readable for 64 bytes, `dst` must be writable for 64 bytes,
+/// and the regions must not overlap.
+#[inline(always)]
+unsafe fn copy_64_bytes(src: *const u8, dst: *mut u8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld1q_u8, vst1q_u8};
+        let a = vld1q_u8(src);
+        let b = vld1q_u8(src.add(16));
+        let c = vld1q_u8(src.add(32));
+        let d = vld1q_u8(src.add(48));
+        vst1q_u8(dst, a);
+        vst1q_u8(dst.add(16), b);
+        vst1q_u8(dst.add(32), c);
+        vst1q_u8(dst.add(48), d);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let a = std::ptr::read_unaligned(src.cast::<u128>());
+        let b = std::ptr::read_unaligned(src.add(16).cast::<u128>());
+        let c = std::ptr::read_unaligned(src.add(32).cast::<u128>());
+        let d = std::ptr::read_unaligned(src.add(48).cast::<u128>());
+        std::ptr::write_unaligned(dst.cast::<u128>(), a);
+        std::ptr::write_unaligned(dst.add(16).cast::<u128>(), b);
+        std::ptr::write_unaligned(dst.add(32).cast::<u128>(), c);
+        std::ptr::write_unaligned(dst.add(48).cast::<u128>(), d);
+    }
+}
+
 /// Copy `len` non-overlapping bytes from `src` to `dst`, keeping 33..=512 byte
 /// JSON template/literal copies inline instead of falling back to libc `memmove`.
 ///
@@ -2314,40 +2346,64 @@ unsafe fn copy_json_bytes(src: *const u8, dst: *mut u8, len: usize) {
         crate::simd::copy_short_nonoverlapping(src, dst, len);
     } else if len <= 64 {
         // Overlapping 4x16-byte loads/stores; read all before writing.
-        let a = std::ptr::read_unaligned(src.cast::<u128>());
-        let b = std::ptr::read_unaligned(src.add(16).cast::<u128>());
-        let c = std::ptr::read_unaligned(src.add(len - 32).cast::<u128>());
-        let d = std::ptr::read_unaligned(src.add(len - 16).cast::<u128>());
-        std::ptr::write_unaligned(dst.cast::<u128>(), a);
-        std::ptr::write_unaligned(dst.add(16).cast::<u128>(), b);
-        std::ptr::write_unaligned(dst.add(len - 32).cast::<u128>(), c);
-        std::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), d);
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{vld1q_u8, vst1q_u8};
+            let a = vld1q_u8(src);
+            let b = vld1q_u8(src.add(16));
+            let c = vld1q_u8(src.add(len - 32));
+            let d = vld1q_u8(src.add(len - 16));
+            vst1q_u8(dst, a);
+            vst1q_u8(dst.add(16), b);
+            vst1q_u8(dst.add(len - 32), c);
+            vst1q_u8(dst.add(len - 16), d);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let a = std::ptr::read_unaligned(src.cast::<u128>());
+            let b = std::ptr::read_unaligned(src.add(16).cast::<u128>());
+            let c = std::ptr::read_unaligned(src.add(len - 32).cast::<u128>());
+            let d = std::ptr::read_unaligned(src.add(len - 16).cast::<u128>());
+            std::ptr::write_unaligned(dst.cast::<u128>(), a);
+            std::ptr::write_unaligned(dst.add(16).cast::<u128>(), b);
+            std::ptr::write_unaligned(dst.add(len - 32).cast::<u128>(), c);
+            std::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), d);
+        }
     } else if len <= 512 {
         // 64-byte unrolled loop + overlapping 64-byte tail.
         let mut off = 0usize;
         let body = len - 64;
         while off < body {
-            let a = std::ptr::read_unaligned(src.add(off).cast::<u128>());
-            let b = std::ptr::read_unaligned(src.add(off + 16).cast::<u128>());
-            let c = std::ptr::read_unaligned(src.add(off + 32).cast::<u128>());
-            let d = std::ptr::read_unaligned(src.add(off + 48).cast::<u128>());
-            std::ptr::write_unaligned(dst.add(off).cast::<u128>(), a);
-            std::ptr::write_unaligned(dst.add(off + 16).cast::<u128>(), b);
-            std::ptr::write_unaligned(dst.add(off + 32).cast::<u128>(), c);
-            std::ptr::write_unaligned(dst.add(off + 48).cast::<u128>(), d);
+            copy_64_bytes(src.add(off), dst.add(off));
             off += 64;
         }
-        let e = std::ptr::read_unaligned(src.add(body).cast::<u128>());
-        let f = std::ptr::read_unaligned(src.add(body + 16).cast::<u128>());
-        let g = std::ptr::read_unaligned(src.add(body + 32).cast::<u128>());
-        let h = std::ptr::read_unaligned(src.add(body + 48).cast::<u128>());
-        std::ptr::write_unaligned(dst.add(body).cast::<u128>(), e);
-        std::ptr::write_unaligned(dst.add(body + 16).cast::<u128>(), f);
-        std::ptr::write_unaligned(dst.add(body + 32).cast::<u128>(), g);
-        std::ptr::write_unaligned(dst.add(body + 48).cast::<u128>(), h);
+        copy_64_bytes(src.add(body), dst.add(body));
     } else {
         std::ptr::copy_nonoverlapping(src, dst, len);
     }
+}
+
+/// Copy `len` non-overlapping bytes from `src` to `dst` using an inline
+/// 64-byte unrolled loop + overlapping 64-byte tail for `len >= 64` (falling
+/// back to [`copy_json_bytes`] for `< 64`).
+///
+/// # Safety
+/// `src` must be readable for `len` bytes, `dst` must be writable for `len`
+/// bytes, and the regions must not overlap.
+#[inline(always)]
+pub(crate) unsafe fn copy_large_json_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    debug_assert!((src as usize).abs_diff(dst as usize) >= len);
+    if len < 64 {
+        copy_json_bytes(src, dst, len);
+        return;
+    }
+    let mut off = 0usize;
+    let body = len - 64;
+    while off < body {
+        copy_64_bytes(src.add(off), dst.add(off));
+        off += 64;
+    }
+    copy_64_bytes(src.add(body), dst.add(body));
 }
 
 /// Issue a non-faulting L1 read prefetch hint for `ptr`.
@@ -2801,6 +2857,24 @@ mod tests {
             // and disjoint from `src`.
             unsafe {
                 copy_json_bytes(src.as_ptr(), dst.as_mut_ptr().add(8), len);
+            }
+            assert!(dst[..8].iter().all(|&b| b == 0xCC), "len={len} head");
+            assert_eq!(&dst[8..8 + len], &src[..len], "len={len} body");
+            assert!(dst[8 + len..].iter().all(|&b| b == 0xCC), "len={len} tail");
+        }
+    }
+
+    #[test]
+    fn copy_large_json_bytes_preserves_bytes_and_canaries() {
+        let src: Vec<u8> = (0..4096usize)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(13))
+            .collect();
+        for len in 0..=4096 {
+            let mut dst = vec![0xCCu8; len + 16];
+            // SAFETY: `src` has 4096 >= `len` bytes; `dst[8..8 + len]` is writable
+            // and disjoint from `src`.
+            unsafe {
+                copy_large_json_bytes(src.as_ptr(), dst.as_mut_ptr().add(8), len);
             }
             assert!(dst[..8].iter().all(|&b| b == 0xCC), "len={len} head");
             assert_eq!(&dst[8..8 + len], &src[..len], "len={len} body");

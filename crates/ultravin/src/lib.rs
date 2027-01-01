@@ -1244,6 +1244,9 @@ impl Db {
                                         ) {
                                             result_cache::FlatProbe::Hit(hit) => {
                                                 let tail_kind = hit.utf8_kind();
+                                                if miss_bytes.is_empty() {
+                                                    miss_bytes.reserve(chunk.len().min(64) * 2_400);
+                                                }
                                                 let row_start = miss_bytes.len();
                                                 json::append_flat_cached_row(
                                                     &mut miss_bytes,
@@ -1288,6 +1291,9 @@ impl Db {
                                 let eligible = miss.is_some()
                                     && raw.error_codes.as_slice() == [0]
                                     && raw.corrected_vin.is_empty();
+                                if miss_bytes.is_empty() {
+                                    miss_bytes.reserve(chunk.len().min(64) * 2_400);
+                                }
                                 let row_start = miss_bytes.len();
                                 json::encode_raw_flat_into(self, raw, &mut miss_bytes, workspace);
                                 let row_end = miss_bytes.len();
@@ -1390,7 +1396,7 @@ impl Db {
                                 std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), dst, 8);
                                 simd::copy_short_nonoverlapping(input.as_ptr(), dst.add(8), 17);
                                 *dst.add(25) = b'"';
-                                std::ptr::copy_nonoverlapping(
+                                json::copy_large_json_bytes(
                                     tail.as_ptr(),
                                     dst.add(json::FLAT_VIN_PREFIX_LEN),
                                     tail.len(),
@@ -1403,7 +1409,7 @@ impl Db {
                             // SAFETY: Pass 1 reserved `row_len + 1` bytes for this row and
                             // wrote `row_len` bytes into `plan.miss_bytes[miss_pos..]`.
                             unsafe {
-                                std::ptr::copy_nonoverlapping(
+                                json::copy_large_json_bytes(
                                     plan.miss_bytes.as_ptr().add(miss_pos),
                                     dst,
                                     row_len,
@@ -2020,7 +2026,7 @@ const STREAM_MIN_ROWS: usize = 8192;
 const FLAT_STREAM_MIN_ROWS: usize = 65_536;
 const DIRECT_FLAT_CHUNK: usize = 1_024;
 const DIRECT_FLAT_CACHED_CHUNK: usize = 512;
-const DIRECT_FLAT_PLAN_CHUNK: usize = 4_096;
+const DIRECT_FLAT_PLAN_CHUNK: usize = 1_024;
 const FLAT_PLAN_MISS_FLAG: u32 = 0x8000_0000;
 const DIRECT_FULL_CHUNK: usize = 256;
 
