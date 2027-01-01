@@ -615,7 +615,7 @@ impl RawStringColumn {
             // - `olen < ocap` guarantees `self.offsets` has room for one offset.
             // - `vcap <= i32::MAX as usize` guarantees `new_vlen` fits in `i32`.
             unsafe {
-                crate::simd::copy_short_nonoverlapping(
+                copy_gather_nonoverlapping(
                     bytes.as_ptr(),
                     self.values.as_mut_ptr().add(vlen),
                     bytes.len(),
@@ -883,7 +883,7 @@ impl ArrowColumn {
                 let vcap = v.values.capacity();
                 let olen = v.offsets.len();
                 let ocap = v.offsets.capacity();
-                if blen <= 32
+                if blen <= 64
                     && blen != 0
                     && row == v.len
                     && row < v.capacity
@@ -904,7 +904,7 @@ impl ArrowColumn {
                     debug_assert!(new_vlen <= vcap && new_vlen <= i32::MAX as usize);
                     // SAFETY: guarded by `blen <= vcap - vlen`, `olen < ocap`, and `vcap <= i32::MAX`.
                     unsafe {
-                        crate::simd::copy_short_nonoverlapping(
+                        copy_gather_nonoverlapping(
                             bytes.as_ptr(),
                             v.values.as_mut_ptr().add(vlen),
                             blen,
