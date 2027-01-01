@@ -802,10 +802,23 @@ impl Keys {
 
     #[cold]
     #[inline(never)]
+    fn init_depths(
+        depths: &mut Option<Box<[(u64, u8); DEPTH_MEMO]>>,
+    ) -> &mut [(u64, u8); DEPTH_MEMO] {
+        let boxed: Box<[(u64, u8); DEPTH_MEMO]> = vec![(0u64, 0u8); DEPTH_MEMO]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed DEPTH_MEMO size");
+        depths.insert(boxed)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn wmi_key_meta_slow(&mut self, db: &Db, b: &[u8; 17], nine: bool, packed: u64) -> u8 {
-        let depths = self
-            .depths
-            .get_or_insert_with(|| Box::new([(0, 0); DEPTH_MEMO]));
+        let depths = match &mut self.depths {
+            Some(d) => d,
+            None => Self::init_depths(&mut self.depths),
+        };
         let slot_idx =
             (packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize & (DEPTH_MEMO - 1);
         let slot = &mut depths[slot_idx];
@@ -818,7 +831,10 @@ impl Keys {
             } else {
                 3
             };
-            let wmi = std::str::from_utf8(&wmi_buf[..wmi_len]).expect("ASCII");
+            debug_assert!(wmi_buf[..wmi_len].is_ascii());
+            // SAFETY: `wmi_key_meta_slow` is only called after `compute_key`
+            // validated all 17 VIN bytes as ASCII.
+            let wmi = unsafe { std::str::from_utf8_unchecked(&wmi_buf[..wmi_len]) };
             let meta = match db.wmi_key_depth(wmi) {
                 Some(depth) if depth != 0 => {
                     let first_collapsed = if nine { 15u8 } else { 12u8 }.max(depth + 1);
@@ -833,8 +849,9 @@ impl Keys {
             };
             *slot = (packed, meta);
         }
-        self.last_wmi = *slot;
-        slot.1
+        let entry = *slot;
+        self.last_wmi = entry;
+        entry.1
     }
 
     /// Cached `(first_collapsed, has_vinexception_17)` for the VIN's WMI.

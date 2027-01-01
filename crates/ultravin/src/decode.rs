@@ -770,12 +770,29 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     );
                     let is_18 = item.element_id == 18;
                     spare[written].write(item);
+                    let slot_idx = written;
                     written += 1;
                     if is_18 {
-                        // SAFETY: slots `0..written` were just initialized.
-                        unsafe { items.set_len(base_len + written) };
-                        update_best_elem18(&mut best_elem18, &items, base_len + written - 1);
-                        break;
+                        let abs_idx = base_len + slot_idx;
+                        match best_elem18 {
+                            None => {
+                                best_elem18 = Some(abs_idx);
+                            }
+                            Some(bi) if bi >= base_len => {
+                                // SAFETY: `spare[slot_idx]` and `spare[bi - base_len]` were initialized.
+                                let cur = unsafe { spare[slot_idx].assume_init_ref() };
+                                let best = unsafe { spare[bi - base_len].assume_init_ref() };
+                                if is_better_elem18(cur, abs_idx, best, bi) {
+                                    best_elem18 = Some(abs_idx);
+                                }
+                            }
+                            Some(_) => {
+                                // SAFETY: slots `0..written` were just initialized.
+                                unsafe { items.set_len(base_len + written) };
+                                update_best_elem18(&mut best_elem18, &items, abs_idx);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1208,17 +1225,19 @@ fn formula_value(var_keys: &str, keys: &str) -> Cow<'static, str> {
 
 /// Update the best element-18 item index by (Priority DESC, CreatedOn DESC, id DESC).
 #[inline(always)]
+fn is_better_elem18(it: &DecodingItem, i: usize, cur: &DecodingItem, b: usize) -> bool {
+    it.priority > cur.priority
+        || (it.priority == cur.priority
+            && created_desc_nulls_first(it.created_on, cur.created_on) == Ordering::Less)
+        || (it.priority == cur.priority && it.created_on == cur.created_on && i > b)
+}
+
+#[inline]
 fn update_best_elem18(best: &mut Option<usize>, items: &[DecodingItem], i: usize) {
     match *best {
         None => *best = Some(i),
         Some(b) => {
-            let it = &items[i];
-            let cur = &items[b];
-            let better = it.priority > cur.priority
-                || (it.priority == cur.priority
-                    && created_desc_nulls_first(it.created_on, cur.created_on) == Ordering::Less)
-                || (it.priority == cur.priority && it.created_on == cur.created_on && i > b);
-            if better {
+            if is_better_elem18(&items[i], i, &items[b], b) {
                 *best = Some(i);
             }
         }
@@ -1284,20 +1303,29 @@ fn dedup_per_element(items: &mut Vec<DecodingItem>) -> DedupSummary {
             }
             continue;
         }
-        match best.get(&elem) {
-            None => {
-                best.insert(elem, i);
-                if use_keep_bits {
+        if use_keep_bits {
+            match best.insert_inline(elem, i) {
+                None => {
                     keep[i >> 6] |= 1u64 << (i & 63);
                 }
-            }
-            Some(b) => {
-                any_dup = true;
-                if dedup_cmp(it, i, &items[b], b) == Ordering::Less {
-                    best.insert(elem, i);
-                    if use_keep_bits {
+                Some(b) => {
+                    any_dup = true;
+                    if dedup_cmp(it, i, &items[b], b) == Ordering::Less {
+                        best.replace_inline(elem, i);
                         keep[b >> 6] &= !(1u64 << (b & 63));
                         keep[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+            }
+        } else {
+            match best.get(&elem) {
+                None => {
+                    best.insert(elem, i);
+                }
+                Some(b) => {
+                    any_dup = true;
+                    if dedup_cmp(it, i, &items[b], b) == Ordering::Less {
+                        best.insert(elem, i);
                     }
                 }
             }

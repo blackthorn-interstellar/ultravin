@@ -199,6 +199,47 @@ impl ElementIndex {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn remove_overflow(&mut self, id: i32) {
+        self.other.remove(&id);
+    }
+
+    /// Fast insert when the caller guarantees `index < Self::OVERFLOW` (e.g.
+    /// `items.len() <= 256` during `dedup_per_element`). Returns `Some(old)`
+    /// if `id` was already present, or `None` on first insert.
+    #[inline]
+    pub(crate) fn insert_inline(&mut self, id: i32, index: usize) -> Option<usize> {
+        debug_assert!(index < usize::from(Self::OVERFLOW));
+        let idx = id as usize;
+        if let Some(word) = self.present.get_mut(idx / 64) {
+            let mask = 1u64 << (idx % 64);
+            if *word & mask != 0 {
+                // SAFETY: present bit guarantees `self.slots[idx]` was initialized.
+                return Some(usize::from(unsafe { self.slots[idx].assume_init() }));
+            }
+            *word |= mask;
+            self.slots[idx].write(index as u16);
+            None
+        } else {
+            self.other.insert(id, index)
+        }
+    }
+
+    /// Overwrite an existing entry known to hold a non-overflow inline slot
+    /// (caller guarantees `index < Self::OVERFLOW`).
+    #[inline]
+    pub(crate) fn replace_inline(&mut self, id: i32, index: usize) {
+        debug_assert!(index < usize::from(Self::OVERFLOW));
+        let idx = id as usize;
+        if idx < 256 {
+            debug_assert!(self.present[idx / 64] & (1u64 << (idx % 64)) != 0);
+            self.slots[idx].write(index as u16);
+        } else {
+            self.other.insert(id, index);
+        }
+    }
+
     #[inline]
     pub(crate) fn insert(&mut self, id: i32, index: usize) {
         let idx = id as usize;
@@ -211,7 +252,7 @@ impl ElementIndex {
                     // SAFETY: `was_present` means `self.slots[idx]` was
                     // initialized by an earlier `insert`.
                     if unsafe { self.slots[idx].assume_init() } == Self::OVERFLOW {
-                        self.other.remove(&id);
+                        self.remove_overflow(id);
                     }
                 }
                 self.slots[idx].write(index as u16);

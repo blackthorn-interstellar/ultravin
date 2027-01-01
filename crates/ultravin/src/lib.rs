@@ -2192,11 +2192,19 @@ pub(crate) fn locality_order<S: AsRef<str> + Sync>(inputs: &[S]) -> Option<Vec<u
     if sorted {
         return None;
     }
-    let mut order: Vec<u32> = (0..inputs.len() as u32).collect();
+    let n = inputs.len();
+    let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(n);
+    for (i, input) in inputs.iter().enumerate() {
+        pairs.push((locality_key(input.as_ref()), i as u32));
+    }
     // The WMI is the first three characters; the next five pick the schema's
     // pattern keys, so sorting on the descriptor prefix clusters both.
-    order.par_sort_unstable_by_key(|&i| locality_key(inputs[i as usize].as_ref()));
-    Some(order)
+    if n <= 131_072 {
+        pairs.sort_unstable_by_key(|&(key, _)| key);
+    } else {
+        pairs.par_sort_unstable_by_key(|&(key, _)| key);
+    }
+    Some(pairs.into_iter().map(|(_, i)| i).collect())
 }
 
 #[inline]
@@ -4736,23 +4744,30 @@ fn append_corrections<'a>(
     let (codes_csv, error_text) = correction_text(db, err);
     let error_bytes = std::mem::take(&mut err.error_bytes);
     let additional_info = std::mem::take(&mut err.additional_info);
-    items.reserve(6);
-    append_correction_str(items, 142, err.corrected_vin.as_str());
-    append_correction(items, 143, codes_csv);
     let error_bytes = if error_bytes.is_empty() {
         std::borrow::Cow::Borrowed("")
     } else {
         std::borrow::Cow::Owned(error_bytes)
     };
-    append_correction(items, 144, error_bytes);
-    append_correction(items, 156, additional_info);
-    append_correction(items, 191, error_text);
+    let corr_vin = if err.corrected_vin.is_empty() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::borrow::Cow::Owned(err.corrected_vin.clone())
+    };
     let desc_val = if descriptor.is_empty() {
         std::borrow::Cow::Borrowed("")
     } else {
         std::borrow::Cow::Owned(descriptor.to_owned())
     };
-    items.push(decode::DecodingItem {
+    let base_len = items.len();
+    items.reserve(6);
+    let spare = items.spare_capacity_mut();
+    spare[0].write(make_correction_item(142, corr_vin));
+    spare[1].write(make_correction_item(143, codes_csv));
+    spare[2].write(make_correction_item(144, error_bytes));
+    spare[3].write(make_correction_item(156, additional_info.into()));
+    spare[4].write(make_correction_item(191, error_text));
+    spare[5].write(decode::DecodingItem {
         created_on: tables::NULL_I64,
         pattern_id: tables::NULL_I32,
         keys: std::borrow::Cow::Borrowed(""),
@@ -4767,36 +4782,27 @@ fn append_corrections<'a>(
         source_kind: decode::SourceKind::Corrections,
         used_mask: 0,
     });
+    // SAFETY: `items.reserve(6)` guarantees `spare.len() >= 6`, and slots
+    // `0..6` were all initialized above with no intervening panics.
+    unsafe { items.set_len(base_len + 6) };
 }
 
-fn append_correction_str<'a>(
-    items: &mut Vec<decode::DecodingItem<'a>>,
+#[inline]
+fn make_correction_item<'a>(
     element_id: i32,
-    value: &str,
-) {
-    let cow = if value.is_empty() {
-        std::borrow::Cow::Borrowed("")
-    } else {
-        std::borrow::Cow::Owned(value.to_owned())
-    };
-    append_correction(items, element_id, cow);
-}
-
-fn append_correction<'a>(
-    items: &mut Vec<decode::DecodingItem<'a>>,
-    element_id: i32,
-    value: impl Into<std::borrow::Cow<'a, str>>,
-) {
-    let value = value.into();
+    value: std::borrow::Cow<'a, str>,
+) -> decode::DecodingItem<'a> {
     // Defer cloning owned correction text into `attribute_id` until full
     // projection (`projected_item`); flat/arrow/json-flat/discard paths never
     // read `attribute_id` on correction rows unless `value == "XXX"`.
     let attribute_id = match &value {
         std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(*s),
-        std::borrow::Cow::Owned(s) if simd::eq_bytes_3(s, b"XXX") => value.clone(),
+        std::borrow::Cow::Owned(s) if simd::eq_bytes_3(s, b"XXX") => {
+            std::borrow::Cow::Borrowed("XXX")
+        }
         std::borrow::Cow::Owned(_) => std::borrow::Cow::Borrowed(""),
     };
-    items.push(decode::DecodingItem {
+    decode::DecodingItem {
         created_on: tables::NULL_I64,
         pattern_id: tables::NULL_I32,
         keys: std::borrow::Cow::Borrowed(""),
@@ -4810,7 +4816,7 @@ fn append_correction<'a>(
         to_be_qced: false,
         source_kind: decode::SourceKind::Corrections,
         used_mask: 0,
-    });
+    }
 }
 
 #[cfg(test)]
@@ -5060,7 +5066,11 @@ mod tests {
             (&[1][..], true, false),
             (&[0][..], false, true),
             (&[10][..], false, false),
-            (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 400][..], false, false),
+            (
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 400][..],
+                false,
+                false,
+            ),
         ] {
             let err = errors::ErrorState {
                 codes: errors::ErrorCodes::from_codes(codes),
@@ -5075,7 +5085,10 @@ mod tests {
             assert_eq!(error_messages(db(), &err), expected);
             assert_eq!(correction_text(db(), &err).1, expected);
         }
-        assert_eq!(error_codes_csv(errors::ErrorCodes::from_codes(&[0, 14])), "0,14");
+        assert_eq!(
+            error_codes_csv(errors::ErrorCodes::from_codes(&[0, 14])),
+            "0,14"
+        );
     }
 
     #[test]
