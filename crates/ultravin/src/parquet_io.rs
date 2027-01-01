@@ -2234,14 +2234,10 @@ fn compress_vins_17_snappy(
     scratch: &mut SnappyScratch,
 ) -> (Vec<u8>, usize) {
     let uncompressed_size = def_prefix.len() + len * 21;
-    let out = &mut scratch.buf;
-    out.clear();
     // Reserve generous upper bound: varint (<=10) + def_prefix (+2) + row0 (22) + rows*20.
     let need = 64 + def_prefix.len() + len * 21;
-    if out.capacity() < need {
-        out.reserve(need - out.capacity());
-    }
-    push_snappy_varint(out, uncompressed_size);
+    let mut out = Vec::with_capacity(need);
+    push_snappy_varint(&mut out, uncompressed_size);
     if !def_prefix.is_empty() {
         // `def_prefix` for an all-valid `DefLevelRle` chunk is always < 16 bytes.
         debug_assert!(def_prefix.len() <= 60);
@@ -2416,7 +2412,7 @@ fn compress_vins_17_snappy(
         let written = dst.offset_from(out.as_ptr()) as usize;
         out.set_len(written);
     }
-    (out.to_vec(), uncompressed_size)
+    (out, uncompressed_size)
 }
 
 /// Zero-copy spec-standard raw Snappy encoder for non-null little-endian `u64`
@@ -2424,16 +2420,12 @@ fn compress_vins_17_snappy(
 /// overlapping `Copy2(offset = 8)` and shares unchanged high bytes via
 /// `Copy1(offset = 8)`.
 #[cfg(target_endian = "little")]
-fn compress_u64_snappy(raw: &[u8], len: usize, scratch: &mut SnappyScratch) -> (Vec<u8>, usize) {
+fn compress_u64_snappy(raw: &[u8], len: usize, _scratch: &mut SnappyScratch) -> (Vec<u8>, usize) {
     let uncompressed_size = len * 8;
-    let out = &mut scratch.buf;
-    out.clear();
     // Worst case: varint (<=10) + len * 9 bytes (literal tag + 8 bytes).
     let need = 32 + len * 9;
-    if out.capacity() < need {
-        out.reserve(need - out.capacity());
-    }
-    push_snappy_varint(out, uncompressed_size);
+    let mut out = Vec::with_capacity(need);
+    push_snappy_varint(&mut out, uncompressed_size);
     // SAFETY: `raw.len() == len * 8`, `out` capacity >= 32 + len * 9, and each
     // row emits at most 9 bytes (1 tag + 8 raw bytes).
     unsafe {
@@ -2488,7 +2480,7 @@ fn compress_u64_snappy(raw: &[u8], len: usize, scratch: &mut SnappyScratch) -> (
         let written = dst.offset_from(out.as_ptr()) as usize;
         out.set_len(written);
     }
-    (out.to_vec(), uncompressed_size)
+    (out, uncompressed_size)
 }
 
 fn finish_def_levels(
