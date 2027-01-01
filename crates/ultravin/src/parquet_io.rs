@@ -2920,10 +2920,9 @@ fn pack_dict_slot(hash: u64, entry_idx: u16) -> u32 {
     ((hash as u32) & 0xFFFF_0000) | (u32::from(entry_idx) + 1)
 }
 
-/// Compact PLAIN-layout dictionary + open-addressed FxHash table with a 1-entry
-/// MRU fast path and lazy table/index allocation so constant columns do zero
-/// hashing and zero index-buffer writes.
-struct DirectUtf8Dict {
+/// Cold backing storage for [`DirectUtf8Dict`], boxed so MRU hits keep
+/// `VehicleCol` within a single 128-byte cache line.
+struct Utf8DictCold {
     dict_buf: Vec<u8>,
     /// `(data_start_in_dict_buf, len)` for each unique entry.
     entries: Vec<(u32, u32)>,
@@ -2931,45 +2930,54 @@ struct DirectUtf8Dict {
     /// (`0` = empty; valid since `DIRECT_DICT_MAX_ENTRIES == 4096`). Allocated
     /// lazily when the 2nd distinct value is inserted.
     slots: Vec<u32>,
-    /// Row indices for non-null values. Allocated lazily when the 2nd distinct
-    /// value is inserted; for 0 or 1 distinct values, `total_non_null` suffices.
-    indices: Vec<u16>,
     /// Direct-mapped pointer cache `(src_ptr, (len << 16) | (entry_idx + 1))`
     /// for immutable strings (Db arena / `'static` defaults), skipping byte
     /// hashing and comparison on repeats. Allocated lazily with `slots`.
     ptr_cache: Vec<(usize, u32)>,
-    total_non_null: usize,
-    non_null_hint: usize,
-    last_idx: u16,
-    last_start: usize,
-    last_len: usize,
+    non_null_hint: u32,
+    max_dict_bytes: u32,
+}
+
+/// Compact PLAIN-layout dictionary + open-addressed FxHash table with a 1-entry
+/// MRU fast path and lazy table/index allocation so constant columns do zero
+/// hashing and zero index-buffer writes.
+struct DirectUtf8Dict {
+    cold: Box<Utf8DictCold>,
+    /// Row indices for non-null values. Allocated lazily when the 2nd distinct
+    /// value is inserted; for 0 or 1 distinct values, `total_non_null` suffices.
+    indices: Vec<u16>,
     last_src_ptr: usize,
-    max_dict_bytes: usize,
+    last_start: u32,
+    last_len: u32,
+    total_non_null: u32,
+    last_idx: u16,
 }
 
 impl DirectUtf8Dict {
     fn new(non_null_hint: usize, max_dict_bytes: usize) -> Self {
         Self {
-            dict_buf: Vec::new(),
-            entries: Vec::new(),
-            slots: Vec::new(),
+            cold: Box::new(Utf8DictCold {
+                dict_buf: Vec::new(),
+                entries: Vec::new(),
+                slots: Vec::new(),
+                ptr_cache: Vec::new(),
+                non_null_hint: non_null_hint.min(u32::MAX as usize) as u32,
+                max_dict_bytes: max_dict_bytes.min(u32::MAX as usize) as u32,
+            }),
             indices: Vec::new(),
-            ptr_cache: Vec::new(),
-            total_non_null: 0,
-            non_null_hint,
-            last_idx: 0,
+            last_src_ptr: 0,
             last_start: 0,
             last_len: 0,
-            last_src_ptr: 0,
-            max_dict_bytes,
+            total_non_null: 0,
+            last_idx: 0,
         }
     }
 
     #[inline(always)]
     fn entry_bytes(&self, idx: usize) -> &[u8] {
-        let (start, len) = self.entries[idx];
+        let (start, len) = self.cold.entries[idx];
         let s = start as usize;
-        &self.dict_buf[s..s + len as usize]
+        &self.cold.dict_buf[s..s + len as usize]
     }
 
     #[inline(always)]
@@ -2983,18 +2991,19 @@ impl DirectUtf8Dict {
     #[inline(always)]
     fn push_inner(&mut self, val: &[u8], immutable: bool) -> bool {
         let src_ptr = val.as_ptr() as usize;
-        if self.entries.is_empty() {
+        if self.total_non_null == 0 {
             let Some(idx) = self.append_entry(val) else {
                 return false;
             };
             self.last_idx = idx;
             self.last_src_ptr = if immutable { src_ptr } else { 0 };
-            self.total_non_null += 1;
+            self.total_non_null = 1;
             return true;
         }
-        // 1-entry MRU check: pointer match first for immutable strings (0 byte loads).
+        // 1-entry MRU check: pointer match first for immutable strings (0 byte loads,
+        // never dereferences `self.cold`).
         let vlen = val.len();
-        if immutable && src_ptr == self.last_src_ptr && vlen == self.last_len {
+        if immutable && src_ptr == self.last_src_ptr && vlen == self.last_len as usize {
             if !self.indices.is_empty() {
                 self.indices.push(self.last_idx);
             }
@@ -3003,25 +3012,24 @@ impl DirectUtf8Dict {
         }
         // Direct-mapped pointer cache for immutable strings (Db arena / `'static`)
         // before loading cold `dict_buf` bytes on low-locality rows.
-        if immutable && !self.ptr_cache.is_empty() && vlen <= u16::MAX as usize {
+        if immutable && !self.cold.ptr_cache.is_empty() && vlen <= u16::MAX as usize {
             let slot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
-            let (cp, packed) = self.ptr_cache[slot];
+            let (cp, packed) = self.cold.ptr_cache[slot];
             if cp == src_ptr && (packed >> 16) as usize == vlen && packed != 0 {
                 let idx = ((packed & 0xFFFF) - 1) as u16;
-                let (start, len) = self.entries[idx as usize];
+                let (start, len) = self.cold.entries[idx as usize];
                 self.last_idx = idx;
-                self.last_start = start as usize;
-                self.last_len = len as usize;
+                self.last_start = start;
+                self.last_len = len;
                 self.last_src_ptr = src_ptr;
                 self.indices.push(idx);
                 self.total_non_null += 1;
                 return true;
             }
         }
-        if fast_bytes_eq(
-            val,
-            &self.dict_buf[self.last_start..self.last_start + self.last_len],
-        ) {
+        let ls = self.last_start as usize;
+        let ll = self.last_len as usize;
+        if fast_bytes_eq(val, &self.cold.dict_buf[ls..ls + ll]) {
             if immutable {
                 self.last_src_ptr = src_ptr;
             }
@@ -3035,30 +3043,30 @@ impl DirectUtf8Dict {
     }
 
     fn push_miss(&mut self, val: &[u8], immutable: bool) -> bool {
-        if self.slots.is_empty() {
+        if self.cold.slots.is_empty() {
             self.init_table();
         }
         let hash = fx_hash_bytes(val);
         let tag = (hash as u32) & 0xFFFF_0000;
-        let mask = self.slots.len() - 1;
+        let mask = self.cold.slots.len() - 1;
         let mut slot = (hash as usize) & mask;
         let (idx, start, len) = loop {
-            let entry = self.slots[slot];
+            let entry = self.cold.slots[slot];
             if entry == 0 {
                 let Some(new_idx) = self.append_entry(val) else {
                     return false;
                 };
-                self.slots[slot] = tag | (u32::from(new_idx) + 1);
-                if self.entries.len() * 4 > self.slots.len() * 3 {
+                self.cold.slots[slot] = tag | (u32::from(new_idx) + 1);
+                if self.cold.entries.len() * 4 > self.cold.slots.len() * 3 {
                     self.grow_table();
                 }
                 break (new_idx, self.last_start, self.last_len);
             }
             if (entry & 0xFFFF_0000) == tag {
                 let cand = ((entry & 0xFFFF) - 1) as usize;
-                let (s, l) = self.entries[cand];
-                if fast_bytes_eq(&self.dict_buf[s as usize..s as usize + l as usize], val) {
-                    break (cand as u16, s as usize, l as usize);
+                let (s, l) = self.cold.entries[cand];
+                if fast_bytes_eq(&self.cold.dict_buf[s as usize..s as usize + l as usize], val) {
+                    break (cand as u16, s, l);
                 }
             }
             slot = (slot + 1) & mask;
@@ -3066,14 +3074,14 @@ impl DirectUtf8Dict {
         self.last_idx = idx;
         self.last_start = start;
         self.last_len = len;
-        if immutable && len <= u16::MAX as usize {
+        if immutable && len <= u32::from(u16::MAX) {
             let src_ptr = val.as_ptr() as usize;
             self.last_src_ptr = src_ptr;
-            if self.ptr_cache.is_empty() {
-                self.ptr_cache.resize(64, (0, 0));
+            if self.cold.ptr_cache.is_empty() {
+                self.cold.ptr_cache.resize(64, (0, 0));
             }
             let pslot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
-            self.ptr_cache[pslot] = (src_ptr, ((len as u32) << 16) | (u32::from(idx) + 1));
+            self.cold.ptr_cache[pslot] = (src_ptr, (len << 16) | (u32::from(idx) + 1));
         } else {
             self.last_src_ptr = 0;
         }
@@ -3087,46 +3095,48 @@ impl DirectUtf8Dict {
 
     #[cold]
     fn init_table(&mut self) {
-        self.slots.resize(32, 0);
+        self.cold.slots.resize(32, 0);
         let h = fx_hash_bytes(self.entry_bytes(0));
-        self.slots[(h as usize) & 31] = pack_dict_slot(h, 0);
+        self.cold.slots[(h as usize) & 31] = pack_dict_slot(h, 0);
     }
 
     #[cold]
     fn init_indices(&mut self) {
-        self.indices = Vec::with_capacity(self.non_null_hint.max(self.total_non_null + 1));
-        self.indices.resize(self.total_non_null, 0);
+        let cap = (self.cold.non_null_hint as usize).max(self.total_non_null as usize + 1);
+        self.indices = Vec::with_capacity(cap);
+        self.indices.resize(self.total_non_null as usize, 0);
     }
 
     fn append_entry(&mut self, val: &[u8]) -> Option<u16> {
-        if self.entries.len() >= DIRECT_DICT_MAX_ENTRIES || val.len() > u32::MAX as usize {
+        if self.cold.entries.len() >= DIRECT_DICT_MAX_ENTRIES || val.len() > u32::MAX as usize {
             return None;
         }
         let new_len = self
+            .cold
             .dict_buf
             .len()
             .saturating_add(4)
             .saturating_add(val.len());
-        if new_len > self.max_dict_bytes {
+        if new_len > self.cold.max_dict_bytes as usize {
             return None;
         }
-        let idx = self.entries.len() as u16;
+        let idx = self.cold.entries.len() as u16;
         let len_u32 = val.len() as u32;
-        self.dict_buf.reserve(4 + val.len());
-        let start = self.dict_buf.len() + 4;
-        self.dict_buf.extend_from_slice(&len_u32.to_le_bytes());
-        self.dict_buf.extend_from_slice(val);
-        self.entries.push((start as u32, len_u32));
-        self.last_start = start;
-        self.last_len = val.len();
+        self.cold.dict_buf.reserve(4 + val.len());
+        let start = self.cold.dict_buf.len() + 4;
+        self.cold.dict_buf.extend_from_slice(&len_u32.to_le_bytes());
+        self.cold.dict_buf.extend_from_slice(val);
+        self.cold.entries.push((start as u32, len_u32));
+        self.last_start = start as u32;
+        self.last_len = len_u32;
         Some(idx)
     }
 
     fn grow_table(&mut self) {
-        let new_cap = self.slots.len() * 2;
+        let new_cap = self.cold.slots.len() * 2;
         let mask = new_cap - 1;
         let mut new_slots = vec![0u32; new_cap];
-        for i in 0..self.entries.len() {
+        for i in 0..self.cold.entries.len() {
             let h = fx_hash_bytes(self.entry_bytes(i));
             let mut slot = (h as usize) & mask;
             while new_slots[slot] != 0 {
@@ -3134,37 +3144,36 @@ impl DirectUtf8Dict {
             }
             new_slots[slot] = pack_dict_slot(h, i as u16);
         }
-        self.slots = new_slots;
+        self.cold.slots = new_slots;
     }
 
     /// Look up or insert `val` without modifying `indices` or `total_non_null`.
     /// Used when merging small per-batch dictionaries in `encode_direct_columns`.
     #[inline]
     fn intern_idx(&mut self, val: &[u8]) -> Option<u16> {
-        if self.entries.is_empty() {
+        if self.cold.entries.is_empty() {
             let idx = self.append_entry(val)?;
             self.last_idx = idx;
             return Some(idx);
         }
-        if fast_bytes_eq(
-            val,
-            &self.dict_buf[self.last_start..self.last_start + self.last_len],
-        ) {
+        let ls = self.last_start as usize;
+        let ll = self.last_len as usize;
+        if fast_bytes_eq(val, &self.cold.dict_buf[ls..ls + ll]) {
             return Some(self.last_idx);
         }
-        if self.slots.is_empty() {
+        if self.cold.slots.is_empty() {
             self.init_table();
         }
         let hash = fx_hash_bytes(val);
         let tag = (hash as u32) & 0xFFFF_0000;
-        let mask = self.slots.len() - 1;
+        let mask = self.cold.slots.len() - 1;
         let mut slot = (hash as usize) & mask;
         let idx = loop {
-            let entry = self.slots[slot];
+            let entry = self.cold.slots[slot];
             if entry == 0 {
                 let new_idx = self.append_entry(val)?;
-                self.slots[slot] = tag | (u32::from(new_idx) + 1);
-                if self.entries.len() * 4 > self.slots.len() * 3 {
+                self.cold.slots[slot] = tag | (u32::from(new_idx) + 1);
+                if self.cold.entries.len() * 4 > self.cold.slots.len() * 3 {
                     self.grow_table();
                 }
                 break new_idx;
@@ -3177,10 +3186,10 @@ impl DirectUtf8Dict {
             }
             slot = (slot + 1) & mask;
         };
-        let (start, len) = self.entries[idx as usize];
+        let (start, len) = self.cold.entries[idx as usize];
         self.last_idx = idx;
-        self.last_start = start as usize;
-        self.last_len = len as usize;
+        self.last_start = start;
+        self.last_len = len;
         Some(idx)
     }
 
@@ -3188,24 +3197,25 @@ impl DirectUtf8Dict {
     /// when a column exceeds dictionary limits and must fall back.
     #[cold]
     fn to_plain_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(self.total_non_null.saturating_mul(16));
+        let total = self.total_non_null as usize;
+        let mut buf = Vec::with_capacity(total.saturating_mul(16));
         if self.indices.is_empty() {
-            if let Some(&(start, len)) = self.entries.first() {
+            if let Some(&(start, len)) = self.cold.entries.first() {
                 let s = start as usize;
                 let e = s + len as usize;
-                let b = &self.dict_buf[s..e];
-                for _ in 0..self.total_non_null {
+                let b = &self.cold.dict_buf[s..e];
+                for _ in 0..total {
                     buf.extend_from_slice(&len.to_le_bytes());
                     buf.extend_from_slice(b);
                 }
             }
         } else {
             for &idx in &self.indices {
-                let (start, len) = self.entries[idx as usize];
+                let (start, len) = self.cold.entries[idx as usize];
                 let s = start as usize;
                 let e = s + len as usize;
                 buf.extend_from_slice(&len.to_le_bytes());
-                buf.extend_from_slice(&self.dict_buf[s..e]);
+                buf.extend_from_slice(&self.cold.dict_buf[s..e]);
             }
         }
         buf
@@ -3300,12 +3310,12 @@ fn encode_utf8_dict_direct_with_scratch(
         }
     }
 
-    let num_dict_entries = dict.entries.len();
+    let num_dict_entries = dict.cold.entries.len();
     finish_dict_page(
-        dict.dict_buf,
+        dict.cold.dict_buf,
         num_dict_entries,
         def_encoder,
-        dict.total_non_null,
+        dict.total_non_null as usize,
         &dict.indices,
         total_rows,
         descr,
@@ -3385,28 +3395,28 @@ struct DirectPrimDict<const W: usize> {
     /// Open-addressed table storing `((hash as u32) & 0xFFFF_0000) | (entry_idx + 1)`
     /// (`0` = empty; valid since `DIRECT_DICT_MAX_ENTRIES == 4096`). Allocated
     /// lazily when the 2nd distinct value is inserted.
-    slots: Vec<u32>,
+    slots: Option<Box<[u32]>>,
     /// Row indices for non-null values. Allocated lazily when the 2nd distinct
     /// value is inserted; for 0 or 1 distinct values, `total_non_null` suffices.
     indices: Vec<u16>,
-    total_non_null: usize,
-    non_null_hint: usize,
     last_key: u64,
+    total_non_null: u32,
+    non_null_hint: u32,
     last_idx: u16,
-    max_entries: usize,
+    max_entries: u16,
 }
 
 impl<const W: usize> DirectPrimDict<W> {
     fn new(non_null_hint: usize, max_dict_bytes: usize) -> Self {
         Self {
             vals: Vec::new(),
-            slots: Vec::new(),
+            slots: None,
             indices: Vec::new(),
-            total_non_null: 0,
-            non_null_hint,
             last_key: 0,
+            total_non_null: 0,
+            non_null_hint: non_null_hint.min(u32::MAX as usize) as u32,
             last_idx: 0,
-            max_entries: DIRECT_DICT_MAX_ENTRIES.min(max_dict_bytes / W),
+            max_entries: DIRECT_DICT_MAX_ENTRIES.min(max_dict_bytes / W) as u16,
         }
     }
 
@@ -3434,34 +3444,37 @@ impl<const W: usize> DirectPrimDict<W> {
     }
 
     fn push_miss(&mut self, key: u64) -> bool {
-        if self.slots.is_empty() {
+        if self.slots.is_none() {
             self.init_table();
         }
         let hash = fib_hash_u64(key);
         let tag = (hash as u32) & 0xFFFF_0000;
-        let mask = self.slots.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        let idx = loop {
-            let entry = self.slots[slot];
-            if entry == 0 {
-                if self.vals.len() >= self.max_entries {
-                    return false;
+        let idx = {
+            let slots = self.slots.as_mut().expect("initialized above");
+            let mask = slots.len() - 1;
+            let mut cur = (hash as usize) & mask;
+            loop {
+                let entry = slots[cur];
+                if entry == 0 {
+                    if self.vals.len() >= self.max_entries as usize {
+                        return false;
+                    }
+                    let new_idx = self.vals.len() as u16;
+                    self.vals.push(key);
+                    slots[cur] = pack_dict_slot(hash, new_idx);
+                    if self.vals.len() * 4 > slots.len() * 3 {
+                        self.grow_table();
+                    }
+                    break new_idx;
                 }
-                let new_idx = self.vals.len() as u16;
-                self.vals.push(key);
-                self.slots[slot] = pack_dict_slot(hash, new_idx);
-                if self.vals.len() * 4 > self.slots.len() * 3 {
-                    self.grow_table();
+                if (entry & 0xFFFF_0000) == tag {
+                    let cand = ((entry & 0xFFFF) - 1) as usize;
+                    if self.vals[cand] == key {
+                        break cand as u16;
+                    }
                 }
-                break new_idx;
+                cur = (cur + 1) & mask;
             }
-            if (entry & 0xFFFF_0000) == tag {
-                let cand = ((entry & 0xFFFF) - 1) as usize;
-                if self.vals[cand] == key {
-                    break cand as u16;
-                }
-            }
-            slot = (slot + 1) & mask;
         };
         self.last_key = key;
         self.last_idx = idx;
@@ -3475,21 +3488,23 @@ impl<const W: usize> DirectPrimDict<W> {
 
     #[cold]
     fn init_table(&mut self) {
-        self.slots.resize(16, 0);
+        let mut slots = vec![0u32; 16].into_boxed_slice();
         let h = fib_hash_u64(self.vals[0]);
-        self.slots[(h as usize) & 15] = pack_dict_slot(h, 0);
+        slots[(h as usize) & 15] = pack_dict_slot(h, 0);
+        self.slots = Some(slots);
     }
 
     #[cold]
     fn init_indices(&mut self) {
-        self.indices = Vec::with_capacity(self.non_null_hint.max(self.total_non_null + 1));
-        self.indices.resize(self.total_non_null, 0);
+        let cap = (self.non_null_hint as usize).max(self.total_non_null as usize + 1);
+        self.indices = Vec::with_capacity(cap);
+        self.indices.resize(self.total_non_null as usize, 0);
     }
 
     fn grow_table(&mut self) {
-        let new_cap = self.slots.len() * 2;
+        let new_cap = self.slots.as_ref().map_or(16, |s| s.len() * 2);
         let mask = new_cap - 1;
-        let mut new_slots = vec![0u32; new_cap];
+        let mut new_slots = vec![0u32; new_cap].into_boxed_slice();
         for (i, &val) in self.vals.iter().enumerate() {
             let h = fib_hash_u64(val);
             let mut slot = (h as usize) & mask;
@@ -3498,7 +3513,7 @@ impl<const W: usize> DirectPrimDict<W> {
             }
             new_slots[slot] = pack_dict_slot(h, i as u16);
         }
-        self.slots = new_slots;
+        self.slots = Some(new_slots);
     }
 
     fn into_dict_bytes(self) -> Vec<u8> {
@@ -3523,34 +3538,37 @@ impl<const W: usize> DirectPrimDict<W> {
         if key == self.last_key {
             return Some(self.last_idx);
         }
-        if self.slots.is_empty() {
+        if self.slots.is_none() {
             self.init_table();
         }
         let hash = fib_hash_u64(key);
         let tag = (hash as u32) & 0xFFFF_0000;
-        let mask = self.slots.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        let idx = loop {
-            let entry = self.slots[slot];
-            if entry == 0 {
-                if self.vals.len() >= self.max_entries {
-                    return None;
+        let idx = {
+            let slots = self.slots.as_mut().expect("initialized above");
+            let mask = slots.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let entry = slots[slot];
+                if entry == 0 {
+                    if self.vals.len() >= self.max_entries as usize {
+                        return None;
+                    }
+                    let new_idx = self.vals.len() as u16;
+                    self.vals.push(key);
+                    slots[slot] = pack_dict_slot(hash, new_idx);
+                    if self.vals.len() * 4 > slots.len() * 3 {
+                        self.grow_table();
+                    }
+                    break new_idx;
                 }
-                let new_idx = self.vals.len() as u16;
-                self.vals.push(key);
-                self.slots[slot] = pack_dict_slot(hash, new_idx);
-                if self.vals.len() * 4 > self.slots.len() * 3 {
-                    self.grow_table();
+                if (entry & 0xFFFF_0000) == tag {
+                    let cand = ((entry & 0xFFFF) - 1) as usize;
+                    if self.vals[cand] == key {
+                        break cand as u16;
+                    }
                 }
-                break new_idx;
+                slot = (slot + 1) & mask;
             }
-            if (entry & 0xFFFF_0000) == tag {
-                let cand = ((entry & 0xFFFF) - 1) as usize;
-                if self.vals[cand] == key {
-                    break cand as u16;
-                }
-            }
-            slot = (slot + 1) & mask;
         };
         self.last_key = key;
         self.last_idx = idx;
@@ -3559,9 +3577,10 @@ impl<const W: usize> DirectPrimDict<W> {
 
     #[cold]
     fn to_raw_vals(&self) -> Vec<u64> {
+        let total = self.total_non_null as usize;
         if self.indices.is_empty() {
             if let Some(&v) = self.vals.first() {
-                vec![v; self.total_non_null]
+                vec![v; total]
             } else {
                 Vec::new()
             }
@@ -3684,7 +3703,7 @@ fn encode_prim_dict_direct_with_scratch(
                 return Ok(None);
             }
             let n = dict.vals.len();
-            let total_non_null = dict.total_non_null;
+            let total_non_null = dict.total_non_null as usize;
             let indices = std::mem::take(&mut dict.indices);
             (dict.into_dict_bytes(), n, total_non_null, indices)
         }
@@ -3700,7 +3719,7 @@ fn encode_prim_dict_direct_with_scratch(
                 return Ok(None);
             }
             let n = dict.vals.len();
-            let total_non_null = dict.total_non_null;
+            let total_non_null = dict.total_non_null as usize;
             let indices = std::mem::take(&mut dict.indices);
             (dict.into_dict_bytes(), n, total_non_null, indices)
         }
@@ -3716,7 +3735,7 @@ fn encode_prim_dict_direct_with_scratch(
                 return Ok(None);
             }
             let n = dict.vals.len();
-            let total_non_null = dict.total_non_null;
+            let total_non_null = dict.total_non_null as usize;
             let indices = std::mem::take(&mut dict.indices);
             (dict.into_dict_bytes(), n, total_non_null, indices)
         }
@@ -5327,6 +5346,8 @@ enum VehicleCol {
     },
 }
 
+const _: () = assert!(std::mem::size_of::<VehicleCol>() == 128);
+
 impl VehicleCol {
     #[inline]
     fn empty(dtype: IdsDType, dict_eligible: bool) -> Self {
@@ -6022,6 +6043,8 @@ impl DirectVehicleBatch {
         let row = self.rows;
         debug_assert!(row < u16::MAX as usize);
         let row_u16 = row as u16;
+        assert_eq!(self.col_len.len(), self.cols.len());
+        assert_eq!(proj.num_cols, self.cols.len());
         let defaults = raw.default_records();
         self.ids.push(id);
         if let Some(cy) = &mut self.caller_years {
@@ -6035,11 +6058,15 @@ impl DirectVehicleBatch {
             let Some((ci, dtype)) = proj.lookup(it.element_id) else {
                 continue;
             };
-            if self.col_len[ci] > row_u16 {
+            debug_assert!(ci < self.cols.len());
+            // SAFETY: `DirectProjection::lookup` guarantees `ci < proj.num_cols`,
+            // and we asserted `proj.num_cols == self.cols.len() == self.col_len.len()`.
+            let cl = unsafe { self.col_len.get_unchecked_mut(ci) };
+            if *cl > row_u16 {
                 continue;
             }
-            self.col_len[ci] = row_u16 + 1;
-            let col = &mut self.cols[ci];
+            *cl = row_u16 + 1;
+            let col = unsafe { self.cols.get_unchecked_mut(ci) };
             if crate::simd::eq_bytes_3(&it.value, b"XXX") {
                 let value = crate::resolve::resolve_item_value(&lookup, it);
                 if value.is_empty() {
@@ -6079,11 +6106,15 @@ impl DirectVehicleBatch {
                         let ei = dd.by_bit[b] as usize;
                         let (_, ci_u16, val) = dd.entries[ei];
                         let ci = ci_u16 as usize;
-                        if self.col_len[ci] > row_u16 {
+                        debug_assert!(ci < self.cols.len());
+                        // SAFETY: `DirectDefaultGroup::from_group` derives `ci` from
+                        // `proj.lookup`, so `ci < proj.num_cols == self.cols.len() == self.col_len.len()`.
+                        let cl = unsafe { self.col_len.get_unchecked_mut(ci) };
+                        if *cl > row_u16 {
                             continue;
                         }
-                        self.col_len[ci] = row_u16 + 1;
-                        let col = &mut self.cols[ci];
+                        *cl = row_u16 + 1;
+                        let col = unsafe { self.cols.get_unchecked_mut(ci) };
                         match val {
                             DirectDefaultVal::Null => col.finish_rows(row + 1),
                             DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
@@ -6096,11 +6127,14 @@ impl DirectVehicleBatch {
                             continue;
                         }
                         let ci = ci_u16 as usize;
-                        if self.col_len[ci] > row_u16 {
+                        debug_assert!(ci < self.cols.len());
+                        // SAFETY: same invariant as above.
+                        let cl = unsafe { self.col_len.get_unchecked_mut(ci) };
+                        if *cl > row_u16 {
                             continue;
                         }
-                        self.col_len[ci] = row_u16 + 1;
-                        let col = &mut self.cols[ci];
+                        *cl = row_u16 + 1;
+                        let col = unsafe { self.cols.get_unchecked_mut(ci) };
                         match val {
                             DirectDefaultVal::Null => col.finish_rows(row + 1),
                             DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
@@ -6190,13 +6224,13 @@ fn direct_col_cost(batches: &[DirectVehicleBatch], col_idx: usize) -> usize {
         match b.column(col_idx).expect("valid col_idx") {
             VehicleCol::Empty { .. } => {}
             VehicleCol::Utf8Dict { dict, .. } => {
-                cost += dict.total_non_null + dict.dict_buf.len() + 1;
+                cost += dict.total_non_null as usize + dict.cold.dict_buf.len() + 1;
             }
             VehicleCol::PrimDict4 { dict, .. } => {
-                cost += dict.total_non_null + dict.vals.len() * 4 + 1;
+                cost += dict.total_non_null as usize + dict.vals.len() * 4 + 1;
             }
             VehicleCol::PrimDict8 { dict, .. } => {
-                cost += dict.total_non_null + dict.vals.len() * 8 + 1;
+                cost += dict.total_non_null as usize + dict.vals.len() * 8 + 1;
             }
             VehicleCol::PlainUtf8 { buf, non_null, .. } => {
                 cost += *non_null + buf.len() + 1;
@@ -6435,12 +6469,12 @@ fn encode_direct_vehicle_col(
         // consumes the dictionary (never returns `Fallback`).
         match unsafe { batches.col_mut(bi, col_idx) } {
             VehicleCol::Utf8Dict { dict, .. } => {
-                let dict_buf = std::mem::take(&mut dict.dict_buf);
+                let dict_buf = std::mem::take(&mut dict.cold.dict_buf);
                 return finish_dict_page(
                     dict_buf,
-                    dict.entries.len(),
+                    dict.cold.entries.len(),
                     def,
-                    dict.total_non_null,
+                    dict.total_non_null as usize,
                     &dict.indices,
                     total_rows,
                     descr,
@@ -6458,7 +6492,7 @@ fn encode_direct_vehicle_col(
                     dict_buf,
                     dict.vals.len(),
                     def,
-                    dict.total_non_null,
+                    dict.total_non_null as usize,
                     &dict.indices,
                     total_rows,
                     descr,
@@ -6476,7 +6510,7 @@ fn encode_direct_vehicle_col(
                     dict_buf,
                     dict.vals.len(),
                     def,
-                    dict.total_non_null,
+                    dict.total_non_null as usize,
                     &dict.indices,
                     total_rows,
                     descr,
@@ -6505,25 +6539,32 @@ fn encode_direct_vehicle_col(
             let total_nn: usize = non_empty
                 .iter()
                 .map(|&bi| match unsafe { batches.col_ref(bi, col_idx) } {
-                    VehicleCol::Utf8Dict { dict, .. } => dict.total_non_null,
+                    VehicleCol::Utf8Dict { dict, .. } => dict.total_non_null as usize,
                     _ => unreachable!(),
                 })
                 .sum();
             let first_bi = non_empty[0];
-            let mut merged = {
-                let VehicleCol::Utf8Dict { dict, .. } =
-                    (unsafe { batches.col_mut(first_bi, col_idx) })
-                else {
-                    unreachable!()
-                };
-                std::mem::replace(dict, DirectUtf8Dict::new(0, DIRECT_DICT_MAX_BYTES))
+            let VehicleCol::Utf8Dict {
+                dict: mut merged,
+                def: first_def,
+                len: first_len,
+            } = std::mem::replace(
+                unsafe { batches.col_mut(first_bi, col_idx) },
+                VehicleCol::Empty {
+                    dtype: IdsDType::Str,
+                    dict_eligible: true,
+                    len: 0,
+                },
+            )
+            else {
+                unreachable!()
             };
-            let orig_entries_len = merged.entries.len();
-            let orig_buf_len = merged.dict_buf.len();
+            let orig_entries_len = merged.cold.entries.len();
+            let orig_buf_len = merged.cold.dict_buf.len();
             let orig_indices_len = merged.indices.len();
             let orig_total_nn = merged.total_non_null;
-            merged.max_dict_bytes = DIRECT_DICT_MAX_BYTES;
-            merged.non_null_hint = total_nn;
+            merged.cold.max_dict_bytes = DIRECT_DICT_MAX_BYTES as u32;
+            merged.cold.non_null_hint = total_nn.min(u32::MAX as usize) as u32;
             let mut remap = Vec::new();
             for &bi in &non_empty[1..] {
                 let VehicleCol::Utf8Dict { dict, .. } = (unsafe { batches.col_ref(bi, col_idx) })
@@ -6531,10 +6572,10 @@ fn encode_direct_vehicle_col(
                     unreachable!()
                 };
                 remap.clear();
-                remap.reserve(dict.entries.len());
+                remap.reserve(dict.cold.entries.len());
                 let mut is_identity = true;
                 let mut overflow = false;
-                for j in 0..dict.entries.len() {
+                for j in 0..dict.cold.entries.len() {
                     let Some(new_idx) = merged.intern_idx(dict.entry_bytes(j)) else {
                         overflow = true;
                         break;
@@ -6543,29 +6584,30 @@ fn encode_direct_vehicle_col(
                     remap.push(new_idx);
                 }
                 if overflow {
-                    merged.entries.truncate(orig_entries_len);
-                    merged.dict_buf.truncate(orig_buf_len);
+                    merged.cold.entries.truncate(orig_entries_len);
+                    merged.cold.dict_buf.truncate(orig_buf_len);
                     merged.indices.truncate(orig_indices_len);
                     merged.total_non_null = orig_total_nn;
-                    merged.slots.clear();
-                    if let VehicleCol::Utf8Dict { dict, .. } =
-                        unsafe { batches.col_mut(first_bi, col_idx) }
-                    {
-                        *dict = merged;
-                    }
+                    merged.cold.slots.clear();
+                    *unsafe { batches.col_mut(first_bi, col_idx) } = VehicleCol::Utf8Dict {
+                        dict: merged,
+                        def: first_def,
+                        len: first_len,
+                    };
                     return Ok(EncodeColOutcome::Fallback);
                 }
-                if merged.entries.len() == 1 {
+                if merged.cold.entries.len() == 1 {
                     merged.total_non_null += dict.total_non_null;
                 } else {
                     if merged.indices.is_empty() {
                         merged.indices = Vec::with_capacity(total_nn);
-                        merged.indices.resize(merged.total_non_null, 0);
+                        merged.indices.resize(merged.total_non_null as usize, 0);
                     }
                     if dict.indices.is_empty() {
-                        merged
-                            .indices
-                            .resize(merged.indices.len() + dict.total_non_null, remap[0]);
+                        merged.indices.resize(
+                            merged.indices.len() + dict.total_non_null as usize,
+                            remap[0],
+                        );
                     } else {
                         append_remapped_indices(
                             &mut merged.indices,
@@ -6579,18 +6621,22 @@ fn encode_direct_vehicle_col(
             }
             let mut def = DefLevelRle::new(total_nn / 16 + 64);
             for bi in 0..n_batches {
+                if bi == first_bi {
+                    first_def.push_into_rle(&mut def);
+                    continue;
+                }
                 match unsafe { batches.col_ref(bi, col_idx) } {
                     VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
                     VehicleCol::Utf8Dict { def: r, .. } => r.push_into_rle(&mut def),
                     _ => unreachable!(),
                 }
             }
-            let num_entries = merged.entries.len();
+            let num_entries = merged.cold.entries.len();
             finish_dict_page(
-                merged.dict_buf,
+                merged.cold.dict_buf,
                 num_entries,
                 def,
-                merged.total_non_null,
+                merged.total_non_null as usize,
                 &merged.indices,
                 total_rows,
                 descr,
@@ -6657,7 +6703,7 @@ fn merge_prim_dict_batches<const W: usize>(
         let Some((dict, _)) = get_prim_dict::<W>(unsafe { batches.col_ref(bi, col_idx) }) else {
             return Ok(EncodeColOutcome::Fallback);
         };
-        total_nn += dict.total_non_null;
+        total_nn += dict.total_non_null as usize;
     }
     let first_bi = non_empty[0];
     let mut merged = {
@@ -6668,7 +6714,7 @@ fn merge_prim_dict_batches<const W: usize>(
     let orig_vals_len = merged.vals.len();
     let orig_indices_len = merged.indices.len();
     let orig_total_nn = merged.total_non_null;
-    merged.non_null_hint = total_nn;
+    merged.non_null_hint = total_nn.min(u32::MAX as usize) as u32;
     let mut remap = Vec::new();
     for &bi in &non_empty[1..] {
         let (dict, _) =
@@ -6689,7 +6735,7 @@ fn merge_prim_dict_batches<const W: usize>(
             merged.vals.truncate(orig_vals_len);
             merged.indices.truncate(orig_indices_len);
             merged.total_non_null = orig_total_nn;
-            merged.slots.clear();
+            merged.slots = None;
             if let Some(dict) =
                 get_prim_dict_mut::<W>(unsafe { batches.col_mut(first_bi, col_idx) })
             {
@@ -6702,12 +6748,13 @@ fn merge_prim_dict_batches<const W: usize>(
         } else {
             if merged.indices.is_empty() {
                 merged.indices = Vec::with_capacity(total_nn);
-                merged.indices.resize(merged.total_non_null, 0);
+                merged.indices.resize(merged.total_non_null as usize, 0);
             }
             if dict.indices.is_empty() {
-                merged
-                    .indices
-                    .resize(merged.indices.len() + dict.total_non_null, remap[0]);
+                merged.indices.resize(
+                    merged.indices.len() + dict.total_non_null as usize,
+                    remap[0],
+                );
             } else {
                 append_remapped_indices(&mut merged.indices, &dict.indices, &remap, is_identity);
             }
@@ -6725,7 +6772,7 @@ fn merge_prim_dict_batches<const W: usize>(
         }
     }
     let num_entries = merged.vals.len();
-    let total_non_null = merged.total_non_null;
+    let total_non_null = merged.total_non_null as usize;
     let indices = std::mem::take(&mut merged.indices);
     let dict_buf = merged.into_dict_bytes();
     finish_dict_page(
@@ -10040,14 +10087,14 @@ mod tests {
     fn direct_utf8_dict_packs_hash_tags_and_preserves_entries_across_growth() {
         let mut dict = DirectUtf8Dict::new(4_096, DIRECT_DICT_MAX_BYTES);
         assert!(dict.push(b"first"));
-        assert!(dict.slots.is_empty());
+        assert!(dict.cold.slots.is_empty());
         assert!(dict.push(b"first"));
-        assert!(dict.slots.is_empty());
+        assert!(dict.cold.slots.is_empty());
         assert!(dict.push(b"second"));
-        assert_eq!(dict.slots.len(), 32);
+        assert_eq!(dict.cold.slots.len(), 32);
         assert_eq!(dict.indices, vec![0, 0, 1]);
 
-        for &slot in &dict.slots {
+        for &slot in &dict.cold.slots {
             if slot != 0 {
                 let idx = (slot & 0xFFFF) - 1;
                 assert!(idx < 2);
@@ -10064,9 +10111,9 @@ mod tests {
         for v in vals.iter().rev() {
             assert!(dict.push(v.as_bytes()));
         }
-        assert!(dict.slots.len() > 128);
-        assert_eq!(dict.entries.len(), 302);
-        for &slot in &dict.slots {
+        assert!(dict.cold.slots.len() > 128);
+        assert_eq!(dict.cold.entries.len(), 302);
+        for &slot in &dict.cold.slots {
             if slot != 0 {
                 let idx = ((slot & 0xFFFF) - 1) as usize;
                 let h = fx_hash_bytes(dict.entry_bytes(idx));
@@ -10847,19 +10894,20 @@ mod tests {
         // Verify lazy table/index allocation and slot tag invariants across table growth.
         let mut dict = DirectPrimDict::<8>::new(2048, DIRECT_DICT_MAX_BYTES);
         assert!(dict.push(1.0_f64.to_bits()));
-        assert!(dict.slots.is_empty());
+        assert!(dict.slots.is_none());
         assert!(dict.indices.is_empty());
         assert!(dict.push(1.0_f64.to_bits()));
-        assert!(dict.slots.is_empty());
+        assert!(dict.slots.is_none());
         assert!(dict.indices.is_empty());
         assert!(dict.push(2.0_f64.to_bits()));
-        assert_eq!(dict.slots.len(), 16);
+        assert_eq!(dict.slots.as_ref().expect("allocated").len(), 16);
         assert_eq!(dict.indices, vec![0, 0, 1]);
         for k in 0..300u64 {
             assert!(dict.push(((1u64 << (k % 52)) as f64).to_bits() ^ k));
         }
-        assert!(dict.slots.len() > 64);
-        for &slot in &dict.slots {
+        let slots = dict.slots.as_ref().expect("allocated");
+        assert!(slots.len() > 64);
+        for &slot in slots.iter() {
             if slot != 0 {
                 let idx = ((slot & 0xFFFF) - 1) as usize;
                 let h = fib_hash_u64(dict.vals[idx]);
