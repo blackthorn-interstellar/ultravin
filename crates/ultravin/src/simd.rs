@@ -575,12 +575,37 @@ unsafe fn first_non_ascii_sse2(bytes: &[u8]) -> usize {
     i
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn needs_escape_word(word: u64) -> bool {
-    let zero = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080 != 0;
-    zero(word & 0xe0e0_e0e0_e0e0_e0e0)
-        || zero(word ^ 0x2222_2222_2222_2222)
-        || zero(word ^ 0x5c5c_5c5c_5c5c_5c5c)
+    let z = |w: u64| w.wrapping_sub(0x0101_0101_0101_0101) & !w;
+    ((z(word & 0xe0e0_e0e0_e0e0_e0e0)
+        | z(word ^ 0x2222_2222_2222_2222)
+        | z(word ^ 0x5c5c_5c5c_5c5c_5c5c))
+        & 0x8080_8080_8080_8080)
+        != 0
+}
+
+#[inline(always)]
+fn needs_json_escape_lt16(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len == 0 {
+        return false;
+    }
+    if len < 4 {
+        let b0 = bytes[0];
+        let b1 = bytes[len >> 1];
+        let b2 = bytes[len - 1];
+        let bad = |b: u8| (b < 0x20) | (b == b'"') | (b == b'\\');
+        return bad(b0) | bad(b1) | bad(b2);
+    }
+    if len < 8 {
+        let lo = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+        let hi = u32::from_ne_bytes(bytes[len - 4..].try_into().unwrap());
+        return needs_escape_word(u64::from(lo) | (u64::from(hi) << 32));
+    }
+    let w0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+    let w1 = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
+    needs_escape_word(w0) | needs_escape_word(w1)
 }
 
 /// True iff `bytes` contains any byte requiring JSON string escaping
@@ -599,31 +624,21 @@ pub(crate) fn needs_json_escape(bytes: &[u8]) -> bool {
             return unsafe { needs_json_escape_sse2(bytes) };
         }
     }
-    needs_json_escape_scalar(bytes)
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        needs_json_escape_lt16(bytes)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        needs_json_escape_scalar(bytes)
+    }
 }
 
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[inline]
 pub(crate) fn needs_json_escape_scalar(bytes: &[u8]) -> bool {
-    let len = bytes.len();
-    if len == 0 {
-        return false;
-    }
-    if len < 4 {
-        let b0 = bytes[0];
-        let b1 = bytes[len >> 1];
-        let b2 = bytes[len - 1];
-        let bad = |b: u8| (b < 0x20) | (b == b'"') | (b == b'\\');
-        return bad(b0) | bad(b1) | bad(b2);
-    }
-    if len < 8 {
-        let lo = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-        let hi = u32::from_ne_bytes(bytes[len - 4..].try_into().unwrap());
-        return needs_escape_word(u64::from(lo) | (u64::from(hi) << 32));
-    }
-    if len < 16 {
-        let w0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-        let w1 = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
-        return needs_escape_word(w0) || needs_escape_word(w1);
+    if bytes.len() < 16 {
+        return needs_json_escape_lt16(bytes);
     }
     let (words, tail) = bytes.as_chunks::<8>();
     words
@@ -680,6 +695,30 @@ unsafe fn needs_json_escape_sse2(bytes: &[u8]) -> bool {
     _mm_movemask_epi8(acc) != 0
 }
 
+#[inline(always)]
+fn is_clean_json_ascii_lt16(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len == 0 {
+        return true;
+    }
+    if len < 4 {
+        let b0 = bytes[0];
+        let b1 = bytes[len >> 1];
+        let b2 = bytes[len - 1];
+        let bad = |b: u8| !(0x20..0x80).contains(&b) | (b == b'"') | (b == b'\\');
+        return !(bad(b0) | bad(b1) | bad(b2));
+    }
+    if len < 8 {
+        let lo = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+        let hi = u32::from_ne_bytes(bytes[len - 4..].try_into().unwrap());
+        let w = u64::from(lo) | (u64::from(hi) << 32);
+        return (w & 0x8080_8080_8080_8080) == 0 && !needs_escape_word(w);
+    }
+    let w0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+    let w1 = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
+    ((w0 | w1) & 0x8080_8080_8080_8080) == 0 && !(needs_escape_word(w0) | needs_escape_word(w1))
+}
+
 /// True iff every byte in `bytes` is in `0x20..0x80` and not `'"'` or `'\\'`.
 #[inline]
 pub(crate) fn is_clean_json_ascii(bytes: &[u8]) -> bool {
@@ -695,19 +734,21 @@ pub(crate) fn is_clean_json_ascii(bytes: &[u8]) -> bool {
             return unsafe { is_clean_json_ascii_sse2(bytes) };
         }
     }
-    is_clean_json_ascii_scalar(bytes)
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        is_clean_json_ascii_lt16(bytes)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        is_clean_json_ascii_scalar(bytes)
+    }
 }
 
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[inline]
 pub(crate) fn is_clean_json_ascii_scalar(bytes: &[u8]) -> bool {
-    let len = bytes.len();
-    if (8..16).contains(&len) {
-        let w0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-        let w1 = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
-        return (w0 & 0x8080_8080_8080_8080) == 0
-            && !needs_escape_word(w0)
-            && (w1 & 0x8080_8080_8080_8080) == 0
-            && !needs_escape_word(w1);
+    if bytes.len() < 16 {
+        return is_clean_json_ascii_lt16(bytes);
     }
     let (words, tail) = bytes.as_chunks::<8>();
     !words.iter().any(|w| {

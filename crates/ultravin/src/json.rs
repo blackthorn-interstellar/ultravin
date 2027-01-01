@@ -744,7 +744,7 @@ impl JsonSink for FixedCursor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     fn write_header_cursor(
         &mut self,
         vin: &str,
@@ -755,6 +755,8 @@ impl JsonSink for FixedCursor {
         check_digit_valid: bool,
         corrected_vin: &str,
     ) {
+        const TAIL_TRUE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":true,\"corrected_vin\":\"\"";
+        const TAIL_FALSE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":false,\"corrected_vin\":\"\"";
         let vb = vin.as_bytes();
         let wb = wmi.as_bytes();
         let db = descriptor.as_bytes();
@@ -767,6 +769,42 @@ impl JsonSink for FixedCursor {
             && db[4] == vb[7]
             && !crate::simd::needs_json_escape(vb)
         {
+            if let Some(yr) = model_year {
+                if (1000..=9999).contains(&yr) && error_codes == [0] && corrected_vin.is_empty() {
+                    let yr = yr as usize;
+                    let hi = (yr / 100) * 2;
+                    let lo = (yr % 100) * 2;
+                    let tail = if check_digit_valid {
+                        TAIL_TRUE
+                    } else {
+                        TAIL_FALSE
+                    };
+                    #[cfg(debug_assertions)]
+                    assert!(
+                        self.end as usize - self.cur as usize >= 77 + tail.len(),
+                        "FixedCursor overflow"
+                    );
+                    // SAFETY: Pass 1 reserved exact byte length; `vb` is 17 B clean.
+                    unsafe {
+                        let p = self.cur;
+                        std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), p, 8);
+                        std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(8), 16);
+                        *p.add(24) = vb[16];
+                        std::ptr::copy_nonoverlapping(b"\",\"wmi\":\"".as_ptr(), p.add(25), 9);
+                        std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(34), 3);
+                        std::ptr::copy_nonoverlapping(b"\",\"descriptor\":\"".as_ptr(), p.add(37), 16);
+                        std::ptr::copy_nonoverlapping(vb.as_ptr().add(3), p.add(53), 5);
+                        std::ptr::copy_nonoverlapping(b"\",\"model_year\":".as_ptr(), p.add(58), 15);
+                        *p.add(73) = DECIMAL_PAIRS[hi];
+                        *p.add(74) = DECIMAL_PAIRS[hi + 1];
+                        *p.add(75) = DECIMAL_PAIRS[lo];
+                        *p.add(76) = DECIMAL_PAIRS[lo + 1];
+                        std::ptr::copy_nonoverlapping(tail.as_ptr(), p.add(77), tail.len());
+                        self.cur = p.add(77 + tail.len());
+                    }
+                    return;
+                }
+            }
             #[cfg(debug_assertions)]
             assert!(
                 self.end as usize - self.cur as usize >= 73,
@@ -814,20 +852,16 @@ impl JsonSink for FixedCursor {
             }
             return;
         }
-        self.push_bytes(VIN_KEY);
-        self.push_string(vin);
-        self.push_bytes(b",\"wmi\":");
-        self.push_string(wmi);
-        self.push_bytes(b",\"descriptor\":");
-        self.push_string(descriptor);
-        self.push_bytes(b",\"model_year\":");
-        self.push_opt_i32(model_year);
-        self.push_bytes(b",\"error_codes\":");
-        self.push_i32_slice(error_codes);
-        self.push_bytes(b",\"check_digit_valid\":");
-        self.push_bool(check_digit_valid);
-        self.push_bytes(b",\"corrected_vin\":");
-        self.push_string(corrected_vin);
+        write_header_cursor_slow(
+            self,
+            vin,
+            wmi,
+            descriptor,
+            model_year,
+            error_codes,
+            check_digit_valid,
+            corrected_vin,
+        );
     }
 }
 
@@ -980,7 +1014,7 @@ impl JsonSink for JsonCursor<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     fn write_header_cursor(
         &mut self,
         vin: &str,
@@ -991,6 +1025,8 @@ impl JsonSink for JsonCursor<'_> {
         check_digit_valid: bool,
         corrected_vin: &str,
     ) {
+        const TAIL_TRUE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":true,\"corrected_vin\":\"\"";
+        const TAIL_FALSE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":false,\"corrected_vin\":\"\"";
         let vb = vin.as_bytes();
         let wb = wmi.as_bytes();
         let db = descriptor.as_bytes();
@@ -1003,8 +1039,40 @@ impl JsonSink for JsonCursor<'_> {
             && db[4] == vb[7]
             && !crate::simd::needs_json_escape(vb)
         {
-            self.ensure(73 + 64);
-            // SAFETY: `ensure(73 + 64)` guarantees room for the 73-byte burst;
+            self.ensure(144);
+            if let Some(yr) = model_year {
+                if (1000..=9999).contains(&yr) && error_codes == [0] && corrected_vin.is_empty() {
+                    let yr = yr as usize;
+                    let hi = (yr / 100) * 2;
+                    let lo = (yr % 100) * 2;
+                    let tail = if check_digit_valid {
+                        TAIL_TRUE
+                    } else {
+                        TAIL_FALSE
+                    };
+                    debug_assert!(77 + tail.len() <= 144);
+                    // SAFETY: `ensure(144)` guarantees room for the full clean header (<= 140 B).
+                    unsafe {
+                        let p = self.cur;
+                        std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), p, 8);
+                        std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(8), 16);
+                        *p.add(24) = vb[16];
+                        std::ptr::copy_nonoverlapping(b"\",\"wmi\":\"".as_ptr(), p.add(25), 9);
+                        std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(34), 3);
+                        std::ptr::copy_nonoverlapping(b"\",\"descriptor\":\"".as_ptr(), p.add(37), 16);
+                        std::ptr::copy_nonoverlapping(vb.as_ptr().add(3), p.add(53), 5);
+                        std::ptr::copy_nonoverlapping(b"\",\"model_year\":".as_ptr(), p.add(58), 15);
+                        *p.add(73) = DECIMAL_PAIRS[hi];
+                        *p.add(74) = DECIMAL_PAIRS[hi + 1];
+                        *p.add(75) = DECIMAL_PAIRS[lo];
+                        *p.add(76) = DECIMAL_PAIRS[lo + 1];
+                        std::ptr::copy_nonoverlapping(tail.as_ptr(), p.add(77), tail.len());
+                        self.cur = p.add(77 + tail.len());
+                    }
+                    return;
+                }
+            }
+            // SAFETY: `ensure(144)` guarantees room for the 73-byte burst;
             // `vb` has length 17 and needs no escaping.
             unsafe {
                 let p = self.cur;
@@ -1047,21 +1115,46 @@ impl JsonSink for JsonCursor<'_> {
             }
             return;
         }
-        self.push_bytes(VIN_KEY);
-        self.push_string(vin);
-        self.push_bytes(b",\"wmi\":");
-        self.push_string(wmi);
-        self.push_bytes(b",\"descriptor\":");
-        self.push_string(descriptor);
-        self.push_bytes(b",\"model_year\":");
-        self.push_opt_i32(model_year);
-        self.push_bytes(b",\"error_codes\":");
-        self.push_i32_slice(error_codes);
-        self.push_bytes(b",\"check_digit_valid\":");
-        self.push_bool(check_digit_valid);
-        self.push_bytes(b",\"corrected_vin\":");
-        self.push_string(corrected_vin);
+        write_header_cursor_slow(
+            self,
+            vin,
+            wmi,
+            descriptor,
+            model_year,
+            error_codes,
+            check_digit_valid,
+            corrected_vin,
+        );
     }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_header_cursor_slow<S: JsonSink + ?Sized>(
+    sink: &mut S,
+    vin: &str,
+    wmi: &str,
+    descriptor: &str,
+    model_year: Option<i32>,
+    error_codes: &[i32],
+    check_digit_valid: bool,
+    corrected_vin: &str,
+) {
+    sink.push_bytes(VIN_KEY);
+    sink.push_string(vin);
+    sink.push_bytes(b",\"wmi\":");
+    sink.push_string(wmi);
+    sink.push_bytes(b",\"descriptor\":");
+    sink.push_string(descriptor);
+    sink.push_bytes(b",\"model_year\":");
+    sink.push_opt_i32(model_year);
+    sink.push_bytes(b",\"error_codes\":");
+    sink.push_i32_slice(error_codes);
+    sink.push_bytes(b",\"check_digit_valid\":");
+    sink.push_bool(check_digit_valid);
+    sink.push_bytes(b",\"corrected_vin\":");
+    sink.push_string(corrected_vin);
 }
 
 impl Drop for JsonCursor<'_> {
