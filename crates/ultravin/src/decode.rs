@@ -15,6 +15,20 @@ use crate::tables::{
     is_exempt, ArchivedPattern, ArchivedWmi, ArchivedWmiVinSchema, NULL_I32, NULL_I64,
 };
 
+/// Compact tag classifying a `DecodingItem`'s `source` without string compares.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceKind {
+    Other = 0,
+    Pattern = 1,
+    PatternModel = 2,
+    Default = 3,
+    Corrections = 4,
+    Dynamic = 5,
+}
+
+pub(crate) use crate::matcher::USED_MASK_UNKNOWN;
+
 /// A single decoding item (the `tblDecodingItem` ROW), pre-resolution.
 ///
 /// `source` is a static literal for every source but Conversion, and `value` is
@@ -35,7 +49,11 @@ pub struct DecodingItem<'a> {
     pub source: Cow<'a, str>,
     pub priority: i32,
     pub to_be_qced: bool,
+    pub(crate) source_kind: SourceKind,
+    pub(crate) used_mask: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<DecodingItem>() == 128);
 
 /// Borrow already-uppercase archive keys; preserve ASCII-only casing on unusual data.
 #[cold]
@@ -57,20 +75,28 @@ fn ascii_lowercase_mask(w: u64) -> u64 {
 
 #[inline]
 pub(crate) fn has_ascii_lowercase(bytes: &[u8]) -> bool {
-    if let Some(&last) = bytes.last_chunk::<8>() {
-        let (chunks, _) = bytes.as_chunks::<8>();
-        let mut hit = ascii_lowercase_mask(u64::from_ne_bytes(last));
-        for &chunk in chunks {
-            hit |= ascii_lowercase_mask(u64::from_ne_bytes(chunk));
+    if bytes.len() <= 16 {
+        if let (Some(&first), Some(&last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+            return (ascii_lowercase_mask(u64::from_ne_bytes(first))
+                | ascii_lowercase_mask(u64::from_ne_bytes(last)))
+                != 0;
         }
-        hit != 0
-    } else {
         let mut hit = 0u8;
         for &b in bytes {
             hit |= u8::from(b.is_ascii_lowercase());
         }
-        hit != 0
+        return hit != 0;
     }
+    let (&last, _) = (
+        bytes.last_chunk::<8>().expect("len > 16"),
+        bytes.len(),
+    );
+    let (chunks, _) = bytes.as_chunks::<8>();
+    let mut hit = ascii_lowercase_mask(u64::from_ne_bytes(last));
+    for &chunk in chunks {
+        hit |= ascii_lowercase_mask(u64::from_ne_bytes(chunk));
+    }
+    hit != 0
 }
 
 #[inline]
@@ -641,18 +667,18 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                 scratch
                     .matched_patterns
                     .reserve(first_hits.len() + hits.len());
-                for &index in first_hits {
-                    let id = patterns[index as usize].id.to_native();
+                for &packed in first_hits {
+                    let id = patterns[(packed >> 7) as usize].id.to_native();
                     prev_id = id;
-                    scratch.matched_patterns.push((id, index));
+                    scratch.matched_patterns.push((id, packed));
                 }
-                for &index in hits {
-                    let id = patterns[index as usize].id.to_native();
+                for &packed in hits {
+                    let id = patterns[(packed >> 7) as usize].id.to_native();
                     if id < prev_id {
                         needs_sort = true;
                     }
                     prev_id = id;
-                    scratch.matched_patterns.push((id, index));
+                    scratch.matched_patterns.push((id, packed));
                 }
                 hit_state = HitState::Multi {
                     has_lowercase: first_has_lowercase || schema_has_lowercase,
@@ -660,13 +686,13 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             }
             HitState::Empty => {
                 scratch.matched_patterns.reserve(hits.len());
-                for &index in hits {
-                    let id = patterns[index as usize].id.to_native();
+                for &packed in hits {
+                    let id = patterns[(packed >> 7) as usize].id.to_native();
                     if id < prev_id {
                         needs_sort = true;
                     }
                     prev_id = id;
-                    scratch.matched_patterns.push((id, index));
+                    scratch.matched_patterns.push((id, packed));
                 }
                 hit_state = HitState::Multi {
                     has_lowercase: schema_has_lowercase,
@@ -677,17 +703,18 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             } => {
                 *any_lower |= schema_has_lowercase;
                 scratch.matched_patterns.reserve(hits.len());
-                for &index in hits {
-                    let id = patterns[index as usize].id.to_native();
+                for &packed in hits {
+                    let id = patterns[(packed >> 7) as usize].id.to_native();
                     if id < prev_id {
                         needs_sort = true;
                     }
                     prev_id = id;
-                    scratch.matched_patterns.push((id, index));
+                    scratch.matched_patterns.push((id, packed));
                 }
             }
         }
     }
+    let (arena_bytes, arena_offsets) = db.arena_slices();
     let mut best_elem18: Option<usize> = None;
     match hit_state {
         HitState::Empty => {}
@@ -698,26 +725,87 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         } => {
             let hits = scan.slot_hits(slot);
             items.reserve(hits.len());
+            let base_len = items.len();
+            let spare = items.spare_capacity_mut();
+            debug_assert!(spare.len() >= hits.len());
+            let mut written = 0usize;
             if has_lowercase {
-                for &index in hits {
-                    let p = &patterns[index as usize];
-                    let keys = uppercase_key(db.s(p.keys.to_native()));
+                for &packed in hits {
+                    let p = &patterns[(packed >> 7) as usize];
+                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
+                    let keys = uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let item = pattern_item_arena(
+                        arena_bytes,
+                        arena_offsets,
+                        p,
+                        wmiid,
+                        yearfrom,
+                        keys,
+                        used_mask,
+                    );
+                    let is_18 = item.element_id == 18;
+                    spare[written].write(item);
+                    written += 1;
+                    if is_18 {
+                        // SAFETY: slots `0..written` were just initialized.
+                        unsafe { items.set_len(base_len + written) };
+                        update_best_elem18(&mut best_elem18, &items, base_len + written - 1);
+                        break;
+                    }
+                }
+            } else {
+                for &packed in hits {
+                    let p = &patterns[(packed >> 7) as usize];
+                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
+                    let keys = Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let item = pattern_item_arena(
+                        arena_bytes,
+                        arena_offsets,
+                        p,
+                        wmiid,
+                        yearfrom,
+                        keys,
+                        used_mask,
+                    );
+                    let is_18 = item.element_id == 18;
+                    spare[written].write(item);
+                    written += 1;
+                    if is_18 {
+                        // SAFETY: slots `0..written` were just initialized.
+                        unsafe { items.set_len(base_len + written) };
+                        update_best_elem18(&mut best_elem18, &items, base_len + written - 1);
+                        break;
+                    }
+                }
+            }
+            // If we broke out early for elem 18, finish remaining rows safely.
+            if written < hits.len() {
+                for &packed in &hits[written..] {
+                    let p = &patterns[(packed >> 7) as usize];
+                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
+                    let raw_keys = arena_str(arena_bytes, arena_offsets, p.keys.to_native());
+                    let keys = if has_lowercase {
+                        uppercase_key(raw_keys)
+                    } else {
+                        Cow::Borrowed(raw_keys)
+                    };
                     let i = items.len();
-                    items.push(pattern_item(db, p, wmiid, yearfrom, keys));
+                    items.push(pattern_item_arena(
+                        arena_bytes,
+                        arena_offsets,
+                        p,
+                        wmiid,
+                        yearfrom,
+                        keys,
+                        used_mask,
+                    ));
                     if items[i].element_id == 18 {
                         update_best_elem18(&mut best_elem18, &items, i);
                     }
                 }
             } else {
-                for &index in hits {
-                    let p = &patterns[index as usize];
-                    let keys = Cow::Borrowed(db.s(p.keys.to_native()));
-                    let i = items.len();
-                    items.push(pattern_item(db, p, wmiid, yearfrom, keys));
-                    if items[i].element_id == 18 {
-                        update_best_elem18(&mut best_elem18, &items, i);
-                    }
-                }
+                // SAFETY: `spare[..written]` were all initialized and `hits.len() <= spare.len()`.
+                unsafe { items.set_len(base_len + written) };
             }
         }
         HitState::Multi { has_lowercase } => {
@@ -729,29 +817,47 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             }
             items.reserve(scratch.matched_patterns.len());
             if has_lowercase {
-                for &(_, index) in &scratch.matched_patterns {
-                    let p = &patterns[index as usize];
+                for &(_, packed) in &scratch.matched_patterns {
+                    let p = &patterns[(packed >> 7) as usize];
+                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
                     let priority = scratch
                         .schema_yearfrom
                         .get(p.vinschemaid.to_native())
                         .unwrap_or(0);
-                    let keys = uppercase_key(db.s(p.keys.to_native()));
+                    let keys = uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
                     let i = items.len();
-                    items.push(pattern_item(db, p, wmiid, priority, keys));
+                    items.push(pattern_item_arena(
+                        arena_bytes,
+                        arena_offsets,
+                        p,
+                        wmiid,
+                        priority,
+                        keys,
+                        used_mask,
+                    ));
                     if items[i].element_id == 18 {
                         update_best_elem18(&mut best_elem18, &items, i);
                     }
                 }
             } else {
-                for &(_, index) in &scratch.matched_patterns {
-                    let p = &patterns[index as usize];
+                for &(_, packed) in &scratch.matched_patterns {
+                    let p = &patterns[(packed >> 7) as usize];
+                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
                     let priority = scratch
                         .schema_yearfrom
                         .get(p.vinschemaid.to_native())
                         .unwrap_or(0);
-                    let keys = Cow::Borrowed(db.s(p.keys.to_native()));
+                    let keys = Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
                     let i = items.len();
-                    items.push(pattern_item(db, p, wmiid, priority, keys));
+                    items.push(pattern_item_arena(
+                        arena_bytes,
+                        arena_offsets,
+                        p,
+                        wmiid,
+                        priority,
+                        keys,
+                        used_mask,
+                    ));
                     if items[i].element_id == 18 {
                         update_best_elem18(&mut best_elem18, &items, i);
                     }
@@ -795,6 +901,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     source: Cow::Borrowed("EngineModelPattern"),
                     priority: 50,
                     to_be_qced: false,
+                    source_kind: SourceKind::Pattern,
+                    used_mask: USED_MASK_UNKNOWN,
                 });
             }
         }
@@ -817,6 +925,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             source: Cow::Borrowed("VehType"),
             priority: 100,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         });
     }
 
@@ -834,6 +944,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             source: Cow::Borrowed("Manu. Name"),
             priority: 100,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         });
         items.push(DecodingItem {
             created_on: NULL_I64,
@@ -847,6 +959,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             source: Cow::Borrowed("Manu. Id"),
             priority: 100,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         });
     }
 
@@ -869,6 +983,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             source: Cow::Borrowed("ModelYear"),
             priority: 100,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         });
     }
 
@@ -1031,6 +1147,8 @@ fn append_formula_patterns<'a>(
                 source: Cow::Borrowed("Formula Pattern"),
                 priority: 100,
                 to_be_qced: false,
+                source_kind: SourceKind::Pattern,
+                used_mask: USED_MASK_UNKNOWN,
             });
         }
     }
@@ -1288,6 +1406,8 @@ fn append_make<'a>(
                     source: Cow::Borrowed("pattern - model"),
                     priority: 1000,
                     to_be_qced: false,
+                    source_kind: SourceKind::PatternModel,
+                    used_mask: USED_MASK_UNKNOWN,
                 });
                 emitted = true;
             }
@@ -1308,6 +1428,8 @@ fn append_make<'a>(
             source: Cow::Borrowed("Make"),
             priority: -100,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         });
         true
     } else {
@@ -1389,6 +1511,8 @@ fn append_conversions<'a>(
             source,
             priority: 100,
             to_be_qced: false,
+            source_kind: SourceKind::Dynamic,
+            used_mask: USED_MASK_UNKNOWN,
         });
     }
 }
@@ -1727,6 +1851,8 @@ fn append_vehicle_specs_with_keys<'a>(
             source: Cow::Borrowed("Vehicle Specs"),
             priority: -100,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         });
     }
     veh_type
@@ -1779,12 +1905,23 @@ fn append_default_values<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>) {
 }
 
 #[inline(always)]
-fn pattern_item<'a>(
-    db: &'a Db,
+fn arena_str<'a>(arena_bytes: &'a [u8], arena_offsets: &[rkyv::rend::u32_le], id: u32) -> &'a str {
+    let i = id as usize;
+    let start = arena_offsets[i].to_native() as usize;
+    let end = arena_offsets[i + 1].to_native() as usize;
+    // SAFETY: archive arena UTF-8 invariant (see `Db::s`).
+    unsafe { std::str::from_utf8_unchecked(&arena_bytes[start..end]) }
+}
+
+#[inline(always)]
+fn pattern_item_arena<'a>(
+    arena_bytes: &'a [u8],
+    arena_offsets: &[rkyv::rend::u32_le],
     p: &'a ArchivedPattern,
     wmiid: i32,
     priority: i32,
     keys: Cow<'a, str>,
+    used_mask: u8,
 ) -> DecodingItem<'a> {
     DecodingItem {
         created_on: p.createdon_key.to_native(),
@@ -1793,11 +1930,17 @@ fn pattern_item<'a>(
         vin_schema_id: p.vinschemaid.to_native(),
         wmi_id: wmiid,
         element_id: p.elementid.to_native(),
-        attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
+        attribute_id: Cow::Borrowed(arena_str(
+            arena_bytes,
+            arena_offsets,
+            p.attributeid.to_native(),
+        )),
         value: Cow::Borrowed("XXX"),
         source: Cow::Borrowed("Pattern"),
         priority,
         to_be_qced: false,
+        source_kind: SourceKind::Pattern,
+        used_mask,
     }
 }
 
@@ -1818,6 +1961,8 @@ fn default_item<'a>(db: &'a Db, dv: &crate::db::DefaultTemplate) -> DecodingItem
         source: Cow::Borrowed("Default"),
         priority: 10,
         to_be_qced: false,
+        source_kind: SourceKind::Default,
+        used_mask: 0,
     }
 }
 
@@ -2179,6 +2324,8 @@ mod tests {
             source: Cow::Borrowed("stale"),
             priority: 0,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         });
         let pointer = items.as_ptr();
         let mut scan = PatternScan::default();
@@ -2315,6 +2462,8 @@ mod tests {
             source: Cow::Borrowed(""),
             priority: 0,
             to_be_qced: false,
+            source_kind: SourceKind::Other,
+            used_mask: 0,
         };
         // Only one "A" and one "B": sp 10 fails (same item hit twice), sp 20 passes.
         let mut items = vec![

@@ -18,6 +18,43 @@ use regex::Regex;
 use crate::hash::IntMap;
 use crate::{db::Db, tables::ArchivedPattern};
 
+/// Sentinel meaning E6 `used_key_positions` cannot be taken directly from the
+/// precomputed bitmask and must inspect `it.keys` against the VIN.
+pub(crate) const USED_MASK_UNKNOWN: u8 = 0xFF;
+
+/// Pack E6 coverage bits for VIN key positions `{0, 1, 2, 3, 4, 7}` into 7 bits
+/// (`0x40` = unknown). Only plain ASCII uppercase keys composed strictly of
+/// `0-9`, `A-Z`, `*`, and `|` are precomputed; anything else returns `0x40`.
+#[inline]
+pub(crate) fn pack_used_mask(has_bracket: bool, bytes: &[u8]) -> u8 {
+    if has_bracket {
+        return 0x40;
+    }
+    for &b in bytes {
+        if !(b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'*' || b == b'|') {
+            return 0x40;
+        }
+    }
+    let mut mask = 0u8;
+    for (out_bit, &pos) in [0usize, 1, 2, 3, 4, 7].iter().enumerate() {
+        if let Some(&b) = bytes.get(pos) {
+            if b != b'*' && b != b'|' {
+                mask |= 1 << out_bit;
+            }
+        }
+    }
+    mask
+}
+
+#[inline(always)]
+pub(crate) fn unpack_used_mask(packed7: u8) -> u8 {
+    if packed7 & 0x40 != 0 {
+        USED_MASK_UNKNOWN
+    } else {
+        (packed7 & 0x1F) | ((packed7 & 0x20) << 2)
+    }
+}
+
 /// Match each distinct key once, then expand it to its eligible pattern rows.
 /// Owned by its database, so string ids cannot alias another loaded artifact.
 pub(crate) struct PatternIndex {
@@ -751,6 +788,10 @@ impl PatternIndex {
         let mut rows_sorted_by_id = true;
         let mut keys_has_lowercase = false;
         let mut prev_id = i32::MIN;
+        assert!(
+            db.patterns().len() < (1 << 25),
+            "pattern table exceeds 25-bit packed row index"
+        );
         for (i, p) in patterns.iter().enumerate() {
             let raw_key = db.s(p.keys.to_native());
             if raw_key.as_bytes().contains(&b'#') {
@@ -787,7 +828,8 @@ impl PatternIndex {
                 index
             });
             group_counts[group] += 1;
-            assignments.push((group as u32, start + i as u32));
+            let mask7 = u32::from(pack_used_mask(p.has_bracket, raw_key.as_bytes()));
+            assignments.push((group as u32, ((start + i as u32) << 7) | mask7));
         }
         let mut groups: Vec<KeyGroup> = Vec::with_capacity(matchers.len());
         let mut cursors: Vec<usize> = Vec::with_capacity(matchers.len());
@@ -990,6 +1032,9 @@ impl PatternIndex {
     fn hits(&self, db: &Db, keys: &str) -> Vec<u32> {
         let mut hits = Vec::new();
         self.hits_into(db, keys, &mut hits);
+        for h in &mut hits {
+            *h >>= 7;
+        }
         hits
     }
 }
@@ -1421,6 +1466,9 @@ mod tests {
                 .collect();
             let mut actual = vec![u32::MAX];
             index.hits_into(&db, &input, &mut actual);
+            for h in &mut actual {
+                *h >>= 7;
+            }
             actual.sort_unstable();
             assert_eq!(actual, expected, "input {input:?}");
         }
@@ -1746,7 +1794,7 @@ mod tests {
                             let start = g.row_start as usize;
                             index.rows[start..start + g.row_len as usize]
                                 .iter()
-                                .copied()
+                                .map(|&packed| packed >> 7)
                         })
                         .collect();
                     want.sort_unstable();

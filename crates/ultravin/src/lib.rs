@@ -4219,15 +4219,11 @@ fn score_core(
                 item_weight += w;
             }
         }
-        if val_non_empty {
-            let src = it.source.as_ref();
-            if (simd::eq_bytes_7(src, b"Pattern")
-                || simd::eq_bytes_15(src, b"Formula Pattern")
-                || simd::eq_bytes_18(src, b"EngineModelPattern"))
-                && !simd::eq_bytes_14(val, b"Not Applicable")
-            {
-                patterns += 1;
-            }
+        if val_non_empty
+            && it.source_kind == decode::SourceKind::Pattern
+            && !simd::eq_bytes_14(val, b"Not Applicable")
+        {
+            patterns += 1;
         }
         if !seen_year && id == 29 {
             seen_year = true;
@@ -4613,7 +4609,7 @@ fn projected_item<'a>(
     // full projection needs it (see `append_correction`).
     if attribute_id.is_empty()
         && !value.is_empty()
-        && simd::eq_bytes_9_to_16::<11>(source.as_ref(), b"Corrections")
+        && it.source_kind == decode::SourceKind::Corrections
     {
         attribute_id = clone_correction_attr(&value);
     }
@@ -4800,6 +4796,8 @@ fn append_correction<'a>(
         source: std::borrow::Cow::Borrowed("Corrections"),
         priority: 999,
         to_be_qced: false,
+        source_kind: decode::SourceKind::Corrections,
+        used_mask: 0,
     });
 }
 
@@ -5229,6 +5227,8 @@ mod tests {
             source: std::borrow::Cow::Borrowed("Pattern"),
             priority: 0,
             to_be_qced: false,
+            source_kind: decode::SourceKind::Pattern,
+            used_mask: decode::USED_MASK_UNKNOWN,
         };
         for dup_count in [0usize, 1, 8, 9] {
             let mut items = vec![make_item(26, "HONDA"), make_item(29, "2020")];
@@ -6355,6 +6355,16 @@ mod tests {
                 created_on: tables::NULL_I64,
                 wmi_id: tables::NULL_I32,
                 to_be_qced: false,
+                source_kind: match source {
+                    "Pattern" | "Formula Pattern" | "EngineModelPattern" => {
+                        decode::SourceKind::Pattern
+                    }
+                    "pattern - model" => decode::SourceKind::PatternModel,
+                    "Default" => decode::SourceKind::Default,
+                    "Corrections" => decode::SourceKind::Corrections,
+                    _ => decode::SourceKind::Other,
+                },
+                used_mask: decode::USED_MASK_UNKNOWN,
             };
         let default_el = db.default_templates_for(vt)[0].element_id;
         let items = vec![

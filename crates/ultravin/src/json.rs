@@ -1302,14 +1302,16 @@ fn encode_raw_full_with_defaults_into_sink<'a, S: JsonSink>(
             && it.keys.is_empty()
             && !it.to_be_qced;
         // Match `projected_item`'s deferred correction `attribute_id` rule.
-        let attribute_id =
-            if it.attribute_id.is_empty() && !val.is_empty() && it.source == "Corrections" {
-                val.as_ref()
-            } else {
-                it.attribute_id.as_ref()
-            };
+        let attribute_id = if it.attribute_id.is_empty()
+            && !val.is_empty()
+            && it.source_kind == crate::decode::SourceKind::Corrections
+        {
+            val.as_ref()
+        } else {
+            it.attribute_id.as_ref()
+        };
         if null_provenance
-            && crate::simd::eq_bytes_7(&it.source, b"Default")
+            && it.source_kind == crate::decode::SourceKind::Default
             && crate::simd::eq_bytes_14(&val, b"Not Applicable")
             && attribute_id == "0"
         {
@@ -1466,7 +1468,7 @@ fn count_raw_full_with_lens<'a>(
             && it.keys.is_empty()
             && !it.to_be_qced;
         if null_provenance
-            && crate::simd::eq_bytes_7(&it.source, b"Default")
+            && it.source_kind == crate::decode::SourceKind::Default
             && crate::simd::eq_bytes_14(&it.value, b"Not Applicable")
             && it.attribute_id == "0"
         {
@@ -1482,12 +1484,14 @@ fn count_raw_full_with_lens<'a>(
         } else {
             crate::scrub_value(std::borrow::Cow::Borrowed(it.value.as_ref()))
         };
-        let attribute_id =
-            if it.attribute_id.is_empty() && !val.is_empty() && it.source == "Corrections" {
-                val.as_ref()
-            } else {
-                it.attribute_id.as_ref()
-            };
+        let attribute_id = if it.attribute_id.is_empty()
+            && !val.is_empty()
+            && it.source_kind == crate::decode::SourceKind::Corrections
+        {
+            val.as_ref()
+        } else {
+            it.attribute_id.as_ref()
+        };
         let mut item_sink = CountSink {
             len: total + usize::from(lens.fixed_len),
         };
@@ -2881,6 +2885,8 @@ mod tests {
                         source: Cow::Borrowed("source\"\\\n"),
                         priority: 0,
                         to_be_qced: i % 2 == 0,
+                        source_kind: crate::decode::SourceKind::Other,
+                        used_mask: 0,
                     };
                     if matches!(i, 0 | 6 | 7) {
                         item.pattern_id = NULL_I32;
@@ -2888,6 +2894,7 @@ mod tests {
                         item.keys = Cow::Borrowed("");
                         item.to_be_qced = false;
                         item.source = Cow::Borrowed("Default");
+                        item.source_kind = crate::decode::SourceKind::Default;
                         if i != 6 {
                             item.value = Cow::Borrowed("Not Applicable");
                             item.attribute_id = Cow::Borrowed("0");

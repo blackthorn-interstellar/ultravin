@@ -1397,12 +1397,6 @@ pub(crate) fn eq_bytes_14(s: &str, lit: &[u8; 14]) -> bool {
     eq_bytes_9_to_16(s, lit)
 }
 
-/// Compare `s` against a 15-byte literal without emitting a `memcmp` PLT call.
-#[inline(always)]
-pub(crate) fn eq_bytes_15(s: &str, lit: &[u8; 15]) -> bool {
-    eq_bytes_9_to_16(s, lit)
-}
-
 /// Compare `s` against an 18-byte literal using three unaligned `u64` loads.
 #[inline(always)]
 pub(crate) fn eq_bytes_18(s: &str, lit: &[u8; 18]) -> bool {

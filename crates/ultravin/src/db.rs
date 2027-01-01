@@ -690,6 +690,27 @@ impl Db {
         unsafe { std::str::from_utf8_unchecked(&a.arena_bytes[start..end]) }
     }
 
+    #[inline(always)]
+    pub(crate) fn arena_slices(&self) -> (&[u8], &[rkyv::rend::u32_le]) {
+        let a = self.a();
+        (a.arena_bytes.as_slice(), a.arena_offsets.as_slice())
+    }
+
+    /// Position of a borrowed WMI row inside `self.wmis()`.
+    #[inline(always)]
+    pub(crate) fn wmi_row_index(&self, wmi: &ArchivedWmi) -> Option<usize> {
+        let wmis = self.wmis();
+        let base = wmis.as_ptr() as usize;
+        let ptr = std::ptr::from_ref(wmi) as usize;
+        let stride = std::mem::size_of::<ArchivedWmi>();
+        if ptr < base {
+            return None;
+        }
+        let off = ptr - base;
+        let idx = off / stride;
+        (off.is_multiple_of(stride) && idx < wmis.len()).then_some(idx)
+    }
+
     /// Find the first WMI row published as of the supplied clock.
     pub fn wmi_by_str(&self, wmi: &str, now_micros: i64) -> Option<&ArchivedWmi> {
         self.wmi_rows(wmi).iter().find(|w| w.is_public(now_micros))

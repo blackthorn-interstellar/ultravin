@@ -6,13 +6,12 @@
 //! (element 156). Every intentional bug is preserved (see comments).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::checkdigit::{check_digit_v1, check_digit_with_flag, is_default_char, is_my_char};
 use crate::db::Db;
 use crate::decode::CoreResult;
-use crate::hash::FxBuildHasher;
 #[cfg(test)]
 use crate::tables::ArchivedWmi;
 use crate::tables::NULL_I32;
@@ -338,9 +337,9 @@ impl Charset {
 }
 
 pub(crate) struct ValidCharsetCache {
-    /// Keys are copied only from the immutable archive. Caller input can query
-    /// this map but cannot grow it.
-    by_wmi: HashMap<String, OnceLock<Box<[CharsetInterval]>>, FxBuildHasher>,
+    /// Positional slots parallel to `db.wmis()`; indexed via `db.wmi_row_index`
+    /// with zero string hashing or copying.
+    slots: Box<[OnceLock<Box<[CharsetInterval]>>]>,
 }
 
 struct CharsetInterval {
@@ -351,20 +350,14 @@ struct CharsetInterval {
 
 impl ValidCharsetCache {
     pub(crate) fn new(db: &Db) -> Self {
-        let mut by_wmi = HashMap::default();
-        for row in db.wmis() {
-            by_wmi
-                .entry(db.s(row.wmi.to_native()).to_owned())
-                .or_insert_with(OnceLock::new);
-        }
-        Self { by_wmi }
+        let slots = (0..db.wmis().len()).map(|_| OnceLock::new()).collect();
+        Self { slots }
     }
 
     fn get<'a>(&'a self, db: &Db, wmi: &str, year: i32) -> Option<&'a Charset> {
-        let intervals = self
-            .by_wmi
-            .get(wmi)?
-            .get_or_init(|| charset_intervals(db, wmi));
+        let row = db.wmi_any(wmi)?;
+        let idx = db.wmi_row_index(row)?;
+        let intervals = self.slots[idx].get_or_init(|| charset_intervals(db, wmi));
         let year = i64::from(year);
         let interval = intervals.get(intervals.partition_point(|interval| interval.end <= year))?;
         if year < interval.start {
@@ -1552,6 +1545,7 @@ pub(crate) fn compute_errors_with_context(
     let mut vehicle_type: Option<&str> = None;
     let vin_ascii = vin.is_ascii();
     let vbytes = vin.as_bytes();
+    let vin_ascii_upper = vin_ascii && !crate::decode::has_ascii_lowercase(vbytes);
     let mut used = [false; 8];
     let mut remaining = if core.wmi_found && vin_ascii {
         init_used_remaining(vbytes.len())
@@ -1561,12 +1555,33 @@ pub(crate) fn compute_errors_with_context(
     let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
     for it in items {
         has_pattern |= it.pattern_id != NULL_I32;
-        if remaining != 0 && !it.keys.is_empty() && pattern_source(it.source.as_ref()) {
-            let k = it.keys.as_ref();
-            let tag = (k.as_ptr(), k.len());
-            if tag != last_key {
-                last_key = tag;
-                update_used_key_ascii(vbytes, k, &mut used, &mut remaining);
+        if remaining != 0 {
+            let is_pat = match it.source_kind {
+                crate::decode::SourceKind::Pattern | crate::decode::SourceKind::PatternModel => {
+                    true
+                }
+                crate::decode::SourceKind::Dynamic => pattern_source(it.source.as_ref()),
+                _ => false,
+            };
+            if is_pat {
+                if vin_ascii_upper && it.used_mask != crate::decode::USED_MASK_UNKNOWN {
+                    let mut hit = it.used_mask & remaining;
+                    if hit != 0 {
+                        remaining &= !hit;
+                        while hit != 0 {
+                            let i = hit.trailing_zeros() as usize;
+                            hit &= hit - 1;
+                            used[i] = true;
+                        }
+                    }
+                } else if !it.keys.is_empty() {
+                    let k = it.keys.as_ref();
+                    let tag = (k.as_ptr(), k.len());
+                    if tag != last_key {
+                        last_key = tag;
+                        update_used_key_ascii(vbytes, k, &mut used, &mut remaining);
+                    }
+                }
             }
         }
         match it.element_id {
@@ -1602,7 +1617,15 @@ pub(crate) fn compute_errors_with_context(
         } else {
             let matched_keys = items
                 .iter()
-                .filter(|it| !it.keys.is_empty() && pattern_source(it.source.as_ref()))
+                .filter(|it| {
+                    !it.keys.is_empty()
+                        && match it.source_kind {
+                            crate::decode::SourceKind::Pattern
+                            | crate::decode::SourceKind::PatternModel => true,
+                            crate::decode::SourceKind::Dynamic => pattern_source(it.source.as_ref()),
+                            _ => false,
+                        }
+                })
                 .map(|it| it.keys.as_ref());
             errorcode(db, vin, var_wmi, model_year, None, matched_keys)
         };
