@@ -4000,7 +4000,7 @@ impl<'a> ThriftCursor<'a> {
                 self.read_u8()?;
                 Some(())
             }
-            4 | 5 | 6 => {
+            4..=6 => {
                 self.read_varint()?;
                 Some(())
             }
@@ -6045,6 +6045,7 @@ fn append_remapped_indices(dst: &mut Vec<u16>, src: &[u16], remap: &[u16], is_id
     unsafe { dst.set_len(base + n) };
 }
 
+#[allow(clippy::large_enum_variant)]
 enum EncodeColOutcome {
     Done(EncodedChunk),
     AllNull,
