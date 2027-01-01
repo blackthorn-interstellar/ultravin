@@ -1444,7 +1444,7 @@ pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
         }
     };
 
-    let (offsets, total_len, ordered_lens) = if let Some(ord) = order {
+    let (offsets, total_len) = if let Some(ord) = order {
         assert_eq!(ord.len(), n, "locality order length must match inputs");
         // Pass 1: count exact byte length (+1 delimiter) in WMI-sorted order.
         let mut row_lens = vec![0usize; n];
@@ -1485,7 +1485,7 @@ pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
                 .checked_add(row_len)
                 .expect("JSON output size overflow");
         }
-        (offsets, total_len, row_lens)
+        (offsets, total_len)
     } else {
         // Already sorted by locality prefix: count directly in input order.
         let mut offsets = vec![0usize; n];
@@ -1522,7 +1522,7 @@ pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
                 .checked_add(row_len)
                 .expect("JSON output size overflow");
         }
-        (offsets, total_len, Vec::new())
+        (offsets, total_len)
     };
 
     let mut out = Vec::<u8>::with_capacity(total_len);
@@ -1531,101 +1531,58 @@ pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
     }
     let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
 
-    // Pass 2: decode at the same fixed clock and write directly into `out`.
-    // Every `index` in `0..n` appears exactly once (proven above), so every
-    // row writes strictly to `[offsets[index], offsets[index] + expected_len)`
-    // inside `open..total_len`. `out.set_len(total_len)` runs only after all
-    // workers finish cleanly.
+    // Pass 2: decode at the same fixed clock and write sequentially in
+    // destination order. Large full-JSON rows scatter badly across multi-GiB
+    // buffers in WMI order (cross-core 16 KiB VM page-fault lock contention
+    // and DTLB thrashing); contiguous destination chunks keep writes linear.
     let max_kind = crate::install_batch_work(|| {
-        if let Some(ord) = order {
-            ord.par_chunks(chunk_size)
-                .zip(ordered_lens.par_chunks(chunk_size))
-                .map_init(
-                    crate::DecodeWorkspace::default,
-                    |workspace, (idxs, lens)| {
-                        let mut kind = 0u8;
-                        for (&idx_u32, &expected_len) in idxs.iter().zip(lens.iter()) {
-                            let index = idx_u32 as usize;
-                            let start = offsets[index];
-                            let ptr = base.at(start);
-                            let raw = crate::decode_items_with_workspace(
-                                db,
-                                inputs[index].as_ref(),
-                                now_micros,
-                                current_year,
-                                crate::year_at(years, index),
-                                workspace,
-                            );
-                            // SAFETY: disjoint ownership proven by bijection check above.
-                            let mut cursor = unsafe { FixedCursor::new(ptr, expected_len) };
-                            encode_raw_full_into_sink(db, raw, &mut cursor, workspace);
-                            let end_byte = match (jsonl, index + 1 == n) {
-                                (true, _) => b'\n',
-                                (false, false) => b',',
-                                (false, true) => b']',
-                            };
-                            cursor.push_byte(end_byte);
-                            debug_assert_eq!(cursor.written(), expected_len);
-                            if track_encoding && kind < 2 {
-                                // SAFETY: `cursor` just initialized `[ptr..ptr + expected_len)`.
-                                let written =
-                                    unsafe { std::slice::from_raw_parts(ptr, expected_len) };
-                                kind = kind.max(classify_utf8(written));
-                            }
+        inputs
+            .par_chunks(chunk_size)
+            .enumerate()
+            .map_init(
+                crate::DecodeWorkspace::default,
+                |workspace, (chunk_idx, chunk)| {
+                    let start_index = chunk_idx * chunk_size;
+                    let mut kind = 0u8;
+                    for (pos, input) in chunk.iter().enumerate() {
+                        let index = start_index + pos;
+                        let start = offsets[index];
+                        let end = if index + 1 == n {
+                            total_len
+                        } else {
+                            offsets[index + 1]
+                        };
+                        let expected_len = end - start;
+                        let ptr = base.at(start);
+                        let raw = crate::decode_items_with_workspace(
+                            db,
+                            input.as_ref(),
+                            now_micros,
+                            current_year,
+                            crate::year_at(years, index),
+                            workspace,
+                        );
+                        // SAFETY: `0..n` partitions `open..total_len` with zero overlap.
+                        let mut cursor = unsafe { FixedCursor::new(ptr, expected_len) };
+                        encode_raw_full_into_sink(db, raw, &mut cursor, workspace);
+                        let end_byte = match (jsonl, index + 1 == n) {
+                            (true, _) => b'\n',
+                            (false, false) => b',',
+                            (false, true) => b']',
+                        };
+                        cursor.push_byte(end_byte);
+                        debug_assert_eq!(cursor.written(), expected_len);
+                        if track_encoding && kind < 2 {
+                            // SAFETY: `cursor` just initialized `[ptr..ptr + expected_len)`.
+                            let written =
+                                unsafe { std::slice::from_raw_parts(ptr, expected_len) };
+                            kind = kind.max(classify_utf8(written));
                         }
-                        kind
-                    },
-                )
-                .reduce(|| 0, u8::max)
-        } else {
-            inputs
-                .par_chunks(chunk_size)
-                .enumerate()
-                .map_init(
-                    crate::DecodeWorkspace::default,
-                    |workspace, (chunk_idx, chunk)| {
-                        let start_index = chunk_idx * chunk_size;
-                        let mut kind = 0u8;
-                        for (pos, input) in chunk.iter().enumerate() {
-                            let index = start_index + pos;
-                            let start = offsets[index];
-                            let end = if index + 1 == n {
-                                total_len
-                            } else {
-                                offsets[index + 1]
-                            };
-                            let expected_len = end - start;
-                            let ptr = base.at(start);
-                            let raw = crate::decode_items_with_workspace(
-                                db,
-                                input.as_ref(),
-                                now_micros,
-                                current_year,
-                                crate::year_at(years, index),
-                                workspace,
-                            );
-                            // SAFETY: `0..n` partitions `open..total_len` with zero overlap.
-                            let mut cursor = unsafe { FixedCursor::new(ptr, expected_len) };
-                            encode_raw_full_into_sink(db, raw, &mut cursor, workspace);
-                            let end_byte = match (jsonl, index + 1 == n) {
-                                (true, _) => b'\n',
-                                (false, false) => b',',
-                                (false, true) => b']',
-                            };
-                            cursor.push_byte(end_byte);
-                            debug_assert_eq!(cursor.written(), expected_len);
-                            if track_encoding && kind < 2 {
-                                // SAFETY: `cursor` just initialized `[ptr..ptr + expected_len)`.
-                                let written =
-                                    unsafe { std::slice::from_raw_parts(ptr, expected_len) };
-                                kind = kind.max(classify_utf8(written));
-                            }
-                        }
-                        kind
-                    },
-                )
-                .reduce(|| 0, u8::max)
-        }
+                    }
+                    kind
+                },
+            )
+            .reduce(|| 0, u8::max)
     });
 
     // SAFETY: every byte in `0..total_len` was initialized above.
