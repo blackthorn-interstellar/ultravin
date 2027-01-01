@@ -1,16 +1,20 @@
 # ultravin benchmarks
 
-The README uses the [January 1 disk-to-disk
-headline](#headline-disk-to-disk-january-1-2027):
-**28,034,471 VIN/s on eight workers**, **22,378,888 on four** and **7,433,055 on
-one** over New York's sorted registrations, and 3,459,951, 2,096,814 and 561,377
-over twenty million random synthetic VINs. Unlike the earliest headlines, these
-time a whole job a customer can run, file in to file out; the earlier ones timed
-the Rust batch call and discarded its results. [By
-output](#by-output-december-28-2026) compares every output path
-the same way (from the December 28 session).
+The README uses the [January 1 (round 40) disk-to-disk
+headline](#headline-disk-to-disk-january-1-2027-round-40):
+**35,701,113 VIN/s on eight workers**, **26,162,206 on four** and **8,381,066 on
+one** over New York's sorted registrations, and 4,721,383, 2,675,837 and 721,786
+over twenty million random synthetic VINs (5,028,434 on twelve workers). Unlike
+the earliest headlines, these time a whole job a customer can run, file in to
+file out; the earlier ones timed the Rust batch call and discarded its results.
+[By output](#by-output-december-28-2026) compares every output path the same way
+(from the December 28 session).
 
-The previous headline was the [December 31 disk-to-disk
+The previous headline was the [earlier January 1 (round 20) disk-to-disk
+benchmark](#headline-disk-to-disk-january-1-2027):
+28,034,471 VIN/s on eight workers, 22,378,888 on four and 7,433,055 on one over
+New York's sorted registrations, and 3,459,951, 2,096,814 and 561,377 over twenty
+million random synthetic VINs. Before that was the [December 31 disk-to-disk
 benchmark](#headline-disk-to-disk-december-31-2026):
 25,798,265 VIN/s on eight workers, 20,961,819 on four and 7,239,728 on one over
 New York's sorted registrations, and 2,842,607, 2,052,749 and 582,938 over twenty
@@ -65,6 +69,30 @@ calibration, batch-size and memory heatmaps, and a separate validation of the
 current automatic defaults at 4, 8, and 12 workers.
 The comparison tables below preserve their dated measurement sessions.
 
+## Headline: disk to disk (January 1, 2027, round 40)
+
+`ultravin decode-compact SRC DST_DIR` from a release wheel built at commit
+`9d02b4c` (with rustfmt-only diff in `arrow_io.rs`): read a Parquet file of
+VINs, write `vins.parquet` and `vehicles.parquet`. Each figure is rows divided
+by the wall time of a fresh CLI process, startup included, over the full corpus
+(Apple M2 Max, eight performance + four efficiency cores). The ratio is against
+NHTSA MSSQL `spVinDecode` at 22.5 VIN/s.
+
+| corpus | workers | VIN/s | vs NHTSA MSSQL | timed s | peak RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| sorted New York, 11,926,226 | 1 | 8,381,066 | 372,492× | 1.42 | 413 |
+| sorted New York, 11,926,226 | 4 | 26,162,206 | 1,162,765× | 0.46 | 550 |
+| sorted New York, 11,926,226 | 8 | 35,701,113 | 1,586,716× | 0.33 | 611 |
+| sorted New York, 11,926,226 | 12 | 31,075,202 | 1,381,120× | 0.38 | 685 |
+| random synthetic, 20,000,000 | 1 | 721,786 | 32,079× | 27.71 | 593 |
+| random synthetic, 20,000,000 | 4 | 2,675,837 | 118,926× | 7.47 | 719 |
+| random synthetic, 20,000,000 | 8 | 4,721,383 | 209,839× | 4.24 | 888 |
+| random synthetic, 20,000,000 | 12 | 5,028,434 | 223,486× | 3.98 | 1,059 |
+
+Raw records are in
+[`scripts/bench/headline_2027_01_01_r40.json`](../scripts/bench/headline_2027_01_01_r40.json)
+(and summary figures in [`scripts/bench/results.json`](../scripts/bench/results.json)).
+
 ## Headline: disk to disk (January 1, 2027)
 
 `ultravin decode-compact SRC DST_DIR` from a release wheel built at commit
@@ -86,8 +114,7 @@ performance + four efficiency cores). The ratio is against NHTSA MSSQL
 | random synthetic, 20,000,000 | 12 | 3,528,028 | 156,801× | 5.67 | 1,696 |
 
 Raw records are in
-[`scripts/bench/headline_2027_01_01.json`](../scripts/bench/headline_2027_01_01.json)
-(and summary figures in [`scripts/bench/results.json`](../scripts/bench/results.json)).
+[`scripts/bench/headline_2027_01_01.json`](../scripts/bench/headline_2027_01_01.json).
 
 ## Headline: disk to disk (December 31, 2026)
 

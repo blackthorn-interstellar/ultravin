@@ -9,10 +9,10 @@
 **An extremely fast, fully offline NHTSA vPIC VIN decoder, written in Rust.**
 
 <p align="center">
-  <img src="assets/benchmark.svg" alt="VINs decoded per second, disk to disk, on 1, 4 and 8 cores: ultravin on sorted New York registrations 7,433,055 / 22,378,888 / 28,034,471, on random synthetic VINs 561,377 / 2,096,814 / 3,459,951, vs corgi v3 83, corgi v2 33, NHTSA MSSQL 22.5, NHTSA Postgres 19.5" width="640">
+  <img src="assets/benchmark.svg" alt="VINs decoded per second, disk to disk, on 1, 4 and 8 cores: ultravin on sorted New York registrations 8,381,066 / 26,162,206 / 35,701,113, on random synthetic VINs 721,786 / 2,675,837 / 4,721,383, vs corgi v3 83, corgi v2 33, NHTSA MSSQL 22.5, NHTSA Postgres 19.5" width="640">
 </p>
 
-- ⚡️ ~1,246,000× faster than NHTSA's own `spVinDecode` — 28.0 million VIN/s on 8 cores, file in to file out, on New York's real registrations
+- ⚡️ ~1,587,000× faster than NHTSA's own `spVinDecode` — 35.7 million VIN/s on 8 cores, file in to file out, on New York's real registrations
 - 🦀 Pure Rust core, shipped as a Python library and a Rust crate
 - 📦 The entire vPIC vehicle database baked into the wheel
 - 🔌 Fully offline — no network, no database, no data files at runtime
@@ -24,7 +24,7 @@ ultravin brings the complete `spVinDecode` algorithm into your process: vehicle
 attributes, model-year resolution, VIN correction, errors, and provenance.
 It checks every output field against NHTSA's unmodified Postgres procedure and
 corrects documented defects in the upstream data and procedures. You get vPIC
-fidelity with better answers on those defective cases, at **over 1,245,000× the
+fidelity with better answers on those defective cases, at **over 1,585,000× the
 NHTSA SQL Server baseline** on 8 cores.
 [Benchmarks and reproduction](docs/BENCHMARKS.md).
 
@@ -339,8 +339,8 @@ MSSQL `spVinDecode` baseline of 22.5 VIN/s.
 
 | engine | 1 core | 4 cores | 8 cores | 8 cores vs NHTSA MSSQL |
 |---|---:|---:|---:|---:|
-| **ultravin** — sorted (New York registrations) | **7,433,055** | **22,378,888** | **28,034,471** | ~1,245,976× faster |
-| **ultravin** — random (synthetic, no repeats) | **561,377** | **2,096,814** | **3,459,951** | ~153,776× faster |
+| **ultravin** — sorted (New York registrations) | **8,381,066** | **26,162,206** | **35,701,113** | ~1,586,716× faster |
+| **ultravin** — random (synthetic, no repeats) | **721,786** | **2,675,837** | **4,721,383** | ~209,839× faster |
 
 | engine | VIN/s | vs NHTSA MSSQL |
 |---|---:|---:|
@@ -363,10 +363,10 @@ Apple M2 Max (eight performance and four efficiency cores), one full-corpus run 
   and 5% with one realistic defect. Nothing repeats, so this is the floor: every
   VIN is decoded and written in full.
 
-On one core that is ~330,358× and ~24,950× the NHTSA rate. The four efficiency
-cores add little on sorted registrations and ~2% on random: twelve workers reach
-28,090,644 VIN/s sorted and 3,528,028 random
-([details](docs/BENCHMARKS.md#headline-disk-to-disk-january-1-2027)).
+On one core that is ~372,492× and ~32,079× the NHTSA rate. The four efficiency
+cores dip sorted registrations to 31,075,202 VIN/s and push random synthetic to
+5,028,434 VIN/s (+6.5%, under 4.0 s for 20 million VINs)
+([details](docs/BENCHMARKS.md#headline-disk-to-disk-january-1-2027-round-40)).
 
 ### By output
 
