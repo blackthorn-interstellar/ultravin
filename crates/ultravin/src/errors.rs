@@ -1642,6 +1642,7 @@ pub(crate) fn pack_error_flags(
 }
 
 pub(crate) type DefaultMaskEntry<'a> = (u64, i32, &'a [i32], &'a [u64]);
+pub(crate) type CoreScore = (i32, i32, Option<i32>, u64);
 
 pub(crate) struct ScoreInputs<'a> {
     pub(crate) element_weights: &'a [i32],
@@ -1673,7 +1674,7 @@ pub(crate) fn compute_errors_and_score_with_context(
     model_year: Option<i32>,
     flags: u8,
     score_inputs: ScoreInputs<'_>,
-) -> (ErrorState, (i32, i32, Option<i32>, u64)) {
+) -> (ErrorState, CoreScore) {
     let (state, score) = compute_errors_inner::<true>(
         db,
         vin,
@@ -1697,7 +1698,7 @@ fn compute_errors_inner<const WITH_SCORE: bool>(
     model_year: Option<i32>,
     flags: u8,
     score_inputs: Option<ScoreInputs<'_>>,
-) -> (ErrorState, Option<(i32, i32, Option<i32>, u64)>) {
+) -> (ErrorState, Option<CoreScore>) {
     let error12 = (flags & ERR_FLAG_ERROR12) != 0;
     let conclusive = (flags & ERR_FLAG_CONCLUSIVE) != 0;
     let is_car_mpv_lt = (flags & ERR_FLAG_CAR_MPV_LT) != 0;
@@ -1780,8 +1781,13 @@ fn compute_errors_inner<const WITH_SCORE: bool>(
             }
             if !seen_year && id == 29 {
                 seen_year = true;
-                score_model_year = crate::resolve::parse_id(val)
-                    .map(|y| y + if score_caller_year == Some(y) { 10000 } else { 0 });
+                score_model_year = crate::resolve::parse_id(val).map(|y| {
+                    y + if score_caller_year == Some(y) {
+                        10000
+                    } else {
+                        0
+                    }
+                });
             }
         }
         if remaining != 0 {
