@@ -941,7 +941,7 @@ impl Keys {
 /// Slots in a worker's private L1 copy of hot cache entries. Keeping a private
 /// `Arc<SharedElements>` per worker keeps `ldadd` refcount updates in L1
 /// instead of bouncing shared cache lines across multiple workers.
-const LOCAL_ENTRIES: usize = 512;
+const LOCAL_ENTRIES: usize = 2048;
 /// Shared hits required on a worker before promoting a private copy (16th hit).
 const PROMOTE_AFTER_HITS: u8 = 15;
 
@@ -975,7 +975,7 @@ pub(crate) struct Worker<'a> {
     /// `(shared entry id, hit count)` per `local` slot; lazily allocated only
     /// when a table is shared by multiple workers.
     seen_shared: Vec<(u64, u8)>,
-    /// Lazily allocated 512-slot direct-mapped private cache.
+    /// Lazily allocated 2048-slot direct-mapped private cache.
     local: Vec<Option<Entry<'a>>>,
     /// 1-slot MRU `(key, id)` for consecutive identical vehicles in ID-only mode.
     last_id: (Key, u64),
