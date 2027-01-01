@@ -87,10 +87,7 @@ pub(crate) fn has_ascii_lowercase(bytes: &[u8]) -> bool {
         }
         return hit != 0;
     }
-    let (&last, _) = (
-        bytes.last_chunk::<8>().expect("len > 16"),
-        bytes.len(),
-    );
+    let (&last, _) = (bytes.last_chunk::<8>().expect("len > 16"), bytes.len());
     let (chunks, _) = bytes.as_chunks::<8>();
     let mut hit = ascii_lowercase_mask(u64::from_ne_bytes(last));
     for &chunk in chunks {
@@ -463,7 +460,9 @@ static MODEL_YEAR_TEXTS: [[u8; 4]; STATIC_MODEL_YEAR_COUNT] = static_model_year_
 fn static_model_year_text(year: i32) -> Option<&'static str> {
     let index = usize::try_from(year.checked_sub(FIRST_STATIC_MODEL_YEAR)?).ok()?;
     let bytes = MODEL_YEAR_TEXTS.get(index)?;
-    Some(std::str::from_utf8(bytes).expect("static model years contain only ASCII digits"))
+    debug_assert!(bytes.is_ascii());
+    // SAFETY: `static_model_year_texts()` emits only ASCII digits b'0'..=b'9'.
+    Some(unsafe { std::str::from_utf8_unchecked(bytes) })
 }
 
 fn model_year_values(year: i32) -> (Cow<'static, str>, Cow<'static, str>) {
@@ -733,7 +732,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                 for &packed in hits {
                     let p = &patterns[(packed >> 7) as usize];
                     let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
-                    let keys = uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let keys =
+                        uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
                     let item = pattern_item_arena(
                         arena_bytes,
                         arena_offsets,
@@ -757,7 +757,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                 for &packed in hits {
                     let p = &patterns[(packed >> 7) as usize];
                     let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
-                    let keys = Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let keys =
+                        Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
                     let item = pattern_item_arena(
                         arena_bytes,
                         arena_offsets,
@@ -824,7 +825,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                         .schema_yearfrom
                         .get(p.vinschemaid.to_native())
                         .unwrap_or(0);
-                    let keys = uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let keys =
+                        uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
                     let i = items.len();
                     items.push(pattern_item_arena(
                         arena_bytes,
@@ -847,7 +849,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                         .schema_yearfrom
                         .get(p.vinschemaid.to_native())
                         .unwrap_or(0);
-                    let keys = Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let keys =
+                        Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
                     let i = items.len();
                     items.push(pattern_item_arena(
                         arena_bytes,

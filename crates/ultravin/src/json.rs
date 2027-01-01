@@ -756,10 +756,15 @@ impl JsonSink for FixedCursor {
         corrected_vin: &str,
     ) {
         let vb = vin.as_bytes();
+        let wb = wmi.as_bytes();
+        let db = descriptor.as_bytes();
         if vb.len() == 17
-            && wmi.as_bytes() == &vb[..3]
-            && descriptor.as_bytes() == &vb[3..8]
-            && corrected_vin.is_empty()
+            && wb.len() == 3
+            && db.len() == 5
+            && ((wb[0] ^ vb[0]) | (wb[1] ^ vb[1]) | (wb[2] ^ vb[2])) == 0
+            && (u32::from_ne_bytes([db[0], db[1], db[2], db[3]])
+                == u32::from_ne_bytes([vb[3], vb[4], vb[5], vb[6]]))
+            && db[4] == vb[7]
             && !crate::simd::needs_json_escape(vb)
         {
             #[cfg(debug_assertions)]
@@ -781,16 +786,31 @@ impl JsonSink for FixedCursor {
                 self.cur = p.add(73);
             }
             self.push_opt_i32(model_year);
-            if error_codes == [0] {
-                self.push_bytes(b",\"error_codes\":[0]");
-            } else {
-                self.push_bytes(b",\"error_codes\":");
-                self.push_i32_slice(error_codes);
+            match error_codes {
+                &[0] => self.push_bytes(b",\"error_codes\":[0]"),
+                &[code] => {
+                    self.push_bytes(b",\"error_codes\":[");
+                    self.push_i32(code);
+                    self.push_byte(b']');
+                }
+                _ => {
+                    self.push_bytes(b",\"error_codes\":");
+                    self.push_i32_slice(error_codes);
+                }
             }
-            if check_digit_valid {
-                self.push_bytes(b",\"check_digit_valid\":true,\"corrected_vin\":\"\"");
+            if corrected_vin.is_empty() {
+                if check_digit_valid {
+                    self.push_bytes(b",\"check_digit_valid\":true,\"corrected_vin\":\"\"");
+                } else {
+                    self.push_bytes(b",\"check_digit_valid\":false,\"corrected_vin\":\"\"");
+                }
             } else {
-                self.push_bytes(b",\"check_digit_valid\":false,\"corrected_vin\":\"\"");
+                if check_digit_valid {
+                    self.push_bytes(b",\"check_digit_valid\":true,\"corrected_vin\":");
+                } else {
+                    self.push_bytes(b",\"check_digit_valid\":false,\"corrected_vin\":");
+                }
+                self.push_string(corrected_vin);
             }
             return;
         }
@@ -3685,6 +3705,15 @@ mod tests {
                 &[][..],
                 false,
                 "1HGCM82633A004352",
+            ),
+            (
+                "1HGCM82633A004352",
+                "1HG",
+                "CM826",
+                Some(2003),
+                &[5][..],
+                true,
+                "1HGCM82633A00435X",
             ),
             (
                 "1HGCM\"2633A004352",

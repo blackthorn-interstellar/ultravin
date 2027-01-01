@@ -605,7 +605,22 @@ pub(crate) fn needs_json_escape(bytes: &[u8]) -> bool {
 #[inline]
 pub(crate) fn needs_json_escape_scalar(bytes: &[u8]) -> bool {
     let len = bytes.len();
-    if (8..16).contains(&len) {
+    if len == 0 {
+        return false;
+    }
+    if len < 4 {
+        let b0 = bytes[0];
+        let b1 = bytes[len >> 1];
+        let b2 = bytes[len - 1];
+        let bad = |b: u8| (b < 0x20) | (b == b'"') | (b == b'\\');
+        return bad(b0) | bad(b1) | bad(b2);
+    }
+    if len < 8 {
+        let lo = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+        let hi = u32::from_ne_bytes(bytes[len - 4..].try_into().unwrap());
+        return needs_escape_word(u64::from(lo) | (u64::from(hi) << 32));
+    }
+    if len < 16 {
         let w0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
         let w1 = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
         return needs_escape_word(w0) || needs_escape_word(w1);
@@ -1475,6 +1490,27 @@ mod tests {
             0x00u8, 0x09, 0x0A, 0x0D, 0x1F, 0x20, 0x21, b'"', b',', b'\\', 0x7E, 0x7F, 0x80, 0xC3,
             0xC4, 0xFF,
         ];
+        for len in 0..=16 {
+            let clean = vec![b'A'; len];
+            assert!(!needs_json_escape_scalar(&clean), "clean len={len}");
+            for pos in 0..len {
+                for &byte in &probes {
+                    let mut buf = vec![b'A'; len];
+                    buf[pos] = byte;
+                    let want = buf.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\');
+                    assert_eq!(
+                        needs_json_escape_scalar(&buf),
+                        want,
+                        "len={len} pos={pos} byte={byte:#x}"
+                    );
+                    assert_eq!(
+                        needs_json_escape(&buf),
+                        want,
+                        "dispatch len={len} pos={pos} byte={byte:#x}"
+                    );
+                }
+            }
+        }
         for len in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130] {
             let clean = vec![b'A'; len];
             assert_eq!(needs_json_escape(&clean), needs_json_escape_scalar(&clean));
