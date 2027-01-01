@@ -338,7 +338,7 @@ impl LazyPatternRanges {
         if span <= 0 || span > 1_048_576 || span as usize > rows.len().saturating_mul(2) {
             return None;
         }
-        const FENCE_COUNT: usize = 256;
+        const FENCE_COUNT: usize = 2048;
         let step = (rows.len() / FENCE_COUNT).max(1);
         let mut fences = Vec::with_capacity(FENCE_COUNT.min(rows.len()));
         let mut i = 0usize;

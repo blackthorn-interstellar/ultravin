@@ -3142,45 +3142,51 @@ pub(crate) type DefaultRecords = Option<(&'static DefaultGroup, u64)>;
 type DefaultMaskTables = hash::IntMap<i32, (u64, i32, Box<[i32]>, Box<[u64]>)>;
 
 fn default_mask_tables(db: &Db) -> Option<&'static DefaultMaskTables> {
-    static MASKS: std::sync::OnceLock<DefaultMaskTables> = std::sync::OnceLock::new();
-    let embedded = Db::embedded_raw();
-    if !std::ptr::eq(db, embedded) || !embedded.defaults_independent() {
-        return None;
-    }
-    Some(MASKS.get_or_init(|| {
-        embedded
-            .default_vehicle_types()
-            .map(|vehicle_type| {
-                let rows = embedded.default_templates_for(vehicle_type);
-                let mut all = 0u64;
-                let mut all_weight = 0i32;
-                let mut weights = Vec::with_capacity(rows.len().min(64));
-                let mut by_element = Vec::new();
-                for (i, row) in rows.iter().enumerate().take(64) {
-                    all |= 1 << i;
-                    all_weight += row.weight;
-                    weights.push(row.weight);
-                    if row.element_id <= tables::MAX_ELEMENT_ID {
-                        if let Ok(element) = usize::try_from(row.element_id) {
-                            if by_element.len() <= element {
-                                by_element.resize(element + 1, 0);
+    static MASKS: std::sync::OnceLock<(usize, Option<DefaultMaskTables>)> =
+        std::sync::OnceLock::new();
+    let (embedded_addr, table) = MASKS.get_or_init(|| {
+        let embedded = Db::embedded_raw();
+        let addr = std::ptr::from_ref(embedded) as usize;
+        let table = embedded.defaults_independent().then(|| {
+            embedded
+                .default_vehicle_types()
+                .map(|vehicle_type| {
+                    let rows = embedded.default_templates_for(vehicle_type);
+                    let mut all = 0u64;
+                    let mut all_weight = 0i32;
+                    let mut weights = Vec::with_capacity(rows.len().min(64));
+                    let mut by_element = Vec::new();
+                    for (i, row) in rows.iter().enumerate().take(64) {
+                        all |= 1 << i;
+                        all_weight += row.weight;
+                        weights.push(row.weight);
+                        if row.element_id <= tables::MAX_ELEMENT_ID {
+                            if let Ok(element) = usize::try_from(row.element_id) {
+                                if by_element.len() <= element {
+                                    by_element.resize(element + 1, 0);
+                                }
+                                by_element[element] |= 1 << i;
                             }
-                            by_element[element] |= 1 << i;
                         }
                     }
-                }
-                (
-                    vehicle_type,
                     (
-                        all,
-                        all_weight,
-                        weights.into_boxed_slice(),
-                        by_element.into_boxed_slice(),
-                    ),
-                )
-            })
-            .collect()
-    }))
+                        vehicle_type,
+                        (
+                            all,
+                            all_weight,
+                            weights.into_boxed_slice(),
+                            by_element.into_boxed_slice(),
+                        ),
+                    )
+                })
+                .collect()
+        });
+        (addr, table)
+    });
+    if (std::ptr::from_ref(db) as usize) != *embedded_addr {
+        return None;
+    }
+    table.as_ref()
 }
 
 fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
@@ -4120,10 +4126,12 @@ fn run_pass_into<'a>(
         var_wmi,
         &core,
         model_year,
-        error12,
-        conclusive,
-        context.is_car_mpv_lt,
-        context.is_vin_exception,
+        errors::pack_error_flags(
+            error12,
+            conclusive,
+            context.is_car_mpv_lt,
+            context.is_vin_exception,
+        ),
     );
 
     let defaults = core
@@ -5470,10 +5478,12 @@ mod tests {
                             &var_wmi,
                             &core,
                             model_year,
-                            error12,
-                            plan.conclusive,
-                            context.is_car_mpv_lt,
-                            context.is_vin_exception,
+                            errors::pack_error_flags(
+                                error12,
+                                plan.conclusive,
+                                context.is_car_mpv_lt,
+                                context.is_vin_exception,
+                            ),
                         ),
                         errors::compute_errors(
                             db,

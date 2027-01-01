@@ -1016,7 +1016,7 @@ fn init_used_remaining(len: usize) -> u8 {
 fn update_used_key(
     vin: &(impl VinSeq + ?Sized),
     key: &str,
-    used: &mut [bool; 8],
+    used_bits: &mut u8,
     remaining: &mut u8,
 ) {
     // A key cannot cover more positions than its byte length. In
@@ -1035,8 +1035,9 @@ fn update_used_key(
                 .get(i)
                 .is_some_and(|&b| literal_allows(char::from(b), vin.char_at(i + 3)))
             {
-                used[i] = true;
-                *remaining &= !(1 << i);
+                let bit = 1u8 << i;
+                *used_bits |= bit;
+                *remaining &= !bit;
             }
         }
     } else {
@@ -1058,18 +1059,33 @@ fn update_used_key(
                 wanted && literal_allows(s, vin.char_at(i + 3))
             };
             if allowed {
-                used[i] = true;
-                *remaining &= !(1 << i);
+                let bit = 1u8 << i;
+                *used_bits |= bit;
+                *remaining &= !bit;
             }
             i += 1;
         }
     }
 }
 
+#[inline(always)]
+fn expand_used_bits(bits: u8) -> [bool; 8] {
+    [
+        bits & 1 != 0,
+        bits & 2 != 0,
+        bits & 4 != 0,
+        bits & 8 != 0,
+        bits & 16 != 0,
+        bits & 32 != 0,
+        bits & 64 != 0,
+        bits & 128 != 0,
+    ]
+}
+
 /// Update E6 key-position coverage for one matched key against an ASCII VIN.
 #[inline]
-fn update_used_key_ascii(vbytes: &[u8], key: &str, used: &mut [bool; 8], remaining: &mut u8) {
-    update_used_key(vbytes, key, used, remaining);
+fn update_used_key_ascii(vbytes: &[u8], key: &str, used_bits: &mut u8, remaining: &mut u8) {
+    update_used_key(vbytes, key, used_bits, remaining);
 }
 
 /// E6 examines VIN positions 4..8 and 11. Stop visiting pattern rows once
@@ -1078,7 +1094,7 @@ fn used_key_positions<'a>(
     vin: &(impl VinSeq + ?Sized),
     matched_keys: impl Iterator<Item = &'a str>,
 ) -> [bool; 8] {
-    let mut used = [false; 8];
+    let mut used_bits = 0u8;
     let mut remaining = 0u8;
     for i in [0, 1, 2, 3, 4, 7] {
         if vin.has_pos(i + 3) {
@@ -1086,15 +1102,15 @@ fn used_key_positions<'a>(
         }
     }
     if remaining == 0 {
-        return used;
+        return [false; 8];
     }
     for key in matched_keys {
-        update_used_key(vin, key, &mut used, &mut remaining);
+        update_used_key(vin, key, &mut used_bits, &mut remaining);
         if remaining == 0 {
             break;
         }
     }
-    used
+    expand_used_bits(used_bits)
 }
 
 #[cfg(test)]
@@ -1293,7 +1309,7 @@ mod tests {
             for vin in ["1HGCM82633A004352", "1HGCM82", "1HG", "1HGé82633A004352"] {
                 if vin.is_ascii() {
                     let vbytes = vin.as_bytes();
-                    let mut used = [false; 8];
+                    let mut used_bits = 0u8;
                     let mut remaining = init_used_remaining(vbytes.len());
                     let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
                     for &k in *keys {
@@ -1306,11 +1322,11 @@ mod tests {
                         let tag = (k.as_ptr(), k.len());
                         if tag != last_key {
                             last_key = tag;
-                            update_used_key_ascii(vbytes, k, &mut used, &mut remaining);
+                            update_used_key_ascii(vbytes, k, &mut used_bits, &mut remaining);
                         }
                     }
                     assert_eq!(
-                        used,
+                        expand_used_bits(used_bits),
                         used_key_positions(vbytes, keys.iter().copied()),
                         "ascii vin={vin:?} keys={keys:?}"
                     );
@@ -1570,25 +1586,45 @@ pub(crate) fn compute_errors(
         var_wmi,
         core,
         model_year,
-        error12,
-        conclusive,
-        any_wmi.map(ArchivedWmi::is_car_mpv_lt).unwrap_or(false),
-        db.vinexception_checkdigit(vin),
+        pack_error_flags(
+            error12,
+            conclusive,
+            any_wmi.map(ArchivedWmi::is_car_mpv_lt).unwrap_or(false),
+            db.vinexception_checkdigit(vin),
+        ),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) const ERR_FLAG_ERROR12: u8 = 1 << 0;
+pub(crate) const ERR_FLAG_CONCLUSIVE: u8 = 1 << 1;
+pub(crate) const ERR_FLAG_CAR_MPV_LT: u8 = 1 << 2;
+pub(crate) const ERR_FLAG_VIN_EXCEPTION: u8 = 1 << 3;
+
+#[inline(always)]
+pub(crate) fn pack_error_flags(
+    error12: bool,
+    conclusive: bool,
+    is_car_mpv_lt: bool,
+    is_vin_exception: bool,
+) -> u8 {
+    u8::from(error12)
+        | (u8::from(conclusive) << 1)
+        | (u8::from(is_car_mpv_lt) << 2)
+        | (u8::from(is_vin_exception) << 3)
+}
+
 pub(crate) fn compute_errors_with_context(
     db: &Db,
     vin: &str,
     var_wmi: &str,
     core: &CoreResult,
     model_year: Option<i32>,
-    error12: bool,
-    conclusive: bool,
-    is_car_mpv_lt: bool,
-    is_vin_exception: bool,
+    flags: u8,
 ) -> ErrorState {
+    let error12 = (flags & ERR_FLAG_ERROR12) != 0;
+    let conclusive = (flags & ERR_FLAG_CONCLUSIVE) != 0;
+    let is_car_mpv_lt = (flags & ERR_FLAG_CAR_MPV_LT) != 0;
+    let is_vin_exception = (flags & ERR_FLAG_VIN_EXCEPTION) != 0;
     let items = &core.items;
     let mut raw = ErrorCodes::default();
     let mut corrected_vin = String::new();
@@ -1607,15 +1643,20 @@ pub(crate) fn compute_errors_with_context(
     let mut has_incomplete_body = false;
     let mut has_model = false;
     let mut vehicle_type: Option<&str> = None;
-    let vin_ascii = vin.is_ascii();
     let vbytes = vin.as_bytes();
-    let vin_ascii_upper = vin_ascii && !crate::decode::has_ascii_lowercase(vbytes);
-    let mut used = [false; 8];
-    let mut remaining = if core.wmi_found && vin_ascii {
-        init_used_remaining(vbytes.len())
+    let (vin_ascii, vin_ascii_upper, mut remaining) = if core.wmi_found {
+        let ascii = vin.is_ascii();
+        let upper = ascii && !crate::decode::has_ascii_lowercase(vbytes);
+        let rem = if ascii {
+            init_used_remaining(vbytes.len())
+        } else {
+            0
+        };
+        (ascii, upper, rem)
     } else {
-        0
+        (false, false, 0)
     };
+    let mut used_bits = 0u8;
     let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
     for it in items {
         has_pattern |= it.pattern_id != NULL_I32;
@@ -1629,21 +1670,15 @@ pub(crate) fn compute_errors_with_context(
             };
             if is_pat {
                 if vin_ascii_upper && it.used_mask != crate::decode::USED_MASK_UNKNOWN {
-                    let mut hit = it.used_mask & remaining;
-                    if hit != 0 {
-                        remaining &= !hit;
-                        while hit != 0 {
-                            let i = hit.trailing_zeros() as usize;
-                            hit &= hit - 1;
-                            used[i] = true;
-                        }
-                    }
+                    let hit = it.used_mask & remaining;
+                    used_bits |= hit;
+                    remaining &= !hit;
                 } else if !it.keys.is_empty() {
                     let k = it.keys.as_ref();
                     let tag = (k.as_ptr(), k.len());
                     if tag != last_key {
                         last_key = tag;
-                        update_used_key_ascii(vbytes, k, &mut used, &mut remaining);
+                        update_used_key_ascii(vbytes, k, &mut used_bits, &mut remaining);
                     }
                 }
             }
@@ -1668,14 +1703,13 @@ pub(crate) fn compute_errors_with_context(
     } else if !has_pattern {
         raw.insert(8);
     } else {
-        let precomputed_used = vin_ascii.then_some(used);
-        let ec = if precomputed_used.is_some() {
+        let ec = if vin_ascii {
             errorcode(
                 db,
                 vin,
                 var_wmi,
                 model_year,
-                precomputed_used,
+                Some(expand_used_bits(used_bits)),
                 std::iter::empty(),
             )
         } else {
