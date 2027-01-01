@@ -4765,7 +4765,7 @@ fn append_corrections<'a>(
     spare[0].write(make_correction_item(142, corr_vin));
     spare[1].write(make_correction_item(143, codes_csv));
     spare[2].write(make_correction_item(144, error_bytes));
-    spare[3].write(make_correction_item(156, additional_info.into()));
+    spare[3].write(make_correction_item(156, additional_info));
     spare[4].write(make_correction_item(191, error_text));
     spare[5].write(decode::DecodingItem {
         created_on: tables::NULL_I64,

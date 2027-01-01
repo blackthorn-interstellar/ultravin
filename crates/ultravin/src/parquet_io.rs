@@ -5310,7 +5310,6 @@ fn encode_direct_vehicle_id(
     finish_plain_page(data_bytes, uncomp, total_rows, compression, descr, props)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn append_remapped_indices(dst: &mut Vec<u16>, src: &[u16], remap: &[u16], is_identity: bool) {
     if is_identity {
@@ -5331,6 +5330,7 @@ fn append_remapped_indices(dst: &mut Vec<u16>, src: &[u16], remap: &[u16], is_id
     unsafe { dst.set_len(base + n) };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_direct_vehicle_col(
     batches: &[DirectVehicleBatch],
     col_idx: usize,
