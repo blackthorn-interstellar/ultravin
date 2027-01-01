@@ -1414,6 +1414,19 @@ impl Db {
                         if op & FLAT_PLAN_MISS_FLAG == 0 {
                             let input = input_s.as_ref();
                             let tail = plan.tail_slices[op as usize];
+                            if let Some(&next_op) = plan.ops.get(offset + 1) {
+                                if next_op & FLAT_PLAN_MISS_FLAG == 0 {
+                                    let next_tail = plan.tail_slices[next_op as usize];
+                                    // SAFETY: `next_tail.ptr` is live for `next_tail.len` bytes
+                                    // (kept alive by `plan._tails`), and `prefetch_read` is a hint.
+                                    unsafe {
+                                        json::prefetch_read(next_tail.ptr);
+                                        if next_tail.len > 128 {
+                                            json::prefetch_read(next_tail.ptr.add(128));
+                                        }
+                                    }
+                                }
+                            }
                             // SAFETY: Pass 1 reserved `FLAT_VIN_PREFIX_LEN + tail.len + 1`
                             // bytes for this row and verified `input` is a clean 17-byte VIN.
                             // `plan._tails` keeps the underlying `Box<[u8]>` alive.

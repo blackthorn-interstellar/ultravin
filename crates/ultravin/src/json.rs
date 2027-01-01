@@ -2799,10 +2799,19 @@ pub(crate) unsafe fn copy_large_json_bytes(src: *const u8, dst: *mut u8, len: us
             d = dst.add(skip);
         }
     }
-    while d < d_end {
+    if len >= 128 {
+        let d_end128 = dst.add(len - 128);
+        while d < d_end128 {
+            copy_64_bytes(s, d);
+            copy_64_bytes(s.add(64), d.add(64));
+            s = s.add(128);
+            d = d.add(128);
+        }
+        if d < d_end {
+            copy_64_bytes(s, d);
+        }
+    } else if d < d_end {
         copy_64_bytes(s, d);
-        s = s.add(64);
-        d = d.add(64);
     }
     copy_64_bytes(src.add(body), d_end);
 }
@@ -2813,7 +2822,7 @@ pub(crate) unsafe fn copy_large_json_bytes(src: *const u8, dst: *mut u8, len: us
 /// `ptr` must point within a live allocation (hardware ignores prefetch faults,
 /// but callers keep pointer provenance valid).
 #[inline(always)]
-unsafe fn prefetch_read(ptr: *const u8) {
+pub(crate) unsafe fn prefetch_read(ptr: *const u8) {
     #[cfg(target_arch = "aarch64")]
     {
         std::arch::asm!(
