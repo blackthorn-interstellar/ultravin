@@ -88,6 +88,73 @@ pub(crate) struct ProjectionMeta {
     pub decode: Box<str>,
 }
 
+impl ProjectionMeta {
+    fn new(db: &Db, element: &ArchivedElement, decode: &str) -> Self {
+        Self {
+            group_name: db.s(element.groupname.to_native()).into(),
+            variable: db.s(element.name.to_native()).into(),
+            code: db.s(element.code.to_native()).into(),
+            data_type: db.s(element.datatype.to_native()).into(),
+            decode: decode.into(),
+        }
+    }
+}
+
+/// Hoisted lookup handle avoiding repeated `OnceLock` and archive root loads
+/// inside per-item resolution loops.
+pub(crate) struct LookupResolver<'a> {
+    rows: &'a [crate::tables::ArchivedLookupRow],
+    indexes: &'a [OnceLock<LookupIndex>],
+    arena_bytes: &'a [u8],
+    arena_offsets: &'a [rkyv::rend::u32_le],
+}
+
+impl<'a> LookupResolver<'a> {
+    #[inline]
+    fn s(&self, id: u32) -> &'a str {
+        let i = id as usize;
+        let start = self.arena_offsets[i].to_native() as usize;
+        let end = self.arena_offsets[i + 1].to_native() as usize;
+        // SAFETY: arena UTF-8 invariant guaranteed by Db construction (see Db::s).
+        unsafe { std::str::from_utf8_unchecked(&self.arena_bytes[start..end]) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slot(&self, slot: &'a OnceLock<LookupIndex>, tag: u16) -> &'a LookupIndex {
+        slot.get_or_init(|| {
+            LookupIndex::build(self.rows, tag, |name| {
+                crate::has_line_control(self.s(name).as_bytes())
+            })
+        })
+    }
+
+    #[inline]
+    pub(crate) fn entry(&self, tag: u16, id: i32) -> Option<(u32, bool)> {
+        if let Some(slot) = self.indexes.get(usize::from(tag)) {
+            let index = match slot.get() {
+                Some(index) => index,
+                None => self.init_slot(slot, tag),
+            };
+            index.name(id)
+        } else {
+            // Custom tags retain the original lower-bound lookup.
+            lookup_name(self.rows, tag, id).map(|name| (name, false))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn scrubbed(&self, tag: u16, id: i32) -> Option<Cow<'a, str>> {
+        let (name, clean) = self.entry(tag, id)?;
+        let name = Cow::Borrowed(self.s(name));
+        Some(if clean {
+            name
+        } else {
+            crate::scrub_value(name)
+        })
+    }
+}
+
 /// The decode database: validated archived bytes plus a pointer to the root.
 ///
 /// The pointer references the heap/static buffer owned by `_backing`; that buffer
@@ -107,6 +174,9 @@ pub struct Db {
     /// projected), so projection can place items instead of sorting them.
     output_rank: OnceLock<Box<[u16]>>,
     projection_meta: OnceLock<Box<[Option<ProjectionMeta>]>>,
+    /// Dense metadata ordered identically to [`Db::output_ranks`] (no `Option`
+    /// wrapper since ranks are unique per projected element id).
+    meta_by_rank: OnceLock<Box<[ProjectionMeta]>>,
     json_elements: OnceLock<Box<[Option<crate::json::ElementJson>]>>,
     correction_text: OnceLock<Box<[OnceLock<CorrectionPage>]>>,
     /// Initialize lookup tables separately: a first error-code lookup should not
@@ -360,6 +430,7 @@ impl Db {
             output_order: OnceLock::new(),
             output_rank: OnceLock::new(),
             projection_meta: OnceLock::new(),
+            meta_by_rank: OnceLock::new(),
             json_elements: OnceLock::new(),
             correction_text: OnceLock::new(),
             lookup_index: OnceLock::new(),
@@ -753,13 +824,7 @@ impl Db {
                 .iter()
                 .map(|element| {
                     let decode = crate::public_decode(self, element)?;
-                    Some(ProjectionMeta {
-                        group_name: self.s(element.groupname.to_native()).into(),
-                        variable: self.s(element.name.to_native()).into(),
-                        code: self.s(element.code.to_native()).into(),
-                        data_type: self.s(element.datatype.to_native()).into(),
-                        decode: decode.into(),
-                    })
+                    Some(ProjectionMeta::new(self, element, decode))
                 })
                 .collect()
         });
@@ -811,21 +876,44 @@ impl Db {
             .filter(|&key| key != u32::MAX)
     }
 
+    fn sorted_projected_elements(&self) -> Vec<(u32, usize)> {
+        let ids = self.element_index().len();
+        let mut keyed: Vec<(u32, usize)> = (0..ids)
+            .filter_map(|id| Some((self.output_sort_key(id as i32)?, id)))
+            .collect();
+        keyed.sort_unstable();
+        keyed
+    }
+
     /// `element_id ->` position among all projected elements, ordered by
     /// [`Db::output_sort_key`]; `u16::MAX` where the element is not projected.
     /// Keys are unique per element id, so so are ranks.
     pub(crate) fn output_ranks(&self) -> &[u16] {
         self.output_rank.get_or_init(|| {
             let ids = self.element_index().len();
-            let mut keyed: Vec<(u32, usize)> = (0..ids)
-                .filter_map(|id| Some((self.output_sort_key(id as i32)?, id)))
-                .collect();
-            keyed.sort_unstable();
+            let keyed = self.sorted_projected_elements();
             let mut ranks = vec![u16::MAX; ids];
             for (rank, &(_, id)) in keyed.iter().enumerate() {
                 ranks[id] = u16::try_from(rank).unwrap_or(u16::MAX);
             }
             ranks.into_boxed_slice()
+        })
+    }
+
+    /// Dense projection metadata indexed directly by the rank returned from
+    /// [`Db::output_ranks`].
+    #[inline]
+    pub(crate) fn projection_meta_by_rank(&self) -> &[ProjectionMeta] {
+        self.meta_by_rank.get_or_init(|| {
+            self.sorted_projected_elements()
+                .into_iter()
+                .take(usize::from(u16::MAX))
+                .map(|(_, id)| {
+                    let element = self.element_by_id(id as i32).expect("public element");
+                    let decode = crate::public_decode(self, element).expect("public decode");
+                    ProjectionMeta::new(self, element, decode)
+                })
+                .collect()
         })
     }
 
@@ -1581,6 +1669,23 @@ impl Db {
         })
     }
 
+    /// Hoist lookup tables and arena slices once for per-item resolution loops.
+    #[inline]
+    pub(crate) fn lookup_resolver(&self) -> LookupResolver<'_> {
+        let a = self.a();
+        let indexes = self.lookup_index.get_or_init(|| {
+            (0..crate::tables::LOOKUP_TABLES.len())
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        LookupResolver {
+            rows: a.lookups.as_slice(),
+            indexes,
+            arena_bytes: a.arena_bytes.as_slice(),
+            arena_offsets: a.arena_offsets.as_slice(),
+        }
+    }
+
     /// Resolve a lookup (`tag`, numeric id) to its name.
     pub fn lookup(&self, tag: u16, id: i32) -> Option<&str> {
         self.lookup_entry(tag, id).map(|(name, _)| self.s(name))
@@ -1589,35 +1694,13 @@ impl Db {
     /// [`Db::lookup`] with tabs and line breaks replaced by spaces, as every
     /// output shape shows a value. Dense tables record which names need it.
     pub(crate) fn lookup_scrubbed(&self, tag: u16, id: i32) -> Option<Cow<'_, str>> {
-        let (name, clean) = self.lookup_entry(tag, id)?;
-        let name = Cow::Borrowed(self.s(name));
-        Some(if clean {
-            name
-        } else {
-            crate::scrub_value(name)
-        })
+        self.lookup_resolver().scrubbed(tag, id)
     }
 
     /// A lookup's name id, and whether the name is known to have no tab or
     /// line break (`false` when unknown).
     fn lookup_entry(&self, tag: u16, id: i32) -> Option<(u32, bool)> {
-        let rows = self.a().lookups.as_slice();
-        let indexes = self.lookup_index.get_or_init(|| {
-            (0..crate::tables::LOOKUP_TABLES.len())
-                .map(|_| OnceLock::new())
-                .collect()
-        });
-        if let Some(slot) = indexes.get(usize::from(tag)) {
-            slot.get_or_init(|| {
-                LookupIndex::build(rows, tag, |name| {
-                    crate::has_line_control(self.s(name).as_bytes())
-                })
-            })
-            .name(id)
-        } else {
-            // Custom tags retain the original lower-bound lookup.
-            lookup_name(rows, tag, id).map(|name| (name, false))
-        }
+        self.lookup_resolver().entry(tag, id)
     }
 
     /// Cache immutable correction strings by a validated 18-bit code/flag key.
@@ -1711,6 +1794,7 @@ impl LookupIndex {
         Self::Hashed(map)
     }
 
+    #[inline]
     fn name(&self, id: i32) -> Option<(u32, bool)> {
         let packed = match self {
             Self::Dense { first, names } => {
@@ -1956,6 +2040,30 @@ mod tests {
         for id in [i32::MIN, -1, i32::MAX] {
             assert_eq!(db.output_sort_key(id), None);
         }
+    }
+
+    #[test]
+    fn projection_meta_by_rank_matches_lookup() {
+        let Some(db) = Db::try_embedded() else { return };
+        let ranks = db.output_ranks();
+        let meta_by_rank = db.projection_meta_by_rank();
+        let lookup = db.projection_meta_lookup();
+        let mut seen = 0usize;
+        for (id, &rank) in ranks.iter().enumerate() {
+            if rank == u16::MAX {
+                assert!(lookup(id as i32).is_none(), "unranked element {id}");
+            } else {
+                let by_rank = &meta_by_rank[usize::from(rank)];
+                let by_id = lookup(id as i32).expect("ranked element has metadata");
+                assert_eq!(by_rank.group_name, by_id.group_name, "id {id}");
+                assert_eq!(by_rank.variable, by_id.variable, "id {id}");
+                assert_eq!(by_rank.code, by_id.code, "id {id}");
+                assert_eq!(by_rank.data_type, by_id.data_type, "id {id}");
+                assert_eq!(by_rank.decode, by_id.decode, "id {id}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, meta_by_rank.len());
     }
 
     #[test]

@@ -188,85 +188,136 @@ pub const LOOKUP_TABLES: &[&str] = &[
     VIN_DESCRIPTOR,
 ];
 
+/// Element id -> lookup table name pairs (port of the `CASE ElementId` in
+/// `felementattributevalue`). NCSA views (96/97/98) are omitted (W2 — resolve
+/// to raw id).
+const ELEMENT_LOOKUP_MAP: &[(i32, &str)] = &[
+    (2, "batterytype"),
+    (3, "bedtype"),
+    (4, "bodycab"),
+    (5, "bodystyle"),
+    (10, "destinationmarket"),
+    (15, "drivetype"),
+    (23, "entertainmentsystem"),
+    (24, "fueltype"),
+    (66, "fueltype"),
+    (25, "grossvehicleweightrating"),
+    (184, "grossvehicleweightrating"),
+    (185, "grossvehicleweightrating"),
+    (190, "grossvehicleweightrating"),
+    (26, "make"),
+    (27, "manufacturer"),
+    (28, "model"),
+    (36, "steering"),
+    (37, "transmission"),
+    (39, "vehicletype"),
+    (42, "brakesystem"),
+    (55, "airbaglocations"),
+    (56, "airbaglocations"),
+    (107, "airbaglocations"),
+    (60, "wheelbasetype"),
+    (62, "valvetraindesign"),
+    (64, "engineconfiguration"),
+    (65, "airbaglocfront"),
+    (67, "fueldeliverytype"),
+    (69, "airbaglocknee"),
+    (72, "evdriveunit"),
+    (75, "country"),
+    (78, "pretensioner"),
+    (79, "seatbeltsall"),
+    (81, "adaptivecruisecontrol"),
+    (86, "abs"),
+    (87, "autobrake"),
+    (88, "blindspotmonitoring"),
+    (99, "ecs"),
+    (100, "tractioncontrol"),
+    (101, "forwardcollisionwarning"),
+    (102, "lanedeparturewarning"),
+    (103, "lanekeepsystem"),
+    (104, "rearvisibilitycamera"),
+    (105, "parkassist"),
+    (116, "trailertype"),
+    (117, "trailerbodytype"),
+    (122, "coolingtype"),
+    (126, "electrificationlevel"),
+    (127, "chargerlevel"),
+    (135, "turbo"),
+    (143, "errorcode"),
+    (145, "axleconfiguration"),
+    (148, "busfloorconfigtype"),
+    (149, "bustype"),
+    (151, "custommotorcycletype"),
+    (152, "motorcyclesuspensiontype"),
+    (153, "motorcyclechassistype"),
+    (168, "tpms"),
+    (170, "dynamicbrakesupport"),
+    (171, "pedestrianautomaticemergencybraking"),
+    (172, "autoreversesystem"),
+    (173, "automaticpedestrainalertingsound"),
+    (174, "can_aacn"),
+    (175, "edr"),
+    (176, "keylessignition"),
+    (177, "daytimerunninglight"),
+    (178, "lowerbeamheadlamplightsource"),
+    (179, "semiautomaticheadlampbeamswitching"),
+    (180, "adaptivedrivingbeam"),
+    (183, "rearcrosstrafficalert"),
+    (192, "rearautomaticemergencybraking"),
+    (193, "blindspotintervention"),
+    (194, "lanecenteringassistance"),
+    (195, "nonlanduse"),
+    (200, "fueltanktype"),
+    (201, "fueltankmaterial"),
+    (202, "combinedbrakingsystem"),
+    (203, "wheeliemitigation"),
+];
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn const_tag_of_table(name: &str) -> u8 {
+    let mut i = 0;
+    while i < LOOKUP_TABLES.len() {
+        if bytes_eq(LOOKUP_TABLES[i].as_bytes(), name.as_bytes()) {
+            return i as u8;
+        }
+        i += 1;
+    }
+    0xFF
+}
+
+const ELEMENT_LOOKUP_TAGS: [u8; 256] = {
+    assert!(LOOKUP_TABLES.len() < 255);
+    let mut tags = [0xFFu8; 256];
+    let mut i = 0;
+    while i < ELEMENT_LOOKUP_MAP.len() {
+        let (id, name) = ELEMENT_LOOKUP_MAP[i];
+        assert!(id >= 0 && id < 256);
+        let tag = const_tag_of_table(name);
+        assert!(tag != 0xFF);
+        assert!(tags[id as usize] == 0xFF);
+        tags[id as usize] = tag;
+        i += 1;
+    }
+    tags
+};
+
 /// The lookup source table backing a given element id (port of the
 /// `CASE ElementId` in `felementattributevalue`). NCSA views (96/97/98)
 /// return `None` (W2 — resolve to raw id).
 pub fn lookup_table_for_element(element_id: i32) -> Option<&'static str> {
-    Some(match element_id {
-        2 => "batterytype",
-        3 => "bedtype",
-        4 => "bodycab",
-        5 => "bodystyle",
-        10 => "destinationmarket",
-        15 => "drivetype",
-        23 => "entertainmentsystem",
-        24 | 66 => "fueltype",
-        25 | 184 | 185 | 190 => "grossvehicleweightrating",
-        26 => "make",
-        27 => "manufacturer",
-        28 => "model",
-        36 => "steering",
-        37 => "transmission",
-        39 => "vehicletype",
-        42 => "brakesystem",
-        55 | 56 | 107 => "airbaglocations",
-        60 => "wheelbasetype",
-        62 => "valvetraindesign",
-        64 => "engineconfiguration",
-        65 => "airbaglocfront",
-        67 => "fueldeliverytype",
-        69 => "airbaglocknee",
-        72 => "evdriveunit",
-        75 => "country",
-        78 => "pretensioner",
-        79 => "seatbeltsall",
-        81 => "adaptivecruisecontrol",
-        86 => "abs",
-        87 => "autobrake",
-        88 => "blindspotmonitoring",
-        99 => "ecs",
-        100 => "tractioncontrol",
-        101 => "forwardcollisionwarning",
-        102 => "lanedeparturewarning",
-        103 => "lanekeepsystem",
-        104 => "rearvisibilitycamera",
-        105 => "parkassist",
-        116 => "trailertype",
-        117 => "trailerbodytype",
-        122 => "coolingtype",
-        126 => "electrificationlevel",
-        127 => "chargerlevel",
-        135 => "turbo",
-        143 => "errorcode",
-        145 => "axleconfiguration",
-        148 => "busfloorconfigtype",
-        149 => "bustype",
-        151 => "custommotorcycletype",
-        152 => "motorcyclesuspensiontype",
-        153 => "motorcyclechassistype",
-        168 => "tpms",
-        170 => "dynamicbrakesupport",
-        171 => "pedestrianautomaticemergencybraking",
-        172 => "autoreversesystem",
-        173 => "automaticpedestrainalertingsound",
-        174 => "can_aacn",
-        175 => "edr",
-        176 => "keylessignition",
-        177 => "daytimerunninglight",
-        178 => "lowerbeamheadlamplightsource",
-        179 => "semiautomaticheadlampbeamswitching",
-        180 => "adaptivedrivingbeam",
-        183 => "rearcrosstrafficalert",
-        192 => "rearautomaticemergencybraking",
-        193 => "blindspotintervention",
-        194 => "lanecenteringassistance",
-        195 => "nonlanduse",
-        200 => "fueltanktype",
-        201 => "fueltankmaterial",
-        202 => "combinedbrakingsystem",
-        203 => "wheeliemitigation",
-        _ => return None,
-    })
+    element_lookup_tag(element_id).map(|tag| LOOKUP_TABLES[usize::from(tag)])
 }
 
 /// `vpic.VinDescriptor`: VIN prefixes NHTSA pins to one model year.
@@ -281,15 +332,47 @@ pub fn tag_of_table(name: &str) -> Option<u16> {
 }
 
 /// The `tag` (index into `lookups`) for an element id.
-pub fn element_lookup_tag(element_id: i32) -> Option<u16> {
-    // Resolution asks this for every decoded item; answer from a table
-    // instead of comparing table names.
-    static TAGS: std::sync::LazyLock<[Option<u16>; 256]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|id| lookup_table_for_element(id as i32).and_then(tag_of_table))
-    });
-    match usize::try_from(element_id) {
-        Ok(id) if id < 256 => TAGS[id],
-        _ => lookup_table_for_element(element_id).and_then(tag_of_table),
+#[inline]
+pub const fn element_lookup_tag(element_id: i32) -> Option<u16> {
+    if element_id >= 0 && (element_id as usize) < ELEMENT_LOOKUP_TAGS.len() {
+        let tag = ELEMENT_LOOKUP_TAGS[element_id as usize];
+        if tag != 0xFF {
+            return Some(tag as u16);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod lookup_tag_tests {
+    use super::*;
+
+    #[test]
+    fn element_lookup_tag_matches_map_and_bounds() {
+        assert!(LOOKUP_TABLES.len() < 255);
+        for &(id, name) in ELEMENT_LOOKUP_MAP {
+            assert_eq!(element_lookup_tag(id), tag_of_table(name), "id {id}");
+            assert_eq!(lookup_table_for_element(id), Some(name), "id {id}");
+        }
+        for id in [i32::MIN, -1, 0, 1, 96, 97, 98, 255, 256, 512, i32::MAX] {
+            let expected = ELEMENT_LOOKUP_MAP
+                .iter()
+                .find(|&&(k, _)| k == id)
+                .and_then(|&(_, name)| tag_of_table(name));
+            assert_eq!(element_lookup_tag(id), expected, "id {id}");
+            assert_eq!(
+                lookup_table_for_element(id),
+                expected.map(|t| LOOKUP_TABLES[usize::from(t)]),
+                "id {id}"
+            );
+        }
+        for id in 0..=512 {
+            let expected = ELEMENT_LOOKUP_MAP
+                .iter()
+                .find(|&&(k, _)| k == id)
+                .and_then(|&(_, name)| tag_of_table(name));
+            assert_eq!(element_lookup_tag(id), expected, "id {id}");
+        }
     }
 }
 

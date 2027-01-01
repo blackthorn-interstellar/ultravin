@@ -3596,6 +3596,8 @@ fn project_into<'a>(
     let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
     let mut dup_len = 0usize;
     let ranks = db.output_ranks();
+    let meta_by_rank = db.projection_meta_by_rank();
+    let max_rank = (RANK_WORDS * 64).min(meta_by_rank.len());
     let mut placed_count = 0usize;
     let placed = items.len() <= usize::from(u16::MAX)
         && items.iter().enumerate().all(|(index, it)| {
@@ -3606,10 +3608,10 @@ fn project_into<'a>(
             if rank == u16::MAX {
                 return true;
             }
-            let (word, bit) = (usize::from(rank / 64), rank % 64);
-            if word >= RANK_WORDS {
+            if usize::from(rank) >= max_rank {
                 return false;
             }
+            let (word, bit) = (usize::from(rank / 64), rank % 64);
             if ranked[word] >> bit & 1 != 0 {
                 if dup_len >= MAX_INLINE_DUPS {
                     return false;
@@ -3620,7 +3622,7 @@ fn project_into<'a>(
                 return true;
             }
             ranked[word] |= 1 << bit;
-            // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
+            // SAFETY: rank < max_rank <= RANK_WORDS * 64.
             unsafe { item_at.get_unchecked_mut(usize::from(rank)) }.write(index as u16);
             placed_count += 1;
             true
@@ -3634,13 +3636,13 @@ fn project_into<'a>(
         return;
     }
     assert_eq!(keys.len(), records.len());
-    let projection_meta = db.projection_meta_lookup();
     let mut next = 0usize;
     elements.reserve(placed_count + mask.count_ones() as usize);
     let base = elements.len();
     // SAFETY: `reserve` allocated at least `placed_count + mask.count_ones()`
     // spare slots; every `next` index is `< keys.len() == records.len()`; every
-    // set bit in `ranked` initialized `item_at[rank]` with an index `< items.len()`.
+    // set bit in `ranked` has `rank < max_rank <= meta_by_rank.len()` and
+    // initialized `item_at[rank]` with an index `< items.len()`.
     unsafe {
         let mut out = elements.as_mut_ptr().add(base);
         for (word, mut bits) in ranked.into_iter().enumerate() {
@@ -3656,16 +3658,15 @@ fn project_into<'a>(
                 }
                 let index = usize::from(*item_at.get_unchecked(rank as usize).assume_init_ref());
                 let it = items.get_unchecked_mut(index);
-                if let Some(meta) = projection_meta(it.element_id) {
-                    out.write(projected_item(meta, it));
-                    out = out.add(1);
-                    if dup_len != 0 {
-                        for &(dup_rank, dup_idx) in &dups[..dup_len] {
-                            if u32::from(dup_rank) == rank {
-                                let dit = items.get_unchecked_mut(usize::from(dup_idx));
-                                out.write(projected_item(meta, dit));
-                                out = out.add(1);
-                            }
+                let meta = meta_by_rank.get_unchecked(rank as usize);
+                out.write(projected_item(meta, it));
+                out = out.add(1);
+                if dup_len != 0 {
+                    for &(dup_rank, dup_idx) in &dups[..dup_len] {
+                        if u32::from(dup_rank) == rank {
+                            let dit = items.get_unchecked_mut(usize::from(dup_idx));
+                            out.write(projected_item(meta, dit));
+                            out = out.add(1);
                         }
                     }
                 }

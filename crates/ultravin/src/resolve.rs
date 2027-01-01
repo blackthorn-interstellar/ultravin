@@ -9,6 +9,26 @@ use crate::db::Db;
 use crate::decode::DecodingItem;
 use crate::tables::element_lookup_tag;
 
+/// Fast ASCII-digits-only parser for non-negative ids, falling back to
+/// `str::parse::<i32>` for signs, long inputs, or non-digit bytes so behavior
+/// matches standard parsing exactly.
+#[inline]
+fn parse_id(s: &str) -> Option<i32> {
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() && bytes.len() <= 9 {
+        let mut n: u32 = 0;
+        for &b in bytes {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                return s.parse::<i32>().ok();
+            }
+            n = n * 10 + u32::from(d);
+        }
+        return Some(n as i32);
+    }
+    s.parse::<i32>().ok()
+}
+
 /// Resolve one (element, attribute) pair to a display value, mirroring
 /// `fElementAttributeValue`: a known lookup element does `select name into v`, so
 /// it yields the looked-up name on a hit and NULL (-> empty) on a miss — never
@@ -20,9 +40,7 @@ pub fn felement_attribute_value<'a>(
     attribute_id: Cow<'a, str>,
 ) -> Cow<'a, str> {
     match element_lookup_tag(element_id) {
-        Some(tag) => attribute_id
-            .parse::<i32>()
-            .ok()
+        Some(tag) => parse_id(&attribute_id)
             .and_then(|id| db.lookup_scrubbed(tag, id))
             .unwrap_or_default(),
         None => crate::scrub_value(attribute_id),
@@ -32,11 +50,51 @@ pub fn felement_attribute_value<'a>(
 /// Rewrite every `XXX` item value in place, and scrub every value. Most
 /// values are lookup names, whose tables already know which need scrubbing.
 pub fn resolve_xxx<'a>(db: &'a Db, items: &mut [DecodingItem<'a>]) {
+    let lookup = db.lookup_resolver();
     for it in items.iter_mut() {
         if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-            it.value = felement_attribute_value(db, it.element_id, it.attribute_id.clone());
+            it.value = match element_lookup_tag(it.element_id) {
+                Some(tag) => parse_id(&it.attribute_id)
+                    .and_then(|id| lookup.scrubbed(tag, id))
+                    .unwrap_or_default(),
+                None => crate::scrub_value(it.attribute_id.clone()),
+            };
         } else {
             crate::scrub_value_in_place(&mut it.value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_id_matches_std_parse_edge_cases() {
+        for s in [
+            "",
+            "0",
+            "7",
+            "1234",
+            "999999999",
+            "2147483647",
+            "2147483648",
+            "99999999999999999",
+            "-0",
+            "-1",
+            "-2147483648",
+            "-2147483649",
+            "+1",
+            "+0",
+            "0000000001",
+            "12a",
+            "a12",
+            " 1",
+            "1 ",
+            "1_000",
+            "é",
+        ] {
+            assert_eq!(parse_id(s), s.parse::<i32>().ok(), "mismatch for {s:?}");
         }
     }
 }
