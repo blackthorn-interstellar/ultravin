@@ -2954,6 +2954,14 @@ fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
                     == pb.add(n - 16).cast::<u64>().read_unaligned()
                 && pa.add(n - 8).cast::<u64>().read_unaligned()
                     == pb.add(n - 8).cast::<u64>().read_unaligned()
+        } else if n <= 64 {
+            pa.cast::<u128>().read_unaligned() == pb.cast::<u128>().read_unaligned()
+                && pa.add(16).cast::<u128>().read_unaligned()
+                    == pb.add(16).cast::<u128>().read_unaligned()
+                && pa.add(n - 32).cast::<u128>().read_unaligned()
+                    == pb.add(n - 32).cast::<u128>().read_unaligned()
+                && pa.add(n - 16).cast::<u128>().read_unaligned()
+                    == pb.add(n - 16).cast::<u128>().read_unaligned()
         } else {
             a == b
         }
@@ -10542,7 +10550,7 @@ mod tests {
 
     #[test]
     fn fast_bytes_eq_matches_slice_eq_across_lengths_and_positions() {
-        for n in 0..=48 {
+        for n in 0..=80 {
             let a: Vec<u8> = (0..n)
                 .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
                 .collect();
