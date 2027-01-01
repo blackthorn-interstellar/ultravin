@@ -448,13 +448,15 @@ struct RawStringColumn {
     nulls: Option<Vec<u8>>,
     len: usize,
     capacity: usize,
+    bpr_hint: usize,
 }
 
 impl RawStringColumn {
     fn new(capacity: usize, first_row: usize, first_value: &str) -> Self {
         let mut offsets = Vec::with_capacity(capacity.saturating_add(1).max(first_row + 2));
         offsets.push(0);
-        let init_bytes = capacity.saturating_mul(first_value.len().clamp(8, 32));
+        let bpr_hint = first_value.len().clamp(8, 32);
+        let init_bytes = capacity.saturating_mul(bpr_hint);
         let values = Vec::with_capacity(init_bytes.max(first_value.len()));
         let nulls = (first_row > 0).then(|| vec![0u8; capacity.max(first_row + 1).div_ceil(8)]);
         let mut col = Self {
@@ -463,6 +465,7 @@ impl RawStringColumn {
             nulls,
             len: 0,
             capacity,
+            bpr_hint,
         };
         col.push(first_row, first_value);
         col
@@ -484,6 +487,7 @@ impl RawStringColumn {
             nulls: None,
             len: count,
             capacity: cap,
+            bpr_hint: bytes.len().max(1),
         }
     }
 
@@ -504,6 +508,10 @@ impl RawStringColumn {
     #[cold]
     #[inline(never)]
     fn push_slow(&mut self, row: usize, value: &str) {
+        let need_offsets = self.capacity.saturating_add(1);
+        if self.offsets.capacity() < need_offsets {
+            self.offsets.reserve(need_offsets - self.offsets.len());
+        }
         let gap = row - self.len;
         if gap > 0 {
             self.ensure_nulls(row + 1);
@@ -527,10 +535,15 @@ impl RawStringColumn {
             .checked_add(bytes.len())
             .and_then(|n| i32::try_from(n).ok())
             .expect("a decoded text column holds over 2 GiB in one batch");
-        self.values.reserve(bytes.len());
+        if self.values.capacity() == 0 {
+            let init_bytes = self.capacity.saturating_mul(self.bpr_hint).max(bytes.len());
+            self.values.reserve(init_bytes);
+        } else {
+            self.values.reserve(bytes.len());
+        }
         let old = self.values.len();
-        // SAFETY: `reserve(bytes.len())` guarantees capacity; `bytes` does not
-        // alias `self.values`.
+        // SAFETY: `reserve(...)` guarantees capacity for `bytes`; `bytes` does
+        // not alias `self.values`.
         unsafe {
             crate::simd::copy_short_nonoverlapping(
                 bytes.as_ptr(),
@@ -628,6 +641,9 @@ impl RawStringColumn {
     fn finish(&mut self) -> arrow_array::StringArray {
         let len = std::mem::take(&mut self.len);
         let values = std::mem::take(&mut self.values);
+        if len > 0 {
+            self.bpr_hint = values.len().div_ceil(len).max(1);
+        }
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let nulls = self.nulls.take().map(|bits| {
             arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
@@ -5008,6 +5024,118 @@ mod tests {
     }
 
     #[test]
+    fn raw_string_column_finish_updates_bpr_hint_and_lazy_reserves_without_realloc() {
+        let cap = 256;
+        // Batch 1: 20 bytes per row (distinct from the initial clamp(8, 32) only
+        // when values exceed 32 bytes; use 41-byte values so we prove bpr_hint
+        // actually updates from finish()).
+        let long_val = "0123456789abcdefghijklmnopqrstuvwxyzABCDE"; // 41 bytes
+        assert_eq!(long_val.len(), 41);
+        let mut col = RawStringColumn::new(cap, 0, long_val);
+        assert_eq!(col.bpr_hint, 32);
+        for row in 1..cap {
+            col.push(row, long_val);
+        }
+        let arr1 = col.finish();
+        assert_eq!(arr1.len(), cap);
+        assert_eq!(col.bpr_hint, 41);
+        assert_eq!(col.values.capacity(), 0);
+        assert_eq!(col.offsets.capacity(), 1);
+        assert_eq!(col.len, 0);
+
+        // Finishing an empty batch preserves bpr_hint and allocates nothing.
+        let empty = col.finish();
+        assert_eq!(empty.len(), 0);
+        assert_eq!(col.bpr_hint, 41);
+        assert_eq!(col.values.capacity(), 0);
+        assert_eq!(col.offsets.capacity(), 1);
+
+        // Batch 2 (dense): first push pre-reserves full values + offsets with
+        // zero intermediate reallocs across the remaining 255 pushes.
+        col.push(0, long_val);
+        let vptr = col.values.as_ptr();
+        let vcap = col.values.capacity();
+        let optr = col.offsets.as_ptr();
+        let ocap = col.offsets.capacity();
+        assert!(vcap >= cap * 41, "vcap={vcap}");
+        assert!(ocap > cap, "ocap={ocap}");
+        for row in 1..cap {
+            col.push(row, long_val);
+            assert_eq!(col.values.as_ptr(), vptr, "values reallocated at row {row}");
+            assert_eq!(col.values.capacity(), vcap);
+            assert_eq!(
+                col.offsets.as_ptr(),
+                optr,
+                "offsets reallocated at row {row}"
+            );
+            assert_eq!(col.offsets.capacity(), ocap);
+        }
+        let arr2 = col.finish();
+        assert_eq!(arr2.len(), cap);
+        assert_eq!(arr2.null_count(), 0);
+        assert_eq!(arr2.values().as_slice(), arr1.values().as_slice());
+        assert_eq!(arr2.offsets().as_ref(), arr1.offsets().as_ref());
+
+        // Batch 3 (sparse: leading null gap, middle gap, empty strings, trailing nulls):
+        // first push still pre-reserves once with zero reallocs and matches StringArray.
+        let mut expected_vals: Vec<Option<&str>> = vec![None; cap];
+        let mut first_alloc: Option<(*const u8, usize, *const i32, usize)> = None;
+        for (row, slot) in expected_vals.iter_mut().enumerate() {
+            let val = match row {
+                0..=2 | 10..=14 | 250..=255 => None,
+                r if r % 7 == 0 => Some(""),
+                _ => Some(long_val),
+            };
+            *slot = val;
+            if let Some(s) = val {
+                col.push(row, s);
+                match first_alloc {
+                    None => {
+                        let s_vcap = col.values.capacity();
+                        let s_ocap = col.offsets.capacity();
+                        assert!(s_vcap >= cap * 41, "sparse vcap={s_vcap}");
+                        assert!(s_ocap > cap, "sparse ocap={s_ocap}");
+                        first_alloc =
+                            Some((col.values.as_ptr(), s_vcap, col.offsets.as_ptr(), s_ocap));
+                    }
+                    Some((s_vptr, s_vcap, s_optr, s_ocap)) => {
+                        assert_eq!(col.values.as_ptr(), s_vptr);
+                        assert_eq!(col.values.capacity(), s_vcap);
+                        assert_eq!(col.offsets.as_ptr(), s_optr);
+                        assert_eq!(col.offsets.capacity(), s_ocap);
+                    }
+                }
+            }
+        }
+        col.finish_rows(cap);
+        let arr3 = col.finish();
+        let expected3 = StringArray::from(expected_vals);
+        assert_eq!(arr3.len(), expected3.len());
+        assert_eq!(arr3.values().as_slice(), expected3.values().as_slice());
+        assert_eq!(arr3.offsets().as_ref(), expected3.offsets().as_ref());
+        assert_eq!(arr3.null_count(), expected3.null_count());
+        assert_eq!(
+            arr3.nulls().unwrap().buffer().as_slice(),
+            expected3.nulls().unwrap().buffer().as_slice()
+        );
+        assert!(col.bpr_hint < 41 && col.bpr_hint >= 1);
+
+        // Batch 4: all empty strings clamp bpr_hint to 1, and repeated init uses max(1).
+        for row in 0..cap {
+            col.push(row, "");
+        }
+        let arr4 = col.finish();
+        assert_eq!(arr4.len(), cap);
+        assert_eq!(arr4.values().len(), 0);
+        assert_eq!(col.bpr_hint, 1);
+
+        let rep_empty = RawStringColumn::new_repeated(16, 4, "");
+        assert_eq!(rep_empty.bpr_hint, 1);
+        let rep_nonempty = RawStringColumn::new_repeated(16, 4, "hello");
+        assert_eq!(rep_nonempty.bpr_hint, 5);
+    }
+
+    #[test]
     fn fused_gather_strings_exact_layout_across_chunk_shapes_and_tails() {
         let make_const = |value: &'static str, rows: usize| ArrowColumn::ConstStr {
             value,
@@ -5269,6 +5397,7 @@ mod tests {
                 nulls: s.nulls.clone(),
                 len: s.len,
                 capacity: s.capacity,
+                bpr_hint: s.bpr_hint,
             }),
             _ => unreachable!(),
         };
