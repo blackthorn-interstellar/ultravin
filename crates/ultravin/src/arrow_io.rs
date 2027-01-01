@@ -866,7 +866,7 @@ impl ArrowColumn {
                 let vcap = v.values.capacity();
                 let olen = v.offsets.len();
                 let ocap = v.offsets.capacity();
-                if blen <= 16
+                if blen <= 32
                     && blen != 0
                     && row == v.len
                     && row < v.capacity
@@ -899,7 +899,7 @@ impl ArrowColumn {
                     }
                     v.len = row + 1;
                 } else {
-                    v.push(row, value);
+                    v.push_slow(row, value);
                 }
             }
             Self::ConstStr {
