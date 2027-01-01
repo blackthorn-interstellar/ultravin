@@ -1178,6 +1178,9 @@ impl<'a> Worker<'a> {
             }
         }
         let index = key.index(slots.len() - 1);
+        if slots[index].load(Relaxed).is_null() {
+            return Probe::Miss(index, key);
+        }
         // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`,
         // which stays borrowed for `'w`.
         let reader: &'w ReaderSlot = unsafe { &(*self.reader_node).header };
@@ -1681,6 +1684,9 @@ impl FlatJsonWorker {
             }
         }
         let index = key.index(slots.len() - 1);
+        if slots[index].load(Relaxed).is_null() {
+            return FlatProbe::Miss(index, key);
+        }
         // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`,
         // which stays borrowed for `'w`.
         let reader: &'w ReaderSlot = unsafe { &(*self.reader_node).header };
