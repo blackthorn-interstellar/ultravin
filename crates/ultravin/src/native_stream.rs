@@ -1,10 +1,10 @@
 //! Bounded, ordered native-thread streaming with reusable result slots.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::{
     current_year_at, decode_full_cached, decode_id_cached, Db, DecodeResult, DecodeWorkspace,
@@ -279,34 +279,86 @@ struct Coordinator {
     wakes: Vec<Wake>,
 }
 
-/// A worker's wake-up token, like `thread::park`: `wake` leaves it set and
-/// `wait` takes it, so a worker that looks, finds nothing to do, and then
-/// waits cannot miss a wake sent after it looked. Each worker waits only on
-/// its own, and only when it has nothing to do, so the consumer marking a
-/// slot reusable wakes that slot's owner and no one else.
+const WAKE_EMPTY: u8 = 0;
+const WAKE_NOTIFIED: u8 = 1;
+const WAKE_PARKED: u8 = 2;
+
+/// A worker's wake-up token and recycle bitmask, sharing one cache line so
+/// marking a slot reusable and waking its owner hit the same line.
+///
+/// The wake state uses the standard three-state `SeqCst` protocol
+/// (`EMPTY` / `NOTIFIED` / `PARKED`) so a `wake()` arriving between a worker's
+/// condition check and `wait()` leaves `NOTIFIED` set without locking or
+/// calling `notify_one()`, and only a `PARKED` worker triggers the mutex +
+/// condvar notification. Lost wakeups are impossible:
+/// - `mark_recycle` / `cancelled` / `inflight_rows` all store with `SeqCst`
+///   before calling `wake()`.
+/// - `wake()` reads `NOTIFIED` or swaps to `NOTIFIED` with `SeqCst`.
+/// - `wait()` consumes `NOTIFIED` (swapping/storing `EMPTY` with `SeqCst`)
+///   before returning, so any `wake()` that observed `NOTIFIED` ordered its
+///   prior state update before the worker's next `SeqCst` re-check.
 #[repr(align(128))]
 #[derive(Default)]
 struct Wake {
-    set: Mutex<bool>,
+    state: AtomicU8,
+    recycle_mask: AtomicU64,
+    recycle_overflow: AtomicBool,
+    lock: Mutex<()>,
     changed: Condvar,
 }
 
 impl Wake {
     fn wake(&self) {
-        let mut set = lock(&self.set);
-        if !*set {
-            *set = true;
+        if self.state.load(SeqCst) == WAKE_NOTIFIED {
+            return;
+        }
+        if self.state.swap(WAKE_NOTIFIED, SeqCst) == WAKE_PARKED {
+            drop(lock(&self.lock));
             self.changed.notify_one();
         }
     }
 
     fn wait(&self) {
-        let set = lock(&self.set);
-        let mut set = self
-            .changed
-            .wait_while(set, |set| !*set)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *set = false;
+        if self.state.swap(WAKE_EMPTY, SeqCst) == WAKE_NOTIFIED {
+            return;
+        }
+        let mut guard = lock(&self.lock);
+        if self
+            .state
+            .compare_exchange(WAKE_EMPTY, WAKE_PARKED, SeqCst, SeqCst)
+            .is_err()
+        {
+            // Single waiter: failure means a waker stored `WAKE_NOTIFIED`.
+            self.state.store(WAKE_EMPTY, SeqCst);
+            return;
+        }
+        while self.state.load(SeqCst) == WAKE_PARKED {
+            guard = self
+                .changed
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        self.state.store(WAKE_EMPTY, SeqCst);
+    }
+
+    fn mark_recycle(&self, slot_index: usize) {
+        if slot_index < 64 {
+            self.recycle_mask.fetch_or(1u64 << slot_index, SeqCst);
+        } else {
+            self.recycle_overflow.store(true, SeqCst);
+        }
+    }
+
+    fn take_recycle(&self, has_overflow_slots: bool) -> (u64, bool) {
+        let mask = if self.recycle_mask.load(SeqCst) != 0 {
+            self.recycle_mask.swap(0, SeqCst)
+        } else {
+            0
+        };
+        let overflow = has_overflow_slots
+            && self.recycle_overflow.load(SeqCst)
+            && self.recycle_overflow.swap(false, SeqCst);
+        (mask, overflow)
     }
 }
 
@@ -424,6 +476,106 @@ enum Published {
     Panicked(Box<dyn Any + Send>),
 }
 
+struct PublishState {
+    queue: VecDeque<Published>,
+    open_senders: usize,
+    waiting: bool,
+}
+
+/// Multi-producer, single-consumer batch queue backed by a preallocated
+/// `VecDeque` so sends never allocate list nodes or touch `mpmc`'s waker
+/// mutex, and only signal the condvar when the consumer is parked.
+struct PublishQueue {
+    state: Mutex<PublishState>,
+    ready: Condvar,
+}
+
+impl PublishQueue {
+    fn new(open_senders: usize, capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(PublishState {
+                queue: VecDeque::with_capacity(capacity),
+                open_senders,
+                waiting: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn send(&self, message: Published) {
+        let notify = {
+            let mut state = lock(&self.state);
+            state.queue.push_back(message);
+            std::mem::take(&mut state.waiting)
+        };
+        if notify {
+            self.ready.notify_one();
+        }
+    }
+
+    fn close_sender(&self) {
+        let notify = {
+            let mut state = lock(&self.state);
+            state.open_senders = state.open_senders.saturating_sub(1);
+            state.open_senders == 0 && std::mem::take(&mut state.waiting)
+        };
+        if notify {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Swap all queued messages into the empty `out` buffer; returns `false`
+    /// only when all senders have closed and the queue is empty.
+    fn recv_batch(&self, out: &mut VecDeque<Published>) -> bool {
+        debug_assert!(out.is_empty());
+        let mut state = lock(&self.state);
+        loop {
+            if !state.queue.is_empty() {
+                std::mem::swap(&mut state.queue, out);
+                return true;
+            }
+            if state.open_senders == 0 {
+                return false;
+            }
+            state.waiting = true;
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.waiting = false;
+        }
+    }
+
+    fn take_panic(&self, mut local: VecDeque<Published>) -> Option<Box<dyn Any + Send>> {
+        while let Some(message) = local.pop_front() {
+            if let Published::Panicked(payload) = message {
+                return Some(payload);
+            }
+        }
+        let mut state = lock(&self.state);
+        while let Some(message) = state.queue.pop_front() {
+            if let Published::Panicked(payload) = message {
+                return Some(payload);
+            }
+        }
+        None
+    }
+}
+
+struct PublishSender<'a>(&'a PublishQueue);
+
+impl PublishSender<'_> {
+    fn send(&self, message: Published) {
+        self.0.send(message);
+    }
+}
+
+impl Drop for PublishSender<'_> {
+    fn drop(&mut self) {
+        self.0.close_sender();
+    }
+}
+
 fn clear_slot<T>(slot: &mut Slot<'_, T>, len: usize) {
     for result in &mut slot.results[..len] {
         drop(result.take());
@@ -477,34 +629,61 @@ fn clear_all_slots<T>(slots: &[Mutex<Slot<'_, T>>]) {
     }
 }
 
-fn recycle<T>(
-    slots: &[Mutex<Slot<'_, T>>],
+fn recycle_slot<T>(
+    mutex: &Mutex<Slot<'_, T>>,
+    index: usize,
     free: &mut Vec<usize>,
     cancelled: bool,
     retain_results: bool,
     base: usize,
 ) {
-    for (index, mutex) in slots.iter().enumerate() {
-        let mut slot = lock(mutex);
-        let recyclable = matches!(slot.state, SlotState::Recycle { .. })
-            || (cancelled && matches!(slot.state, SlotState::Published { .. }));
-        if !recyclable {
-            continue;
+    let mut slot = lock(mutex);
+    let recyclable = matches!(slot.state, SlotState::Recycle { .. })
+        || (cancelled && matches!(slot.state, SlotState::Published { .. }));
+    if !recyclable {
+        return;
+    }
+    let state = std::mem::replace(&mut slot.state, SlotState::Free);
+    let (len, permit) = match state {
+        SlotState::Published { len, permit } | SlotState::Recycle { len, permit } => (len, permit),
+        SlotState::Free => unreachable!(),
+    };
+    if retain_results && !cancelled {
+        prepare_slot_reuse(&mut slot, len, base);
+    } else {
+        clear_slot(&mut slot, len);
+    }
+    drop(permit);
+    free.push(index);
+}
+
+fn recycle<T>(
+    slots: &[Mutex<Slot<'_, T>>],
+    wake: &Wake,
+    free: &mut Vec<usize>,
+    cancelled: bool,
+    retain_results: bool,
+    base: usize,
+) {
+    if cancelled {
+        for (index, mutex) in slots.iter().enumerate() {
+            recycle_slot(mutex, index, free, true, retain_results, base);
         }
-        let state = std::mem::replace(&mut slot.state, SlotState::Free);
-        let (len, permit) = match state {
-            SlotState::Published { len, permit } | SlotState::Recycle { len, permit } => {
-                (len, permit)
-            }
-            SlotState::Free => unreachable!(),
-        };
-        if retain_results && !cancelled {
-            prepare_slot_reuse(&mut slot, len, base);
-        } else {
-            clear_slot(&mut slot, len);
+        return;
+    }
+    let (mut mask, overflow) = wake.take_recycle(slots.len() > 64);
+    if mask == 0 && !overflow {
+        return;
+    }
+    while mask != 0 {
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        recycle_slot(&slots[index], index, free, false, retain_results, base);
+    }
+    if overflow {
+        for (index, mutex) in slots.iter().enumerate().skip(64) {
+            recycle_slot(mutex, index, free, false, retain_results, base);
         }
-        drop(permit);
-        free.push(index);
     }
 }
 
@@ -534,7 +713,7 @@ fn worker<'db, S, T, C>(
     job: &Job<'_, 'db, S, C>,
     slots: &[Mutex<Slot<'db, T>>],
     coordinator: &Arc<Coordinator>,
-    published: &mpsc::Sender<Published>,
+    published: &PublishSender<'_>,
 ) where
     S: AsRef<str>,
     C: Fn(&mut NativeBatch<'_, 'db>) -> T,
@@ -550,7 +729,14 @@ fn worker<'db, S, T, C>(
     let mut len = base;
     loop {
         let cancelled = coordinator.cancelled();
-        recycle(slots, &mut free, cancelled, job.retain_results, base);
+        recycle(
+            slots,
+            &coordinator.wakes[owner],
+            &mut free,
+            cancelled,
+            job.retain_results,
+            base,
+        );
         if cancelled {
             clear_all_slots(slots);
             return;
@@ -791,23 +977,18 @@ fn worker<'db, S, T, C>(
                         };
                         slot.state = SlotState::Published { len: rows, permit };
                         drop(slot);
-                        if published
-                            .send(Published::Ready {
-                                batch,
-                                owner,
-                                slot: slot_index,
-                            })
-                            .is_err()
-                        {
-                            coordinator.cancel();
-                        }
+                        published.send(Published::Ready {
+                            batch,
+                            owner,
+                            slot: slot_index,
+                        });
                     }
                     Err(payload) => {
                         clear_slot(&mut slot, end - start);
                         drop(permit);
                         drop(slot);
                         coordinator.cancel();
-                        let _ = published.send(Published::Panicked(payload));
+                        published.send(Published::Panicked(payload));
                     }
                 }
             }
@@ -1020,7 +1201,12 @@ impl Db {
             result_table,
             convert: &convert,
         };
-        let (published_tx, published_rx) = mpsc::channel();
+        let queue_capacity = active_workers
+            .saturating_mul(config.slots_per_worker)
+            .min(batches)
+            .saturating_add(active_workers);
+        let published = PublishQueue::new(active_workers, queue_capacity);
+        let mut local_published = VecDeque::with_capacity(queue_capacity);
         let mut panic_payload = None;
         let mut stream_error = None;
         let mut consumer_error = None;
@@ -1030,7 +1216,7 @@ impl Db {
         // into the abandoned heaps of exited threads.
         crate::batch_pool().in_place_scope(|scope| {
             for (owner, owner_slots) in all_slots.iter().enumerate() {
-                let tx = published_tx.clone();
+                let tx = PublishSender(&published);
                 let coordinator_ref = Arc::clone(&coordinator);
                 let job = &job;
                 scope.spawn(move |_| {
@@ -1039,86 +1225,104 @@ impl Db {
                     }));
                     if let Err(payload) = result {
                         coordinator_ref.cancel();
-                        recycle(owner_slots, &mut Vec::new(), true, false, 0);
+                        recycle(
+                            owner_slots,
+                            &coordinator_ref.wakes[owner],
+                            &mut Vec::new(),
+                            true,
+                            false,
+                            0,
+                        );
                         clear_all_slots(owner_slots);
-                        let _ = tx.send(Published::Panicked(payload));
+                        tx.send(Published::Panicked(payload));
                     }
                 });
             }
-            drop(published_tx);
             {
                 let consumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut waiting = BTreeMap::new();
                     let (mut next, mut start) = (0, 0);
                     'consume: while start < inputs.len() {
-                        match published_rx.recv() {
-                            Ok(Published::Ready { batch, owner, slot }) => {
-                                waiting.insert(batch, (owner, slot));
-                                while let Some((owner, slot_index)) = waiting.remove(&next) {
-                                    let mut slot = lock(&all_slots[owner][slot_index]);
-                                    let state = std::mem::replace(&mut slot.state, SlotState::Free);
-                                    let (len, permit) = match state {
-                                        SlotState::Published { len, permit } => (len, permit),
-                                        // Cancelled workers clear slots they already
-                                        // published, so a panicking worker's `Panicked`
-                                        // can trail this `Ready`. Stop; the drain after
-                                        // the join reports that panic, not this symptom.
-                                        _ if coordinator.cancelled() => {
-                                            stream_error = Some(NativeStreamError::WorkerStopped);
-                                            break 'consume;
+                        if local_published.is_empty() && !published.recv_batch(&mut local_published)
+                        {
+                            stream_error = Some(NativeStreamError::WorkerStopped);
+                            coordinator.cancel();
+                            break;
+                        }
+                        while let Some(message) = local_published.pop_front() {
+                            match message {
+                                Published::Ready { batch, owner, slot } => {
+                                    waiting.insert(batch, (owner, slot));
+                                    while let Some((owner, slot_index)) = waiting.remove(&next) {
+                                        let mut slot = lock(&all_slots[owner][slot_index]);
+                                        let state =
+                                            std::mem::replace(&mut slot.state, SlotState::Free);
+                                        let (len, permit) = match state {
+                                            SlotState::Published { len, permit } => (len, permit),
+                                            // Cancelled workers clear slots they already
+                                            // published, so a panicking worker's `Panicked`
+                                            // can trail this `Ready`. Stop; the drain after
+                                            // the join reports that panic, not this symptom.
+                                            _ if coordinator.cancelled() => {
+                                                stream_error =
+                                                    Some(NativeStreamError::WorkerStopped);
+                                                break 'consume;
+                                            }
+                                            _ => panic!(
+                                                "native worker published an unavailable slot"
+                                            ),
+                                        };
+                                        let consumed = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                let Slot {
+                                                    results,
+                                                    ids,
+                                                    fresh,
+                                                    output,
+                                                    ..
+                                                } = &mut *slot;
+                                                consume(
+                                                    NativeBatch {
+                                                        batch_index: next,
+                                                        start_index: start,
+                                                        results: &mut results[..len],
+                                                        order: order.map(|order| {
+                                                            &order[start..start + len]
+                                                        }),
+                                                        ids: &ids[..len],
+                                                        fresh: &fresh[..len],
+                                                    },
+                                                    output.take().expect(
+                                                        "a published slot holds its output",
+                                                    ),
+                                                )
+                                            }),
+                                        );
+                                        slot.state = SlotState::Recycle { len, permit };
+                                        drop(slot);
+                                        coordinator.wakes[owner].mark_recycle(slot_index);
+                                        coordinator.wakes[owner].wake();
+                                        match consumed {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(err)) => {
+                                                consumer_error = Some(err);
+                                                coordinator.cancel();
+                                                break 'consume;
+                                            }
+                                            Err(payload) => std::panic::resume_unwind(payload),
                                         }
-                                        _ => panic!("native worker published an unavailable slot"),
-                                    };
-                                    let consumed = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| {
-                                            let Slot {
-                                                results,
-                                                ids,
-                                                fresh,
-                                                output,
-                                                ..
-                                            } = &mut *slot;
-                                            consume(
-                                                NativeBatch {
-                                                    batch_index: next,
-                                                    start_index: start,
-                                                    results: &mut results[..len],
-                                                    order: order
-                                                        .map(|order| &order[start..start + len]),
-                                                    ids: &ids[..len],
-                                                    fresh: &fresh[..len],
-                                                },
-                                                output
-                                                    .take()
-                                                    .expect("a published slot holds its output"),
-                                            )
-                                        }),
-                                    );
-                                    slot.state = SlotState::Recycle { len, permit };
-                                    drop(slot);
-                                    coordinator.wakes[owner].wake();
-                                    match consumed {
-                                        Ok(Ok(())) => {}
-                                        Ok(Err(err)) => {
-                                            consumer_error = Some(err);
-                                            coordinator.cancel();
-                                            break 'consume;
-                                        }
-                                        Err(payload) => std::panic::resume_unwind(payload),
+                                        next += 1;
+                                        start += len;
                                     }
-                                    next += 1;
-                                    start += len;
+                                }
+                                Published::Panicked(payload) => {
+                                    panic_payload = Some(payload);
+                                    coordinator.cancel();
+                                    break 'consume;
                                 }
                             }
-                            Ok(Published::Panicked(payload)) => {
-                                panic_payload = Some(payload);
-                                coordinator.cancel();
-                                break;
-                            }
-                            Err(_) => {
-                                stream_error = Some(NativeStreamError::WorkerStopped);
-                                coordinator.cancel();
-                                break;
+                            if start >= inputs.len() {
+                                break 'consume;
                             }
                         }
                     }
@@ -1132,10 +1336,7 @@ impl Db {
         // The scope has joined every worker.
         {
             if panic_payload.is_none() {
-                panic_payload = published_rx.try_iter().find_map(|message| match message {
-                    Published::Panicked(payload) => Some(payload),
-                    Published::Ready { .. } => None,
-                });
+                panic_payload = published.take_panic(local_published);
             }
             debug_assert_eq!(coordinator.inflight_rows.load(SeqCst), 0);
             debug_assert!(all_slots.iter().flatten().all(|mutex| {
@@ -1806,5 +2007,150 @@ mod tests {
             .install(|| decode_native_stream_at(&inputs, None, NOW, recycling_config(), |_| {}))
             .unwrap_err();
         assert!(matches!(err, NativeStreamError::InvalidConfig(_)), "{err}");
+    }
+
+    #[test]
+    fn wake_token_and_concurrent_wake_wait_never_lose_a_wakeup() {
+        let wake = Wake::default();
+        // Wake before wait leaves a token consumed without parking.
+        wake.wake();
+        assert_eq!(wake.state.load(SeqCst), WAKE_NOTIFIED);
+        wake.wake();
+        assert_eq!(wake.state.load(SeqCst), WAKE_NOTIFIED);
+        wake.wait();
+        assert_eq!(wake.state.load(SeqCst), WAKE_EMPTY);
+
+        // Concurrent wake/wait stress with a separate SeqCst signal flag.
+        let wake = Arc::new(Wake::default());
+        let signal = Arc::new(AtomicUsize::new(0));
+        let iterations = 10_000;
+        let producer = {
+            let wake = Arc::clone(&wake);
+            let signal = Arc::clone(&signal);
+            std::thread::spawn(move || {
+                for step in 1..=iterations {
+                    signal.store(step, SeqCst);
+                    wake.wake();
+                    while signal.load(SeqCst) == step {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        let mut seen = 0;
+        while seen < iterations {
+            let next = signal.load(SeqCst);
+            if next == 0 {
+                wake.wait();
+                continue;
+            }
+            assert_eq!(next, seen + 1);
+            seen = next;
+            // Clear only after observing so producer can advance.
+            signal.store(0, SeqCst);
+        }
+        producer.join().unwrap();
+    }
+
+    #[test]
+    fn publish_queue_batches_closes_and_preserves_panic_payload() {
+        let queue = PublishQueue::new(2, 4);
+        let tx0 = PublishSender(&queue);
+        let tx1 = PublishSender(&queue);
+        tx0.send(Published::Ready {
+            batch: 0,
+            owner: 0,
+            slot: 0,
+        });
+        tx1.send(Published::Ready {
+            batch: 1,
+            owner: 1,
+            slot: 0,
+        });
+        let mut local = VecDeque::with_capacity(4);
+        assert!(queue.recv_batch(&mut local));
+        assert_eq!(local.len(), 2);
+        local.clear();
+
+        // Panic waiting in local buffer is found before checking shared queue.
+        local.push_back(Published::Panicked(Box::new("local panic")));
+        tx0.send(Published::Panicked(Box::new("shared panic")));
+        let payload = queue.take_panic(local).expect("finds panic");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"local panic"));
+
+        // Panic still in shared queue is found when local buffer has none.
+        let payload = queue.take_panic(VecDeque::new()).expect("finds panic");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"shared panic"));
+
+        // Closing all senders wakes a blocked consumer with false.
+        let queue = Arc::new(PublishQueue::new(1, 2));
+        let closer = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                let _tx = PublishSender(&queue);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            })
+        };
+        let mut out = VecDeque::new();
+        assert!(!queue.recv_batch(&mut out));
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn recycle_skips_unmarked_slots_and_handles_overflow_slots() {
+        let coordinator = Arc::new(Coordinator {
+            next: Mutex::new((0, 0)),
+            inflight_rows: AtomicUsize::new(0),
+            max_inflight_rows: 100,
+            row_waiters: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+            wakes: vec![Wake::default()],
+        });
+        let slots: Vec<Mutex<Slot<'static, ()>>> =
+            (0..66).map(|_| Mutex::new(Slot::new(1))).collect();
+        let wake = &coordinator.wakes[0];
+        let mut free = Vec::new();
+
+        // Unmarked slots are not locked when recycle_mask is zero.
+        let held = lock(&slots[0]);
+        recycle(&slots, wake, &mut free, false, false, 1);
+        assert!(free.is_empty());
+
+        // Marking slot 1 and overflow slot 65 recycles only those two without
+        // touching the held lock on slot 0.
+        coordinator.inflight_rows.store(2, SeqCst);
+        slots[1].lock().unwrap().state = SlotState::Recycle {
+            len: 0,
+            permit: Permit {
+                coordinator: Arc::clone(&coordinator),
+                rows: 1,
+            },
+        };
+        slots[65].lock().unwrap().state = SlotState::Recycle {
+            len: 0,
+            permit: Permit {
+                coordinator: Arc::clone(&coordinator),
+                rows: 1,
+            },
+        };
+        wake.mark_recycle(1);
+        wake.mark_recycle(65);
+        recycle(&slots, wake, &mut free, false, false, 1);
+        drop(held);
+        assert_eq!(free, vec![1, 65]);
+        assert_eq!(coordinator.inflight_rows.load(SeqCst), 0);
+
+        // Cancelled recycle still sweeps unmarked Published slots.
+        coordinator.inflight_rows.store(1, SeqCst);
+        slots[3].lock().unwrap().state = SlotState::Published {
+            len: 0,
+            permit: Permit {
+                coordinator: Arc::clone(&coordinator),
+                rows: 1,
+            },
+        };
+        recycle(&slots, wake, &mut free, true, false, 1);
+        assert_eq!(free, vec![1, 65, 3]);
+        assert_eq!(coordinator.inflight_rows.load(SeqCst), 0);
     }
 }
