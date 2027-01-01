@@ -519,6 +519,42 @@ impl RawStringColumn {
         assert!(row < u32::MAX as usize);
         let cap = self.capacity as usize;
         let cur_len = self.len as usize;
+        let bytes = value.as_bytes();
+        let old = self.values.len();
+        let vcap = self.values.capacity();
+        // Fast path for the common sparse-gap append after the first null.
+        if row < cap && !bytes.is_empty() && bytes.len() <= vcap - old {
+            if let Some(bits) = &mut self.nulls {
+                let byte_idx = row >> 3;
+                if byte_idx < bits.len() && self.offsets.capacity() > row + 1 {
+                    let gap = row - cur_len;
+                    if gap > 0 {
+                        let cur = *self.offsets.last().expect("offsets starts with 0");
+                        fill_linear_offsets(&mut self.offsets, cur, 0, gap);
+                    }
+                    // SAFETY: guarded by `byte_idx < bits.len()`.
+                    unsafe {
+                        *bits.get_unchecked_mut(byte_idx) |= 1 << (row & 7);
+                    }
+                    let new_vlen = old + bytes.len();
+                    debug_assert!(new_vlen <= i32::MAX as usize);
+                    unsafe {
+                        copy_gather_nonoverlapping(
+                            bytes.as_ptr(),
+                            self.values.as_mut_ptr().add(old),
+                            bytes.len(),
+                        );
+                        self.values.set_len(new_vlen);
+                        let olen = self.offsets.len();
+                        debug_assert!(olen < self.offsets.capacity());
+                        self.offsets.as_mut_ptr().add(olen).write(new_vlen as i32);
+                        self.offsets.set_len(olen + 1);
+                    }
+                    self.len = (row + 1) as u32;
+                    return;
+                }
+            }
+        }
         let need_offsets = cap.saturating_add(1);
         if self.offsets.capacity() < need_offsets {
             self.offsets.reserve(need_offsets - self.offsets.len());
@@ -539,7 +575,6 @@ impl RawStringColumn {
             }
             bits[byte_idx] |= 1 << (row & 7);
         }
-        let bytes = value.as_bytes();
         if bytes.is_empty() {
             self.has_valid_empty = true;
         }
@@ -549,8 +584,7 @@ impl RawStringColumn {
             .checked_add(bytes.len())
             .and_then(|n| i32::try_from(n).ok())
             .expect("a decoded text column holds over 2 GiB in one batch");
-        let old = self.values.len();
-        if self.values.capacity() == 0 {
+        if vcap == 0 {
             let init_bytes = cap
                 .saturating_mul(usize::from(self.bpr_hint))
                 .max(bytes.len())
@@ -560,11 +594,15 @@ impl RawStringColumn {
             self.values.reserve_exact(bytes.len());
         } else {
             let need = old + bytes.len();
-            if self.values.capacity() < need {
-                let target = self
-                    .values
-                    .capacity()
+            if vcap < need {
+                let est = if cur_len > 0 {
+                    need.div_ceil(cur_len + 1).saturating_mul(cap)
+                } else {
+                    0
+                };
+                let target = vcap
                     .saturating_mul(2)
+                    .max(est)
                     .max(need)
                     .min(i32::MAX as usize);
                 self.values.reserve_exact(target - old);
