@@ -254,9 +254,13 @@ fn write_header(result: &DecodeResult<'_>, out: &mut Vec<u8>) {
 /// Append `result` to `out` as the JSON object `serde_json` writes for it.
 /// `db` is the database that decoded it.
 pub(crate) fn encode_into(db: &Db, result: &DecodeResult<'_>, out: &mut Vec<u8>) {
-    let templates = db.json_elements();
     out.reserve(result.elements.len() * 320 + 256);
     let mut cursor = JsonCursor::new(out);
+    encode_into_sink(db, result, &mut cursor);
+}
+
+fn encode_into_sink<S: JsonSink>(db: &Db, result: &DecodeResult<'_>, cursor: &mut S) {
+    let templates = db.json_elements();
     cursor.write_header_cursor(
         &result.vin,
         &result.wmi,
@@ -398,115 +402,14 @@ pub(crate) fn precompute_full_element(el: &crate::DecodedElement<'_>) -> Box<[u8
         .into_boxed_slice()
 }
 
-/// Fast append cursor over a `Vec<u8>` that keeps `cur`/`end` in registers so
-/// consecutive JSON writes avoid reloading `len`/`cap` or calling libc `memmove`.
-struct JsonCursor<'a> {
-    out: &'a mut Vec<u8>,
-    cur: *mut u8,
-    end: *mut u8,
-}
-
-impl<'a> JsonCursor<'a> {
-    #[inline]
-    fn new(out: &'a mut Vec<u8>) -> Self {
-        let len = out.len();
-        let cap = out.capacity();
-        // SAFETY: `ptr.add(len)` and `ptr.add(cap)` stay within `out`'s allocation.
-        let (cur, end) = unsafe {
-            let ptr = out.as_mut_ptr();
-            (ptr.add(len), ptr.add(cap))
-        };
-        Self { out, cur, end }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, additional: usize) {
-        self.flush();
-        self.out.reserve(additional);
-        let len = self.out.len();
-        let cap = self.out.capacity();
-        unsafe {
-            let ptr = self.out.as_mut_ptr();
-            self.cur = ptr.add(len);
-            self.end = ptr.add(cap);
-        }
-    }
-
-    #[inline]
-    fn ensure(&mut self, need: usize) {
-        // SAFETY: `self.end >= self.cur` is an invariant.
-        if (self.end as usize - self.cur as usize) < need {
-            self.grow(need);
-        }
-    }
-
-    #[inline]
-    fn push_byte(&mut self, b: u8) {
-        self.ensure(1);
-        // SAFETY: `ensure(1)` guarantees at least 1 writable byte at `self.cur`.
-        unsafe {
-            *self.cur = b;
-            self.cur = self.cur.add(1);
-        }
-    }
-
-    #[inline]
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        let len = bytes.len();
-        self.ensure(len);
-        // SAFETY: `ensure(len)` guarantees `len` writable bytes; `bytes` does not alias `self.out`.
-        unsafe {
-            copy_json_bytes(bytes.as_ptr(), self.cur, len);
-            self.cur = self.cur.add(len);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn push_escaped_string(&mut self, text: &str) {
-        self.flush();
-        value(self.out, text);
-        let len = self.out.len();
-        let cap = self.out.capacity();
-        unsafe {
-            let ptr = self.out.as_mut_ptr();
-            self.cur = ptr.add(len);
-            self.end = ptr.add(cap);
-        }
-    }
-
-    #[inline]
-    fn push_string(&mut self, text: &str) {
-        let bytes = text.as_bytes();
-        if crate::simd::needs_json_escape(bytes) {
-            self.push_escaped_string(text);
-        } else {
-            let len = bytes.len();
-            self.ensure(len + 2);
-            // SAFETY: `ensure(len + 2)` guarantees room for `"`, `bytes`, and `"`.
-            unsafe {
-                *self.cur = b'"';
-                crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), self.cur.add(1), len);
-                *self.cur.add(len + 1) = b'"';
-                self.cur = self.cur.add(len + 2);
-            }
-        }
-    }
-
-    #[inline]
-    fn push_u64_multi(&mut self, n: u64) {
-        self.ensure(20);
-        let mut buf = [std::mem::MaybeUninit::uninit(); 20];
-        let i = format_u64_multi(n, &mut buf);
-        let len = 20 - i;
-        // SAFETY: `ensure(20)` guarantees >= 20 >= `len` writable bytes at `self.cur`,
-        // `format_u64_multi` initialized `buf[i..20]`, and `buf` does not alias `self.out`.
-        unsafe {
-            crate::simd::copy_short_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
-            self.cur = self.cur.add(len);
-        }
-    }
+/// Zero-cost byte sink shared by [`JsonCursor`] (growable `Vec<u8>`),
+/// [`CountSink`] (exact byte sizing), and [`FixedCursor`] (direct writes into
+/// precomputed exact offsets).
+trait JsonSink {
+    fn push_byte(&mut self, b: u8);
+    fn push_bytes(&mut self, bytes: &[u8]);
+    fn push_string(&mut self, text: &str);
+    fn push_u64_multi(&mut self, n: u64);
 
     #[inline]
     fn push_u64(&mut self, n: u64) {
@@ -590,6 +493,262 @@ impl<'a> JsonCursor<'a> {
         self.push_bytes(b",\"corrected_vin\":");
         self.push_string(corrected_vin);
     }
+}
+
+/// Counting `std::io::Write` used by [`CountSink`] so escaped strings match
+/// `serde_json::to_writer` byte-for-byte.
+struct CountWriter(usize);
+
+impl std::io::Write for CountWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Byte-counting [`JsonSink`] for Pass 1 of the two-pass full JSON encoder.
+struct CountSink {
+    len: usize,
+}
+
+impl CountSink {
+    #[cold]
+    #[inline(never)]
+    fn push_escaped_string(&mut self, text: &str) {
+        let mut w = CountWriter(self.len);
+        serde_json::to_writer(&mut w, text).expect("decode fields are infallibly serializable");
+        self.len = w.0;
+    }
+}
+
+impl JsonSink for CountSink {
+    #[inline]
+    fn push_byte(&mut self, _b: u8) {
+        self.len += 1;
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.len += bytes.len();
+    }
+
+    #[inline]
+    fn push_string(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        if crate::simd::needs_json_escape(bytes) {
+            self.push_escaped_string(text);
+        } else {
+            self.len += bytes.len() + 2;
+        }
+    }
+
+    #[inline]
+    fn push_u64_multi(&mut self, n: u64) {
+        // Exact decimal width for `n >= 10`.
+        self.len += (n.ilog10() as usize) + 1;
+    }
+}
+
+/// Direct-write `std::io::Write` used by [`FixedCursor`] for escaped strings.
+struct SliceWriter {
+    cur: *mut u8,
+    #[cfg(debug_assertions)]
+    end: *mut u8,
+}
+
+impl std::io::Write for SliceWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let len = buf.len();
+        #[cfg(debug_assertions)]
+        assert!(
+            self.end as usize - self.cur as usize >= len,
+            "FixedCursor overflow"
+        );
+        // SAFETY: Pass 1 computed exact output size, so `buf` fits in the row's span.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), self.cur, len);
+            self.cur = self.cur.add(len);
+        }
+        Ok(len)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Unchecked direct-write cursor over an exact-sized disjoint span owned solely
+/// by one row during Pass 2 of the two-pass full JSON encoder.
+struct FixedCursor {
+    start: *mut u8,
+    cur: *mut u8,
+    #[cfg(debug_assertions)]
+    end: *mut u8,
+}
+
+impl FixedCursor {
+    /// # Safety
+    /// `start` must be uniquely writable for `_cap` bytes for the cursor's lifetime.
+    #[inline]
+    unsafe fn new(start: *mut u8, _cap: usize) -> Self {
+        Self {
+            start,
+            cur: start,
+            #[cfg(debug_assertions)]
+            end: start.add(_cap),
+        }
+    }
+
+    #[inline]
+    fn written(&self) -> usize {
+        // SAFETY: `self.cur` advances monotonically from `self.start`.
+        unsafe { self.cur.offset_from(self.start) as usize }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_escaped_string(&mut self, text: &str) {
+        let mut w = SliceWriter {
+            cur: self.cur,
+            #[cfg(debug_assertions)]
+            end: self.end,
+        };
+        serde_json::to_writer(&mut w, text).expect("decode fields are infallibly serializable");
+        self.cur = w.cur;
+    }
+}
+
+impl JsonSink for FixedCursor {
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        #[cfg(debug_assertions)]
+        assert!(self.cur < self.end, "FixedCursor overflow");
+        // SAFETY: Pass 1 reserved the exact row byte length.
+        unsafe {
+            *self.cur = b;
+            self.cur = self.cur.add(1);
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        #[cfg(debug_assertions)]
+        assert!(
+            self.end as usize - self.cur as usize >= len,
+            "FixedCursor overflow"
+        );
+        // SAFETY: Pass 1 reserved the exact row byte length; `bytes` does not alias `self.cur`.
+        unsafe {
+            copy_json_bytes(bytes.as_ptr(), self.cur, len);
+            self.cur = self.cur.add(len);
+        }
+    }
+
+    #[inline]
+    fn push_string(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        if crate::simd::needs_json_escape(bytes) {
+            self.push_escaped_string(text);
+        } else {
+            let len = bytes.len();
+            #[cfg(debug_assertions)]
+            assert!(
+                self.end as usize - self.cur as usize >= len + 2,
+                "FixedCursor overflow"
+            );
+            // SAFETY: Pass 1 reserved the exact row byte length.
+            unsafe {
+                *self.cur = b'"';
+                crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), self.cur.add(1), len);
+                *self.cur.add(len + 1) = b'"';
+                self.cur = self.cur.add(len + 2);
+            }
+        }
+    }
+
+    #[inline]
+    fn push_u64_multi(&mut self, n: u64) {
+        let mut buf = [std::mem::MaybeUninit::uninit(); 20];
+        let i = format_u64_multi(n, &mut buf);
+        let len = 20 - i;
+        #[cfg(debug_assertions)]
+        assert!(
+            self.end as usize - self.cur as usize >= len,
+            "FixedCursor overflow"
+        );
+        // SAFETY: Pass 1 reserved exact byte length; `format_u64_multi` initialized `buf[i..20]`.
+        unsafe {
+            crate::simd::copy_short_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
+            self.cur = self.cur.add(len);
+        }
+    }
+}
+
+/// Fast append cursor over a `Vec<u8>` that keeps `cur`/`end` in registers so
+/// consecutive JSON writes avoid reloading `len`/`cap` or calling libc `memmove`.
+struct JsonCursor<'a> {
+    out: &'a mut Vec<u8>,
+    cur: *mut u8,
+    end: *mut u8,
+}
+
+impl<'a> JsonCursor<'a> {
+    #[inline]
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        let len = out.len();
+        let cap = out.capacity();
+        // SAFETY: `ptr.add(len)` and `ptr.add(cap)` stay within `out`'s allocation.
+        let (cur, end) = unsafe {
+            let ptr = out.as_mut_ptr();
+            (ptr.add(len), ptr.add(cap))
+        };
+        Self { out, cur, end }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, additional: usize) {
+        self.flush();
+        self.out.reserve(additional);
+        let len = self.out.len();
+        let cap = self.out.capacity();
+        unsafe {
+            let ptr = self.out.as_mut_ptr();
+            self.cur = ptr.add(len);
+            self.end = ptr.add(cap);
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, need: usize) {
+        // SAFETY: `self.end >= self.cur` is an invariant.
+        if (self.end as usize - self.cur as usize) < need {
+            self.grow(need);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_escaped_string(&mut self, text: &str) {
+        self.flush();
+        value(self.out, text);
+        let len = self.out.len();
+        let cap = self.out.capacity();
+        unsafe {
+            let ptr = self.out.as_mut_ptr();
+            self.cur = ptr.add(len);
+            self.end = ptr.add(cap);
+        }
+    }
 
     #[inline]
     fn flush(&mut self) {
@@ -597,6 +756,61 @@ impl<'a> JsonCursor<'a> {
         unsafe {
             let new_len = self.cur.offset_from(self.out.as_ptr()) as usize;
             self.out.set_len(new_len);
+        }
+    }
+}
+
+impl JsonSink for JsonCursor<'_> {
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.ensure(1);
+        // SAFETY: `ensure(1)` guarantees at least 1 writable byte at `self.cur`.
+        unsafe {
+            *self.cur = b;
+            self.cur = self.cur.add(1);
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        self.ensure(len);
+        // SAFETY: `ensure(len)` guarantees `len` writable bytes; `bytes` does not alias `self.out`.
+        unsafe {
+            copy_json_bytes(bytes.as_ptr(), self.cur, len);
+            self.cur = self.cur.add(len);
+        }
+    }
+
+    #[inline]
+    fn push_string(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        if crate::simd::needs_json_escape(bytes) {
+            self.push_escaped_string(text);
+        } else {
+            let len = bytes.len();
+            self.ensure(len + 2);
+            // SAFETY: `ensure(len + 2)` guarantees room for `"`, `bytes`, and `"`.
+            unsafe {
+                *self.cur = b'"';
+                crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), self.cur.add(1), len);
+                *self.cur.add(len + 1) = b'"';
+                self.cur = self.cur.add(len + 2);
+            }
+        }
+    }
+
+    #[inline]
+    fn push_u64_multi(&mut self, n: u64) {
+        self.ensure(20);
+        let mut buf = [std::mem::MaybeUninit::uninit(); 20];
+        let i = format_u64_multi(n, &mut buf);
+        let len = 20 - i;
+        // SAFETY: `ensure(20)` guarantees >= 20 >= `len` writable bytes at `self.cur`,
+        // `format_u64_multi` initialized `buf[i..20]`, and `buf` does not alias `self.out`.
+        unsafe {
+            crate::simd::copy_short_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
+            self.cur = self.cur.add(len);
         }
     }
 }
@@ -793,8 +1007,22 @@ pub(crate) fn encode_raw_flat_into<'a>(
 /// `DecodedElement` construction and `project_into` on the common path.
 pub(crate) fn encode_raw_full_into<'a>(
     db: &'a Db,
-    mut raw: crate::RawResult<'a>,
+    raw: crate::RawResult<'a>,
     out: &mut Vec<u8>,
+    workspace: &mut crate::DecodeWorkspace<'a>,
+) {
+    if out.is_empty() {
+        let est = raw.items.len().saturating_add(70);
+        out.reserve(est * 320 + 256);
+    }
+    let mut cursor = JsonCursor::new(out);
+    encode_raw_full_into_sink(db, raw, &mut cursor, workspace);
+}
+
+fn encode_raw_full_into_sink<'a, S: JsonSink>(
+    db: &'a Db,
+    mut raw: crate::RawResult<'a>,
+    cursor: &mut S,
     workspace: &mut crate::DecodeWorkspace<'a>,
 ) {
     let defaults = raw.default_records();
@@ -805,7 +1033,6 @@ pub(crate) fn encode_raw_full_into<'a>(
     let mut dups = [(0u16, 0u16); MAX_INLINE_DUPS];
     let mut dup_len = 0usize;
     let ranks = db.output_ranks();
-    let mut placed_count = 0usize;
     let placed = raw.items.len() <= usize::from(u16::MAX)
         && raw.items.iter().enumerate().all(|(index, it)| {
             let rank = usize::try_from(it.element_id)
@@ -830,12 +1057,11 @@ pub(crate) fn encode_raw_full_into<'a>(
             ranked[word] |= 1 << bit;
             // SAFETY: word < RANK_WORDS implies rank < RANK_WORDS * 64.
             unsafe { item_at.get_unchecked_mut(usize::from(rank)) }.write(index as u16);
-            placed_count += 1;
             true
         });
     if !placed {
         let result = raw.full_with_defaults_into_workspace(defaults, Vec::new(), workspace);
-        encode_into(db, &result, out);
+        encode_into_sink(db, &result, cursor);
         return;
     }
     let (keys, full_json, mask) = match defaults {
@@ -844,10 +1070,6 @@ pub(crate) fn encode_raw_full_into<'a>(
     };
     let templates = db.json_elements();
     let items = raw.items;
-    if out.is_empty() {
-        out.reserve((placed_count + mask.count_ones() as usize) * 320 + 256);
-    }
-    let mut cursor = JsonCursor::new(out);
     cursor.write_header_cursor(
         &raw.vin,
         &raw.wmi,
@@ -861,9 +1083,9 @@ pub(crate) fn encode_raw_full_into<'a>(
     let mut first_elem = true;
     let mut next = 0usize;
     #[inline(always)]
-    fn write_item_cursor(
+    fn write_item_cursor<S: JsonSink>(
         db: &Db,
-        cursor: &mut JsonCursor<'_>,
+        cursor: &mut S,
         template: &ElementJson,
         it: &crate::decode::DecodingItem<'_>,
     ) {
@@ -949,17 +1171,12 @@ pub(crate) fn encode_raw_full_into<'a>(
                     cursor.push_byte(b',');
                 }
                 first_elem = false;
-                write_item_cursor(db, &mut cursor, template, it);
+                write_item_cursor(db, cursor, template, it);
                 if dup_len != 0 {
                     for &(dup_rank, dup_idx) in &dups[..dup_len] {
                         if u32::from(dup_rank) == rank {
                             cursor.push_byte(b',');
-                            write_item_cursor(
-                                db,
-                                &mut cursor,
-                                template,
-                                &items[usize::from(dup_idx)],
-                            );
+                            write_item_cursor(db, cursor, template, &items[usize::from(dup_idx)]);
                         }
                     }
                 }
@@ -977,9 +1194,228 @@ pub(crate) fn encode_raw_full_into<'a>(
         next += 1;
     }
     cursor.push_bytes(b"]}");
-    drop(cursor);
     workspace.put_items(items);
     workspace.put_str_bufs(raw.vin, raw.wmi, raw.descriptor);
+}
+
+/// Encode a low-locality full-JSON batch directly into one exact-sized output
+/// buffer using two passes (Pass 1 counts exact byte lengths with zero chunk
+/// buffers; Pass 2 decodes again at the same fixed clock and writes directly
+/// into precomputed disjoint offsets).
+///
+/// Returns the serialized JSON and, when `track_encoding` is `true`, its exact
+/// maximum UTF-8 width (`0` = ASCII, `1` = Latin-1, `2` = wider UTF-8).
+pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
+    db: &Db,
+    inputs: &[S],
+    years: Option<&[Option<i32>]>,
+    now_micros: i64,
+    order: Option<&[u32]>,
+    jsonl: bool,
+    track_encoding: bool,
+) -> (String, u8) {
+    use rayon::prelude::*;
+
+    let n = inputs.len();
+    if n == 0 {
+        return (if jsonl { String::new() } else { "[]".into() }, 0);
+    }
+    let current_year = crate::current_year_at(now_micros);
+    let open = usize::from(!jsonl);
+    let chunk_size = crate::DIRECT_FULL_CHUNK;
+
+    let (offsets, total_len, ordered_lens) = if let Some(ord) = order {
+        assert_eq!(ord.len(), n, "locality order length must match inputs");
+        // Pass 1: count exact byte length (+1 delimiter) in WMI-sorted order.
+        let mut row_lens = vec![0usize; n];
+        crate::install_batch_work(|| {
+            ord.par_chunks(chunk_size)
+                .zip(row_lens.par_chunks_mut(chunk_size))
+                .for_each_init(
+                    crate::DecodeWorkspace::default,
+                    |workspace, (idxs, lens)| {
+                        for (&idx_u32, len_out) in idxs.iter().zip(lens.iter_mut()) {
+                            let index = idx_u32 as usize;
+                            let raw = crate::decode_items_with_workspace(
+                                db,
+                                inputs[index].as_ref(),
+                                now_micros,
+                                current_year,
+                                crate::year_at(years, index),
+                                workspace,
+                            );
+                            let mut sink = CountSink { len: 0 };
+                            encode_raw_full_into_sink(db, raw, &mut sink, workspace);
+                            *len_out = sink.len.checked_add(1).expect("JSON row size overflow");
+                        }
+                    },
+                );
+        });
+        // Scatter into input order, proving `ord` is a bijection on `0..n` so
+        // Pass 2's direct writes cover strictly disjoint slices of `open..total_len`.
+        let mut offsets = vec![usize::MAX; n];
+        for (&idx_u32, &row_len) in ord.iter().zip(&row_lens) {
+            let index = idx_u32 as usize;
+            assert_eq!(offsets[index], usize::MAX, "input {index} has two rows");
+            offsets[index] = row_len;
+        }
+        let mut total_len = open;
+        for slot in &mut offsets {
+            let row_len = std::mem::replace(slot, total_len);
+            total_len = total_len
+                .checked_add(row_len)
+                .expect("JSON output size overflow");
+        }
+        (offsets, total_len, row_lens)
+    } else {
+        // Already sorted by locality prefix: count directly in input order.
+        let mut offsets = vec![0usize; n];
+        crate::install_batch_work(|| {
+            inputs
+                .par_chunks(chunk_size)
+                .zip(offsets.par_chunks_mut(chunk_size))
+                .enumerate()
+                .for_each_init(
+                    crate::DecodeWorkspace::default,
+                    |workspace, (chunk_idx, (chunk, lens))| {
+                        let start_index = chunk_idx * chunk_size;
+                        for (pos, (input, len_out)) in chunk.iter().zip(lens.iter_mut()).enumerate()
+                        {
+                            let index = start_index + pos;
+                            let raw = crate::decode_items_with_workspace(
+                                db,
+                                input.as_ref(),
+                                now_micros,
+                                current_year,
+                                crate::year_at(years, index),
+                                workspace,
+                            );
+                            let mut sink = CountSink { len: 0 };
+                            encode_raw_full_into_sink(db, raw, &mut sink, workspace);
+                            *len_out = sink.len.checked_add(1).expect("JSON row size overflow");
+                        }
+                    },
+                );
+        });
+        let mut total_len = open;
+        for slot in &mut offsets {
+            let row_len = std::mem::replace(slot, total_len);
+            total_len = total_len
+                .checked_add(row_len)
+                .expect("JSON output size overflow");
+        }
+        (offsets, total_len, Vec::new())
+    };
+
+    let mut out = Vec::<u8>::with_capacity(total_len);
+    if !jsonl {
+        out.spare_capacity_mut()[0].write(b'[');
+    }
+    let base = Base(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
+
+    // Pass 2: decode at the same fixed clock and write directly into `out`.
+    // Every `index` in `0..n` appears exactly once (proven above), so every
+    // row writes strictly to `[offsets[index], offsets[index] + expected_len)`
+    // inside `open..total_len`. `out.set_len(total_len)` runs only after all
+    // workers finish cleanly.
+    let max_kind = crate::install_batch_work(|| {
+        if let Some(ord) = order {
+            ord.par_chunks(chunk_size)
+                .zip(ordered_lens.par_chunks(chunk_size))
+                .map_init(
+                    crate::DecodeWorkspace::default,
+                    |workspace, (idxs, lens)| {
+                        let mut kind = 0u8;
+                        for (&idx_u32, &expected_len) in idxs.iter().zip(lens.iter()) {
+                            let index = idx_u32 as usize;
+                            let start = offsets[index];
+                            let ptr = base.at(start);
+                            let raw = crate::decode_items_with_workspace(
+                                db,
+                                inputs[index].as_ref(),
+                                now_micros,
+                                current_year,
+                                crate::year_at(years, index),
+                                workspace,
+                            );
+                            // SAFETY: disjoint ownership proven by bijection check above.
+                            let mut cursor = unsafe { FixedCursor::new(ptr, expected_len) };
+                            encode_raw_full_into_sink(db, raw, &mut cursor, workspace);
+                            let end_byte = match (jsonl, index + 1 == n) {
+                                (true, _) => b'\n',
+                                (false, false) => b',',
+                                (false, true) => b']',
+                            };
+                            cursor.push_byte(end_byte);
+                            debug_assert_eq!(cursor.written(), expected_len);
+                            if track_encoding && kind < 2 {
+                                // SAFETY: `cursor` just initialized `[ptr..ptr + expected_len)`.
+                                let written =
+                                    unsafe { std::slice::from_raw_parts(ptr, expected_len) };
+                                kind = kind.max(classify_utf8(written));
+                            }
+                        }
+                        kind
+                    },
+                )
+                .reduce(|| 0, u8::max)
+        } else {
+            inputs
+                .par_chunks(chunk_size)
+                .enumerate()
+                .map_init(
+                    crate::DecodeWorkspace::default,
+                    |workspace, (chunk_idx, chunk)| {
+                        let start_index = chunk_idx * chunk_size;
+                        let mut kind = 0u8;
+                        for (pos, input) in chunk.iter().enumerate() {
+                            let index = start_index + pos;
+                            let start = offsets[index];
+                            let end = if index + 1 == n {
+                                total_len
+                            } else {
+                                offsets[index + 1]
+                            };
+                            let expected_len = end - start;
+                            let ptr = base.at(start);
+                            let raw = crate::decode_items_with_workspace(
+                                db,
+                                input.as_ref(),
+                                now_micros,
+                                current_year,
+                                crate::year_at(years, index),
+                                workspace,
+                            );
+                            // SAFETY: `0..n` partitions `open..total_len` with zero overlap.
+                            let mut cursor = unsafe { FixedCursor::new(ptr, expected_len) };
+                            encode_raw_full_into_sink(db, raw, &mut cursor, workspace);
+                            let end_byte = match (jsonl, index + 1 == n) {
+                                (true, _) => b'\n',
+                                (false, false) => b',',
+                                (false, true) => b']',
+                            };
+                            cursor.push_byte(end_byte);
+                            debug_assert_eq!(cursor.written(), expected_len);
+                            if track_encoding && kind < 2 {
+                                // SAFETY: `cursor` just initialized `[ptr..ptr + expected_len)`.
+                                let written =
+                                    unsafe { std::slice::from_raw_parts(ptr, expected_len) };
+                                kind = kind.max(classify_utf8(written));
+                            }
+                        }
+                        kind
+                    },
+                )
+                .reduce(|| 0, u8::max)
+        }
+    });
+
+    // SAFETY: every byte in `0..total_len` was initialized above.
+    unsafe { out.set_len(total_len) };
+    debug_assert!(std::str::from_utf8(&out).is_ok());
+    // SAFETY: every row and framing byte is valid UTF-8.
+    let text = unsafe { String::from_utf8_unchecked(out) };
+    (text, max_kind)
 }
 
 /// [`encode_into`] a new string.
@@ -1791,6 +2227,15 @@ impl BatchRows {
     }
 }
 
+/// Wrap `text` in [`JsonEncoding`] using its precomputed maximum UTF-8 width.
+pub(crate) fn into_json_encoding(text: String, kind: u8) -> JsonEncoding {
+    match kind {
+        0 => JsonEncoding::Ascii(text),
+        1 => JsonEncoding::Latin1(utf8_to_latin1_parallel(&text)),
+        _ => JsonEncoding::Utf8(text),
+    }
+}
+
 /// [`join`] paired with its [`JsonEncoding`] for Python, avoiding an extra pass
 /// over the joined output buffer when pure ASCII.
 pub(crate) fn join_for_python(batches: Vec<BatchRows>, lines: bool) -> JsonEncoding {
@@ -1807,11 +2252,7 @@ pub(crate) fn join_for_python(batches: Vec<BatchRows>, lines: bool) -> JsonEncod
         })
     };
     let text = join(batches, lines);
-    match kind {
-        0 => JsonEncoding::Ascii(text),
-        1 => JsonEncoding::Latin1(utf8_to_latin1_parallel(&text)),
-        _ => JsonEncoding::Utf8(text),
-    }
+    into_json_encoding(text, kind)
 }
 
 /// The start of an output buffer the decoder pool writes rows into.
@@ -1830,7 +2271,7 @@ impl Base {
     }
 }
 
-/// Copy `len` non-overlapping bytes from `src` to `dst`, keeping 33..=128 byte
+/// Copy `len` non-overlapping bytes from `src` to `dst`, keeping 33..=512 byte
 /// JSON template/literal copies inline instead of falling back to libc `memmove`.
 ///
 /// # Safety
@@ -1851,25 +2292,29 @@ unsafe fn copy_json_bytes(src: *const u8, dst: *mut u8, len: usize) {
         std::ptr::write_unaligned(dst.add(16).cast::<u128>(), b);
         std::ptr::write_unaligned(dst.add(len - 32).cast::<u128>(), c);
         std::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), d);
-    } else if len <= 128 {
-        // Unrolled 64-byte head + overlapping 64-byte tail.
-        let a = std::ptr::read_unaligned(src.cast::<u128>());
-        let b = std::ptr::read_unaligned(src.add(16).cast::<u128>());
-        let c = std::ptr::read_unaligned(src.add(32).cast::<u128>());
-        let d = std::ptr::read_unaligned(src.add(48).cast::<u128>());
-        std::ptr::write_unaligned(dst.cast::<u128>(), a);
-        std::ptr::write_unaligned(dst.add(16).cast::<u128>(), b);
-        std::ptr::write_unaligned(dst.add(32).cast::<u128>(), c);
-        std::ptr::write_unaligned(dst.add(48).cast::<u128>(), d);
-
-        let e = std::ptr::read_unaligned(src.add(len - 64).cast::<u128>());
-        let f = std::ptr::read_unaligned(src.add(len - 48).cast::<u128>());
-        let g = std::ptr::read_unaligned(src.add(len - 32).cast::<u128>());
-        let h = std::ptr::read_unaligned(src.add(len - 16).cast::<u128>());
-        std::ptr::write_unaligned(dst.add(len - 64).cast::<u128>(), e);
-        std::ptr::write_unaligned(dst.add(len - 48).cast::<u128>(), f);
-        std::ptr::write_unaligned(dst.add(len - 32).cast::<u128>(), g);
-        std::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), h);
+    } else if len <= 512 {
+        // 64-byte unrolled loop + overlapping 64-byte tail.
+        let mut off = 0usize;
+        let body = len - 64;
+        while off < body {
+            let a = std::ptr::read_unaligned(src.add(off).cast::<u128>());
+            let b = std::ptr::read_unaligned(src.add(off + 16).cast::<u128>());
+            let c = std::ptr::read_unaligned(src.add(off + 32).cast::<u128>());
+            let d = std::ptr::read_unaligned(src.add(off + 48).cast::<u128>());
+            std::ptr::write_unaligned(dst.add(off).cast::<u128>(), a);
+            std::ptr::write_unaligned(dst.add(off + 16).cast::<u128>(), b);
+            std::ptr::write_unaligned(dst.add(off + 32).cast::<u128>(), c);
+            std::ptr::write_unaligned(dst.add(off + 48).cast::<u128>(), d);
+            off += 64;
+        }
+        let e = std::ptr::read_unaligned(src.add(body).cast::<u128>());
+        let f = std::ptr::read_unaligned(src.add(body + 16).cast::<u128>());
+        let g = std::ptr::read_unaligned(src.add(body + 32).cast::<u128>());
+        let h = std::ptr::read_unaligned(src.add(body + 48).cast::<u128>());
+        std::ptr::write_unaligned(dst.add(body).cast::<u128>(), e);
+        std::ptr::write_unaligned(dst.add(body + 16).cast::<u128>(), f);
+        std::ptr::write_unaligned(dst.add(body + 32).cast::<u128>(), g);
+        std::ptr::write_unaligned(dst.add(body + 48).cast::<u128>(), h);
     } else {
         std::ptr::copy_nonoverlapping(src, dst, len);
     }
@@ -2317,12 +2762,12 @@ mod tests {
 
     #[test]
     fn copy_json_bytes_preserves_bytes_and_canaries() {
-        let src: Vec<u8> = (0..256usize)
+        let src: Vec<u8> = (0..640usize)
             .map(|i| (i as u8).wrapping_mul(37).wrapping_add(13))
             .collect();
-        for len in 0..=256 {
+        for len in 0..=640 {
             let mut dst = vec![0xCCu8; len + 16];
-            // SAFETY: `src` has 256 >= `len` bytes; `dst[8..8 + len]` is writable
+            // SAFETY: `src` has 640 >= `len` bytes; `dst[8..8 + len]` is writable
             // and disjoint from `src`.
             unsafe {
                 copy_json_bytes(src.as_ptr(), dst.as_mut_ptr().add(8), len);
@@ -2331,6 +2776,234 @@ mod tests {
             assert_eq!(&dst[8..8 + len], &src[..len], "len={len} body");
             assert!(dst[8 + len..].iter().all(|&b| b == 0xCC), "len={len} tail");
         }
+    }
+
+    #[test]
+    fn count_sink_and_fixed_cursor_match_json_cursor_boundaries() {
+        let u64_cases = [
+            0u64,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            999,
+            1_000,
+            9_999,
+            10_000,
+            999_999_999,
+            1_000_000_000,
+            9_999_999_999_999_999,
+            10_000_000_000_000_000,
+            999_999_999_999_999_999,
+            1_000_000_000_000_000_000,
+            10_000_000_000_000_000_000,
+            u64::MAX,
+        ];
+        for n in u64_cases {
+            let mut expected = Vec::new();
+            JsonCursor::new(&mut expected).push_u64(n);
+            let mut count = CountSink { len: 0 };
+            count.push_u64(n);
+            assert_eq!(count.len, expected.len(), "count u64({n})");
+            let mut fixed_buf = vec![0u8; count.len];
+            // SAFETY: `fixed_buf` has exact length `count.len`.
+            let mut fixed = unsafe { FixedCursor::new(fixed_buf.as_mut_ptr(), count.len) };
+            fixed.push_u64(n);
+            assert_eq!(fixed.written(), count.len);
+            assert_eq!(fixed_buf, expected, "fixed u64({n})");
+        }
+        let str_cases = [
+            "",
+            "1HGCM82633A004352",
+            "\"\\\0\x01\x08\x0c\n\r\t\x1f",
+            "éÜ½",
+            "日本語\u{2028}\u{1f600}",
+            "mixed \"quote\" \\slash\\ \t\n é 😀",
+        ];
+        for s in str_cases {
+            let mut expected = Vec::new();
+            JsonCursor::new(&mut expected).push_string(s);
+            let mut count = CountSink { len: 0 };
+            count.push_string(s);
+            assert_eq!(count.len, expected.len(), "count str({s:?})");
+            let mut fixed_buf = vec![0u8; count.len];
+            // SAFETY: `fixed_buf` has exact length `count.len`.
+            let mut fixed = unsafe { FixedCursor::new(fixed_buf.as_mut_ptr(), count.len) };
+            fixed.push_string(s);
+            assert_eq!(fixed.written(), count.len);
+            assert_eq!(fixed_buf, expected, "fixed str({s:?})");
+        }
+    }
+
+    #[test]
+    fn encode_batch_full_two_pass_matches_single_pass_join() {
+        let Some(db) = Db::try_embedded() else {
+            eprintln!("skip: artifact not built");
+            return;
+        };
+        let now = 1_767_139_200_000_000;
+        let cy = crate::current_year_at(now);
+
+        let single_pass = |inputs: &[String],
+                           years: Option<&[Option<i32>]>,
+                           order: Option<&[u32]>,
+                           jsonl: bool|
+         -> (String, u8) {
+            let rows: Vec<(usize, Vec<u8>)> = crate::batch_at(db, inputs, years, now, |i, r| {
+                let mut buf = Vec::new();
+                let mut ws = crate::DecodeWorkspace::default();
+                encode_raw_full_into(db, r, &mut buf, &mut ws);
+                (i, buf)
+            });
+            let _ = (cy, order);
+            let batch = BatchRows::from_whole(rows);
+            let text = join(vec![batch], jsonl);
+            let kind = classify_utf8(text.as_bytes());
+            (text, kind)
+        };
+
+        // Empty batch.
+        for jsonl in [false, true] {
+            let empty: [String; 0] = [];
+            let (got, kind) = encode_batch_full_two_pass(db, &empty, None, now, None, jsonl, true);
+            assert_eq!(got, if jsonl { "" } else { "[]" });
+            assert_eq!(kind, 0);
+        }
+
+        // Single VINs: valid ASCII, invalid ASCII, Latin-1, wider UTF-8.
+        for vin in ["1HGCM82633A004352", "", "1HGCM82633A00435é", "日本語\"\\\n"] {
+            let inputs = vec![vin.to_string()];
+            for years in [None, Some(&[Some(2003)][..])] {
+                for jsonl in [false, true] {
+                    let (want, want_kind) = single_pass(&inputs, years, None, jsonl);
+                    let (got, got_kind) =
+                        encode_batch_full_two_pass(db, &inputs, years, now, None, jsonl, true);
+                    assert_eq!(got, want, "single vin={vin:?} jsonl={jsonl}");
+                    assert_eq!(got_kind, want_kind, "single kind vin={vin:?} jsonl={jsonl}");
+                }
+            }
+        }
+
+        // Mixed valid, invalid, unicode, escaped, repeating (high-locality) and diverse (low-locality) batches.
+        let mut mixed: Vec<String> = [
+            "ZZZCM82633A004352",
+            "1HGCM82633A004352",
+            "é\"\\\n",
+            "5UXWX7C5XBA123456",
+            "1HGCM82633A004352",
+            "",
+            "1FTFW1ET5DFC10312",
+            "日本語\t\r\n",
+            "JH4KA8260MC000000",
+            "SCFAAAAA7BA111111",
+            "SAL00000000000000",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        mixed.extend(db.cover().into_iter().take(64));
+
+        // Partial years slice intentionally shorter than `mixed.len()`.
+        let partial_years: Vec<Option<i32>> = (0..mixed.len() / 2)
+            .map(|i| (i % 3 == 0).then_some(1990 + (i as i32 % 35)))
+            .collect();
+        let sorted_mixed = {
+            let mut v = mixed.clone();
+            v.sort_by_key(|s| crate::locality_key(s));
+            v
+        };
+        let high_locality: Vec<String> = (0..40)
+            .map(|i| {
+                if i % 2 == 0 {
+                    "1HGCM82633A004352".to_string()
+                } else {
+                    "1FTFW1ET5DFC10312".to_string()
+                }
+            })
+            .collect();
+
+        for (label, inputs) in [
+            ("mixed", &mixed),
+            ("sorted_mixed", &sorted_mixed),
+            ("high_locality", &high_locality),
+        ] {
+            let order = crate::locality_order(inputs);
+            for years in [None, Some(partial_years.as_slice())] {
+                for jsonl in [false, true] {
+                    let (want, want_kind) = single_pass(inputs, years, order.as_deref(), jsonl);
+                    let (got, got_kind) = encode_batch_full_two_pass(
+                        db,
+                        inputs,
+                        years,
+                        now,
+                        order.as_deref(),
+                        jsonl,
+                        true,
+                    );
+                    assert_eq!(got, want, "label={label} jsonl={jsonl}");
+                    assert_eq!(got_kind, want_kind, "kind label={label} jsonl={jsonl}");
+                    let (got_no_kind, no_kind) = encode_batch_full_two_pass(
+                        db,
+                        inputs,
+                        years,
+                        now,
+                        order.as_deref(),
+                        jsonl,
+                        false,
+                    );
+                    assert_eq!(got_no_kind, want, "no_kind label={label} jsonl={jsonl}");
+                    assert_eq!(no_kind, 0);
+                }
+            }
+        }
+
+        // Also verify `encoding` classification matches single-pass output across
+        // ASCII, Latin-1, and wider UTF-8 databases.
+        let ascii_only = vec![
+            "1HGCM82633A004352".to_string(),
+            "SAL00000000000000".to_string(),
+        ];
+        let (got_ascii, k_ascii) =
+            encode_batch_full_two_pass(db, &ascii_only, None, now, None, false, true);
+        let (want_ascii, want_k_ascii) = single_pass(&ascii_only, None, None, false);
+        assert_eq!(got_ascii, want_ascii);
+        assert_eq!(k_ascii, want_k_ascii);
+
+        let latin1_in = vec!["1HGCM82633A00435é".to_string()];
+        let (got_latin1, k_latin1) =
+            encode_batch_full_two_pass(db, &latin1_in, None, now, None, false, true);
+        let (want_latin1, want_k_latin1) = single_pass(&latin1_in, None, None, false);
+        assert_eq!(got_latin1, want_latin1);
+        assert_eq!(k_latin1, want_k_latin1);
+
+        let utf8_in = vec!["1HGCM82633A00435😀".to_string()];
+        let (got_utf8, k_utf8) =
+            encode_batch_full_two_pass(db, &utf8_in, None, now, None, false, true);
+        let (want_utf8, want_k_utf8) = single_pass(&utf8_in, None, None, false);
+        assert_eq!(got_utf8, want_utf8);
+        assert_eq!(k_utf8, want_k_utf8);
+
+        // Verify `classify_utf8` tracking in Pass 2 directly reports `1` (Latin-1)
+        // and `2` (wider UTF-8) when non-ASCII bytes are emitted (e.g. from archive text).
+        let latin1_text = "é";
+        assert_eq!(classify_utf8(latin1_text.as_bytes()), 1);
+        let utf8_text = "日本語";
+        assert_eq!(classify_utf8(utf8_text.as_bytes()), 2);
+        // Exercise `into_json_encoding` across all three widths.
+        assert!(matches!(
+            into_json_encoding("[]".into(), 0),
+            JsonEncoding::Ascii(_)
+        ));
+        assert!(matches!(
+            into_json_encoding("[\"é\"]".into(), 1),
+            JsonEncoding::Latin1(_)
+        ));
+        assert!(matches!(
+            into_json_encoding("[\"日本語\"]".into(), 2),
+            JsonEncoding::Utf8(_)
+        ));
     }
 
     #[test]

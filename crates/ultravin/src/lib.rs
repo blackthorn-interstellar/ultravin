@@ -1032,6 +1032,24 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> String {
+        if full && inputs.len() >= STREAM_MIN_ROWS {
+            let order = install_batch_work(|| locality_order(inputs));
+            if low_prefix_locality_ordered(inputs, order.as_deref()) {
+                return json::encode_batch_full_two_pass(
+                    self,
+                    inputs,
+                    years,
+                    now_micros,
+                    order.as_deref(),
+                    jsonl,
+                    false,
+                )
+                .0;
+            }
+            let batches =
+                self.batch_json_rows_with_order_at(inputs, years, now_micros, full, jsonl, order);
+            return json::join(batches, jsonl);
+        }
         let batches = self.batch_json_rows_at(inputs, years, now_micros, full, jsonl);
         json::join(batches, jsonl)
     }
@@ -1047,6 +1065,24 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> JsonEncoding {
+        if full && inputs.len() >= STREAM_MIN_ROWS {
+            let order = install_batch_work(|| locality_order(inputs));
+            if low_prefix_locality_ordered(inputs, order.as_deref()) {
+                let (text, kind) = json::encode_batch_full_two_pass(
+                    self,
+                    inputs,
+                    years,
+                    now_micros,
+                    order.as_deref(),
+                    jsonl,
+                    true,
+                );
+                return json::into_json_encoding(text, kind);
+            }
+            let batches =
+                self.batch_json_rows_with_order_at(inputs, years, now_micros, full, jsonl, order);
+            return json::join_for_python(batches, jsonl);
+        }
         let batches = self.batch_json_rows_at(inputs, years, now_micros, full, jsonl);
         json::join_for_python(batches, jsonl)
     }
@@ -1059,13 +1095,6 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> Vec<json::BatchRows> {
-        let encode = |result: &DecodeResult<'_>, out: &mut Vec<u8>| {
-            if full {
-                json::encode_into(self, result, out);
-            } else {
-                json::encode_flat_into(self, result, out);
-            }
-        };
         let min_rows = if full {
             STREAM_MIN_ROWS
         } else {
@@ -1085,6 +1114,25 @@ impl Db {
             return vec![json::BatchRows::from_whole(rows)];
         }
         let order = install_batch_work(|| locality_order(inputs));
+        self.batch_json_rows_with_order_at(inputs, years, now_micros, full, jsonl, order)
+    }
+
+    fn batch_json_rows_with_order_at<S: AsRef<str> + Sync>(
+        &self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        full: bool,
+        jsonl: bool,
+        order: Option<Vec<u32>>,
+    ) -> Vec<json::BatchRows> {
+        let encode = |result: &DecodeResult<'_>, out: &mut Vec<u8>| {
+            if full {
+                json::encode_into(self, result, out);
+            } else {
+                json::encode_flat_into(self, result, out);
+            }
+        };
         if low_prefix_locality_ordered(inputs, order.as_deref()) {
             use rayon::prelude::*;
             let current_year = current_year_at(now_micros);
@@ -1094,7 +1142,7 @@ impl Db {
             } else {
                 DIRECT_FLAT_CHUNK
             };
-            let est_row_bytes = if full { 26_112 } else { 3_584 };
+            let est_row_bytes = if full { 22_528 } else { 3_584 };
             if order.is_none() {
                 let delim = if jsonl { b'\n' } else { b',' };
                 return install_batch_work(|| {
