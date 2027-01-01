@@ -711,48 +711,6 @@ impl Db {
         })
     }
 
-    /// [`Self::batch_stream_at`] reusing a caller-owned result table and precomputed
-    /// locality ordering across chunks.
-    #[cfg(feature = "parquet")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn batch_stream_with_table_ordered_at<'db, S, T, C, F>(
-        &'db self,
-        inputs: &[S],
-        order: Option<&[u32]>,
-        years: Option<&[Option<i32>]>,
-        now_micros: i64,
-        table: &result_cache::Table<'db>,
-        convert: C,
-        mut consume: F,
-    ) -> Result<(), NativeStreamError>
-    where
-        S: AsRef<str> + Sync,
-        T: Send,
-        C: Fn(&mut NativeBatch<'_, 'db>) -> T + Sync,
-        F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T),
-    {
-        let already_sorted = order.is_none();
-        match self.stream_with_table_at_try(
-            inputs,
-            order,
-            already_sorted,
-            true,
-            native_stream::Years::each(years),
-            now_micros,
-            native_auto::batch_config(inputs.len()),
-            table,
-            convert,
-            |batch, output| {
-                consume(batch, output);
-                Ok::<(), std::convert::Infallible>(())
-            },
-        ) {
-            Ok(()) => Ok(()),
-            Err(native_stream::StreamConsumerError::Stream(err)) => Err(err),
-            Err(native_stream::StreamConsumerError::Consumer(never)) => match never {},
-        }
-    }
-
     /// [`Self::batch_stream_at`] with a precomputed locality ordering.
     fn batch_stream_ordered_at<'db, S, T, C, F>(
         &'db self,
@@ -1136,7 +1094,7 @@ impl Db {
             } else {
                 DIRECT_FLAT_CHUNK
             };
-            let est_row_bytes = if full { 24_576 } else { 2560 };
+            let est_row_bytes = if full { 26_112 } else { 3_584 };
             if order.is_none() {
                 let delim = if jsonl { b'\n' } else { b',' };
                 return install_batch_work(|| {
@@ -2194,6 +2152,129 @@ fn decode_id_cached_miss<'a>(
     }
     *slot = Some(result);
     (id, true)
+}
+
+/// Compact-mode cached decode without constructing [`DecodeResult`] or running
+/// `project_into`: hits return `(id, None)` immediately; misses decode a
+/// [`RawResult`], publish `(key, id)` when clean, and return `(id, Some(raw))`.
+#[cfg(feature = "parquet")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn decode_id_raw_cached<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+) -> (u64, Option<RawResult<'a>>) {
+    if workspace.results.wants_probe(table) {
+        if input.len() == 17 {
+            match workspace.results.probe_id(table, db, input, caller_year) {
+                result_cache::ProbeId::Hit(id) => return (id, None),
+                result_cache::ProbeId::Miss(index, key) => {
+                    return decode_id_raw_cached_miss(
+                        db,
+                        input,
+                        now_micros,
+                        current_year,
+                        caller_year,
+                        table,
+                        workspace,
+                        Some((index, key)),
+                    );
+                }
+                result_cache::ProbeId::Skip => {}
+            }
+        }
+        return decode_id_raw_cached_dirty_or_skip(
+            db,
+            input,
+            now_micros,
+            current_year,
+            caller_year,
+            table,
+            workspace,
+        );
+    }
+    decode_id_raw_cached_miss(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        table,
+        workspace,
+        None,
+    )
+}
+
+#[cfg(feature = "parquet")]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_id_raw_cached_dirty_or_skip<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+) -> (u64, Option<RawResult<'a>>) {
+    let sanitized = sanitize_into(input, std::mem::take(&mut workspace.vin_buf));
+    let mut miss = None;
+    if sanitized != input {
+        match workspace
+            .results
+            .probe_id(table, db, &sanitized, caller_year)
+        {
+            result_cache::ProbeId::Hit(id) => {
+                workspace.vin_buf = sanitized;
+                return (id, None);
+            }
+            result_cache::ProbeId::Miss(index, key) => miss = Some((index, key)),
+            result_cache::ProbeId::Skip => {}
+        }
+    }
+    workspace.vin_buf = sanitized;
+    decode_id_raw_cached_miss(
+        db,
+        input,
+        now_micros,
+        current_year,
+        caller_year,
+        table,
+        workspace,
+        miss,
+    )
+}
+
+#[cfg(feature = "parquet")]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_id_raw_cached_miss<'a>(
+    db: &'a Db,
+    input: &str,
+    now_micros: i64,
+    current_year: i32,
+    caller_year: Option<i32>,
+    table: &result_cache::Table<'a>,
+    workspace: &mut DecodeWorkspace<'a>,
+    miss: Option<(usize, result_cache::Key)>,
+) -> (u64, Option<RawResult<'a>>) {
+    let raw =
+        decode_items_with_workspace(db, input, now_micros, current_year, caller_year, workspace);
+    let id = workspace.results.new_id();
+    if let Some((index, key)) = miss {
+        if raw.error_codes == [0] && raw.corrected_vin.is_empty() {
+            debug_assert!(raw.check_digit_valid);
+            workspace.results.store_id_eligible(table, index, key, id);
+        }
+    }
+    (id, Some(raw))
 }
 
 pub(crate) fn empty_result<'a>() -> DecodeResult<'a> {

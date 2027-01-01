@@ -53,7 +53,6 @@ use crate::arrow_io::{
 use crate::db::Db;
 use crate::ids::{resolve_columns, ColumnSpec, IdMeta};
 use crate::predictor::BatchFormat;
-use crate::NativeBatch;
 
 /// The dataset door reports failures through the arrow layer's error type, so a
 /// column mistake reads the same whether it came off disk or out of a stream.
@@ -1727,35 +1726,6 @@ impl Vehicles<'_> {
             .push(rows);
     }
 
-    /// Gather a batch's fresh rows, and return a batch of them once there
-    /// are enough.
-    fn gather(
-        &self,
-        batch: &NativeBatch<'_, '_>,
-        years: Option<&[Option<i32>]>,
-    ) -> Option<RecordBatch> {
-        if !batch.fresh().contains(&true) {
-            return None;
-        }
-        let mut rows = self.take();
-        let rows_iter = batch
-            .input_indices()
-            .zip(batch.result_ids())
-            .zip(batch.fresh())
-            .enumerate();
-        for (local, ((index, &id), &fresh)) in rows_iter {
-            if fresh {
-                rows.ids.push(id);
-                rows.years.extend(years.map(|years| years[index]));
-                self.projection
-                    .push(&mut rows.columns, batch.result_at(local));
-            }
-        }
-        let full = (rows.ids.len() >= VEHICLE_BATCH_ROWS).then(|| self.finish(&mut rows));
-        self.put(rows);
-        full
-    }
-
     /// The rows gathered in `rows` as a batch, leaving it empty.
     fn finish(&self, rows: &mut VehicleRows) -> RecordBatch {
         let mut columns: Vec<ArrayRef> =
@@ -2014,28 +1984,82 @@ fn compact_chunks(
             feeds.vins.send(Ok(batch)).map_err(|_| stopped())?;
             continue;
         }
-        let mut ids = vec![0u64; inputs.len()];
-        let mut sent = true;
-        let convert = |batch: &mut NativeBatch<'_, 'static>| vehicles.gather(batch, years);
-        db.batch_stream_with_table_ordered_at(
-            &inputs,
-            order.as_deref(),
-            years,
-            now_micros,
-            &table,
-            convert,
-            |batch, gathered| {
-                for (index, &id) in batch.input_indices().zip(batch.result_ids()) {
-                    ids[index] = id;
-                }
-                if let Some(gathered) = gathered {
-                    sent &= feeds.vehicles.send(Ok(gathered)).is_ok();
-                }
-            },
-        )
-        .map_err(|e| ParquetError::Io(e.to_string()))?;
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        #[derive(Clone, Copy)]
+        struct IdWriter(*mut u64);
+        // SAFETY: `order` (or `0..inputs.len()`) visits each disjoint index once.
+        unsafe impl Send for IdWriter {}
+        unsafe impl Sync for IdWriter {}
+        impl IdWriter {
+            #[inline]
+            unsafe fn write(self, index: usize, id: u64) {
+                unsafe { self.0.add(index).write(id) };
+            }
+        }
+
+        let total = inputs.len();
+        debug_assert!(order.as_deref().is_none_or(|o| o.len() == total));
+        let mut ids = vec![0u64; total];
+        let ids_writer = IdWriter(ids.as_mut_ptr());
+        let order_ref = order.as_deref();
+        let current_year = crate::current_year_at(now_micros);
+        let failed = AtomicBool::new(false);
+        let chunk_count = total.div_ceil(VEHICLE_BATCH_ROWS);
+        crate::install_batch_work(|| {
+            (0..chunk_count).into_par_iter().for_each_init(
+                crate::DecodeWorkspace::default,
+                |workspace, chunk_idx| {
+                    if failed.load(Relaxed) {
+                        return;
+                    }
+                    let start = chunk_idx * VEHICLE_BATCH_ROWS;
+                    let end = (start + VEHICLE_BATCH_ROWS).min(total);
+                    let mut rows: Option<VehicleRows> = None;
+                    for pos in start..end {
+                        let index = match order_ref {
+                            Some(order) => order[pos] as usize,
+                            None => pos,
+                        };
+                        let caller_year = crate::year_at(years, index);
+                        let (id, raw) = crate::decode_id_raw_cached(
+                            db,
+                            inputs[index],
+                            now_micros,
+                            current_year,
+                            caller_year,
+                            &table,
+                            workspace,
+                        );
+                        // SAFETY: each `index` in `0..total` is visited once across chunks.
+                        unsafe { ids_writer.write(index, id) };
+                        if let Some(raw) = raw {
+                            let r = rows.get_or_insert_with(|| vehicles.take());
+                            r.ids.push(id);
+                            if vehicles.has_year {
+                                r.years.push(caller_year);
+                            }
+                            vehicles
+                                .projection
+                                .push_raw(db, &mut r.columns, raw, workspace);
+                            if r.ids.len() >= VEHICLE_BATCH_ROWS {
+                                let batch = vehicles.finish(r);
+                                if feeds.vehicles.send(Ok(batch)).is_err() {
+                                    failed.store(true, Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(r) = rows {
+                        vehicles.put(r);
+                    }
+                },
+            );
+        });
         drop(inputs);
-        if !sent {
+        if failed.load(Relaxed) {
             return Err(stopped());
         }
         let batch = RecordBatch::try_new(

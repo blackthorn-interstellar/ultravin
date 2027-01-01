@@ -713,6 +713,13 @@ impl<'a> Worker<'a> {
             return;
         }
         debug_assert!(result.check_digit_valid);
+        self.store_id_eligible(table, index, key, id);
+    }
+
+    /// Publish `(key, id)` for a clean decode whose eligibility the caller has
+    /// already verified (`error_codes == [0]`, `corrected_vin.is_empty()`,
+    /// `check_digit_valid`).
+    pub(crate) fn store_id_eligible(&mut self, table: &Table<'a>, index: usize, key: Key, id: u64) {
         let local_slot = key.index(LOCAL_ID_ENTRIES - 1);
         let local_ids = self.local_ids.get_or_insert_with(|| {
             vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]

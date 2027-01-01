@@ -29,27 +29,53 @@ const DECIMAL_PAIRS: &[u8; 200] = b"\
 6061626364656667686970717273747576777879\
 8081828384858687888990919293949596979899";
 
-#[inline(never)]
-fn write_u64_multi(out: &mut Vec<u8>, mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
+/// Format `n >= 10` as ASCII decimal into the tail of `buf`, returning the
+/// starting index (`0..=18`).
+#[inline]
+fn format_u64_multi(mut n: u64, buf: &mut [std::mem::MaybeUninit<u8>; 20]) -> usize {
+    let mut i = 20usize;
     while n >= 100 {
         let d = ((n % 100) as usize) * 2;
         i -= 2;
-        buf[i] = DECIMAL_PAIRS[d];
-        buf[i + 1] = DECIMAL_PAIRS[d + 1];
+        // SAFETY: `d + 1 < 200`; `n` starts as a `u64` (<= 20 decimal digits), so
+        // this runs at most 9 times and `i` stays in `2..=18`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                DECIMAL_PAIRS.as_ptr().add(d),
+                buf.as_mut_ptr().add(i).cast(),
+                2,
+            );
+        }
         n /= 100;
     }
     if n >= 10 {
         let d = (n as usize) * 2;
         i -= 2;
-        buf[i] = DECIMAL_PAIRS[d];
-        buf[i + 1] = DECIMAL_PAIRS[d + 1];
+        // SAFETY: `d + 1 < 200` and `i >= 2`, so `i` stays in `0..=18`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                DECIMAL_PAIRS.as_ptr().add(d),
+                buf.as_mut_ptr().add(i).cast(),
+                2,
+            );
+        }
     } else {
         i -= 1;
-        buf[i] = b'0' + n as u8;
+        // SAFETY: `i >= 2`, so `i - 1 >= 1`.
+        unsafe {
+            buf.get_unchecked_mut(i).write(b'0' + n as u8);
+        }
     }
-    out.extend_from_slice(&buf[i..]);
+    i
+}
+
+#[inline]
+fn write_u64_multi(out: &mut Vec<u8>, n: u64) {
+    let mut buf = [std::mem::MaybeUninit::uninit(); 20];
+    let i = format_u64_multi(n, &mut buf);
+    // SAFETY: `format_u64_multi` initialized `buf[i..20]` with valid ASCII digits.
+    let digits = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(i).cast::<u8>(), 20 - i) };
+    out.extend_from_slice(digits);
 }
 
 #[inline]
@@ -468,27 +494,18 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    #[inline(never)]
-    fn push_u64_multi(&mut self, mut n: u64) {
-        let mut buf = [0u8; 20];
-        let mut i = buf.len();
-        while n >= 100 {
-            let d = ((n % 100) as usize) * 2;
-            i -= 2;
-            buf[i] = DECIMAL_PAIRS[d];
-            buf[i + 1] = DECIMAL_PAIRS[d + 1];
-            n /= 100;
+    #[inline]
+    fn push_u64_multi(&mut self, n: u64) {
+        self.ensure(20);
+        let mut buf = [std::mem::MaybeUninit::uninit(); 20];
+        let i = format_u64_multi(n, &mut buf);
+        let len = 20 - i;
+        // SAFETY: `ensure(20)` guarantees >= 20 >= `len` writable bytes at `self.cur`,
+        // `format_u64_multi` initialized `buf[i..20]`, and `buf` does not alias `self.out`.
+        unsafe {
+            crate::simd::copy_short_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
+            self.cur = self.cur.add(len);
         }
-        if n >= 10 {
-            let d = (n as usize) * 2;
-            i -= 2;
-            buf[i] = DECIMAL_PAIRS[d];
-            buf[i + 1] = DECIMAL_PAIRS[d + 1];
-        } else {
-            i -= 1;
-            buf[i] = b'0' + n as u8;
-        }
-        self.push_bytes(&buf[i..]);
     }
 
     #[inline]
@@ -651,7 +668,9 @@ pub(crate) fn encode_raw_flat_into<'a>(
     };
     let templates = db.json_elements();
     let mut items = raw.items;
-    out.reserve((placed_count + mask.count_ones() as usize) * 56 + 256);
+    if out.is_empty() {
+        out.reserve((placed_count + mask.count_ones() as usize) * 48 + 256);
+    }
     write_header_fields(
         &raw.vin,
         &raw.wmi,
@@ -825,7 +844,9 @@ pub(crate) fn encode_raw_full_into<'a>(
     };
     let templates = db.json_elements();
     let items = raw.items;
-    out.reserve((placed_count + mask.count_ones() as usize) * 320 + 256);
+    if out.is_empty() {
+        out.reserve((placed_count + mask.count_ones() as usize) * 320 + 256);
+    }
     let mut cursor = JsonCursor::new(out);
     cursor.write_header_cursor(
         &raw.vin,
@@ -2146,5 +2167,48 @@ mod tests {
         let big_latin1 = utf8_to_latin1_parallel(&big);
         let expected: Vec<u8> = big.chars().map(|c| c as u8).collect();
         assert_eq!(big_latin1, expected);
+    }
+
+    #[test]
+    fn u64_and_i64_formatters_match_decimal_at_boundaries() {
+        let u64_cases = [
+            0u64,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            999,
+            1000,
+            99_999,
+            1_767_139_200_000,
+            9_999_999_999_999_999,
+            10_000_000_000_000_000,
+            999_999_999_999_999_999,
+            1_000_000_000_000_000_000,
+            10_000_000_000_000_000_000,
+            u64::MAX,
+        ];
+        for n in u64_cases {
+            let expected = n.to_string();
+            let mut w = Vec::new();
+            write_u64(&mut w, n);
+            assert_eq!(String::from_utf8(w).unwrap(), expected, "write_u64({n})");
+
+            let mut c = Vec::new();
+            JsonCursor::new(&mut c).push_u64(n);
+            assert_eq!(String::from_utf8(c).unwrap(), expected, "push_u64({n})");
+        }
+        for n in [i64::MIN, -100, -10, -1, 0, 1, 10, 100, i64::MAX] {
+            let expected = n.to_string();
+            let mut w = Vec::new();
+            write_i64(&mut w, n);
+            assert_eq!(String::from_utf8(w).unwrap(), expected, "write_i64({n})");
+
+            let mut c = Vec::new();
+            JsonCursor::new(&mut c).push_i64(n);
+            assert_eq!(String::from_utf8(c).unwrap(), expected, "push_i64({n})");
+        }
     }
 }

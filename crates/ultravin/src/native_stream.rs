@@ -123,6 +123,7 @@ pub struct NativeBatch<'batch, 'db> {
     order: Option<&'batch [u32]>,
     /// Each row's result id, and whether this batch decoded it.
     ids: &'batch [u64],
+    #[cfg_attr(not(test), allow(dead_code))]
     fresh: &'batch [bool],
 }
 
@@ -133,14 +134,6 @@ impl<'batch, 'db> NativeBatch<'batch, 'db> {
 
     pub fn start_index(&self) -> usize {
         self.start_index
-    }
-
-    /// The result decoded for row `local` (valid for rows where `fresh[local]` is true).
-    #[cfg(feature = "parquet")]
-    pub(crate) fn result_at(&self, local: usize) -> &DecodeResult<'db> {
-        self.results[local]
-            .as_ref()
-            .expect("fresh rows hold a decoded result")
     }
 
     pub fn len(&self) -> usize {
@@ -176,7 +169,7 @@ impl<'batch, 'db> NativeBatch<'batch, 'db> {
 
     /// Whether this batch decoded each row, in [`Self::iter`] order: exactly
     /// one row of a stream is fresh for each id. Empty as `result_ids` is.
-    #[cfg_attr(not(feature = "parquet"), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fresh(&self) -> &[bool] {
         self.fresh
     }
