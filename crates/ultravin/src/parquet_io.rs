@@ -2081,6 +2081,236 @@ fn finish_dict_page(
     })
 }
 
+/// Encode a raw Snappy uncompressed-length varint into `out`.
+#[inline(always)]
+fn push_snappy_varint(out: &mut Vec<u8>, mut n: usize) {
+    while n >= 0x80 {
+        out.push(((n as u8) & 0x7F) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// Emit a literal of `1..=60` bytes into `out`.
+///
+/// # Safety
+/// `out` must have at least `1 + bytes.len()` spare capacity and `1 <= bytes.len() <= 60`.
+#[inline(always)]
+unsafe fn write_snappy_lit_short(dst: &mut *mut u8, bytes: &[u8]) {
+    let len = bytes.len();
+    debug_assert!((1..=60).contains(&len));
+    unsafe {
+        (*dst).write(((len - 1) as u8) << 2);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*dst).add(1), len);
+        *dst = (*dst).add(1 + len);
+    }
+}
+
+/// Emit a Snappy Copy1 (`4..=11`, offset `1..=2047`) or Copy2 (`1..=64`, offset `1..=65535`).
+///
+/// # Safety
+/// `dst` must have at least 3 spare bytes.
+#[inline(always)]
+unsafe fn write_snappy_copy(dst: &mut *mut u8, len: usize, offset: usize) {
+    if len <= 11 && offset <= 2047 {
+        debug_assert!(len >= 4 && offset >= 1);
+        let b0 = (((len - 4) as u8) << 2) | ((((offset >> 8) as u8) & 0x07) << 5) | 0x01;
+        let b1 = (offset & 0xFF) as u8;
+        unsafe {
+            (*dst).write(b0);
+            (*dst).add(1).write(b1);
+            *dst = (*dst).add(2);
+        }
+    } else {
+        debug_assert!((1..=64).contains(&len) && (1..=65535).contains(&offset));
+        let b0 = (((len - 1) as u8) << 2) | 0x02;
+        unsafe {
+            (*dst).write(b0);
+            (*dst)
+                .add(1)
+                .cast::<u16>()
+                .write_unaligned((offset as u16).to_le());
+            *dst = (*dst).add(3);
+        }
+    }
+}
+
+/// Zero-copy spec-standard raw Snappy encoder for a packed stream of 17-byte
+/// UTF-8 VINs formatted as Parquet `PLAIN` (`[17u32_le, vin[0..17]]` per row),
+/// with optional `def_prefix` RLE header. Uses adjacent-row (`offset = 21`)
+/// matching with duplicate-run coalescing — no hash table and no intermediate
+/// `page_buf` copy.
+fn compress_vins_17_snappy(
+    vins_data: &[u8],
+    len: usize,
+    def_prefix: &[u8],
+    scratch: &mut SnappyScratch,
+) -> (Vec<u8>, usize) {
+    let uncompressed_size = def_prefix.len() + len * 21;
+    let out = &mut scratch.buf;
+    out.clear();
+    // Reserve generous upper bound: varint (<=10) + def_prefix (+2) + row0 (22) + rows*20.
+    let need = 64 + def_prefix.len() + len * 21;
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    push_snappy_varint(out, uncompressed_size);
+    if !def_prefix.is_empty() {
+        // `def_prefix` for an all-valid `DefLevelRle` chunk is always < 16 bytes.
+        debug_assert!(def_prefix.len() <= 60);
+        out.push(((def_prefix.len() - 1) as u8) << 2);
+        out.extend_from_slice(def_prefix);
+    }
+    // SAFETY: `out` has capacity >= 64 + def_prefix.len() + len * 21. Every row
+    // after row 0 emits at most `2 (Copy1) + 1 (lit tag) + 17 (bytes) = 20` bytes,
+    // and duplicate runs emit at most `3` bytes per `3` rows.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(out.len());
+        let src = vins_data.as_ptr();
+        // Row 0: literal `[17u32_le, vin0[0..17]]` (21 bytes).
+        dst.write((20u8) << 2);
+        dst.add(1).cast::<u32>().write_unaligned(17u32.to_le());
+        std::ptr::copy_nonoverlapping(src, dst.add(5), 17);
+        dst = dst.add(22);
+
+        let mut prev_lo = src.cast::<u64>().read_unaligned();
+        let mut prev_hi = src.add(8).cast::<u64>().read_unaligned();
+        let mut prev_b16 = *src.add(16);
+        let mut dup_bytes = 0usize;
+
+        for i in 1..len {
+            let row_ptr = src.add(i * 17);
+            let cur_lo = row_ptr.cast::<u64>().read_unaligned();
+            let cur_hi = row_ptr.add(8).cast::<u64>().read_unaligned();
+            let cur_b16 = *row_ptr.add(16);
+            let diff_lo = cur_lo ^ prev_lo;
+            if diff_lo == 0 {
+                let diff_hi = cur_hi ^ prev_hi;
+                if diff_hi == 0 && cur_b16 == prev_b16 {
+                    // Exact duplicate of previous 21-byte logical row.
+                    dup_bytes += 21;
+                    if dup_bytes == 63 {
+                        write_snappy_copy(&mut dst, 63, 21);
+                        dup_bytes = 0;
+                    }
+                    continue;
+                }
+                if dup_bytes != 0 {
+                    write_snappy_copy(&mut dst, dup_bytes, 21);
+                    dup_bytes = 0;
+                }
+                let matched = if diff_hi != 0 {
+                    #[cfg(target_endian = "little")]
+                    let n = (diff_hi.trailing_zeros() / 8) as usize;
+                    #[cfg(not(target_endian = "little"))]
+                    let n = (diff_hi.leading_zeros() / 8) as usize;
+                    12 + n
+                } else {
+                    20
+                };
+                write_snappy_copy(&mut dst, matched, 21);
+                let rem_start = matched - 4;
+                let rem_len = 17 - rem_start;
+                write_snappy_lit_short(&mut dst, std::slice::from_raw_parts(row_ptr.add(rem_start), rem_len));
+            } else {
+                if dup_bytes != 0 {
+                    write_snappy_copy(&mut dst, dup_bytes, 21);
+                    dup_bytes = 0;
+                }
+                #[cfg(target_endian = "little")]
+                let n = (diff_lo.trailing_zeros() / 8) as usize;
+                #[cfg(not(target_endian = "little"))]
+                let n = (diff_lo.leading_zeros() / 8) as usize;
+                let matched = 4 + n;
+                write_snappy_copy(&mut dst, matched, 21);
+                let rem_len = 17 - n;
+                write_snappy_lit_short(&mut dst, std::slice::from_raw_parts(row_ptr.add(n), rem_len));
+            }
+            prev_lo = cur_lo;
+            prev_hi = cur_hi;
+            prev_b16 = cur_b16;
+        }
+        if dup_bytes != 0 {
+            write_snappy_copy(&mut dst, dup_bytes, 21);
+        }
+        let written = dst.offset_from(out.as_ptr()) as usize;
+        out.set_len(written);
+    }
+    (out.to_vec(), uncompressed_size)
+}
+
+/// Zero-copy spec-standard raw Snappy encoder for non-null little-endian `u64`
+/// slices (`vehicle_id` in `vins.parquet`). Coalesces identical `u64` runs with
+/// overlapping `Copy2(offset = 8)` and shares unchanged high bytes via
+/// `Copy1(offset = 8)`.
+#[cfg(target_endian = "little")]
+fn compress_u64_snappy(raw: &[u8], len: usize, scratch: &mut SnappyScratch) -> (Vec<u8>, usize) {
+    let uncompressed_size = len * 8;
+    let out = &mut scratch.buf;
+    out.clear();
+    // Worst case: varint (<=10) + len * 9 bytes (literal tag + 8 bytes).
+    let need = 32 + len * 9;
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    push_snappy_varint(out, uncompressed_size);
+    // SAFETY: `raw.len() == len * 8`, `out` capacity >= 32 + len * 9, and each
+    // row emits at most 9 bytes (1 tag + 8 raw bytes).
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(out.len());
+        let src = raw.as_ptr();
+        let mut prev = src.cast::<u64>().read_unaligned();
+        dst.write((7u8) << 2);
+        dst.add(1).cast::<u64>().write_unaligned(prev);
+        dst = dst.add(9);
+        let mut dup_bytes = 0usize;
+        for i in 1..len {
+            let cur_ptr = src.add(i * 8);
+            let cur = cur_ptr.cast::<u64>().read_unaligned();
+            let diff = cur ^ prev;
+            if diff == 0 {
+                dup_bytes += 8;
+                if dup_bytes == 64 {
+                    write_snappy_copy(&mut dst, 64, 8);
+                    dup_bytes = 0;
+                }
+                continue;
+            }
+            if dup_bytes != 0 {
+                write_snappy_copy(&mut dst, dup_bytes, 8);
+                dup_bytes = 0;
+            }
+            if (diff >> 8) == 0 {
+                dst.write(0); // 1-byte literal tag
+                dst.add(1).write(*cur_ptr);
+                dst = dst.add(2);
+                write_snappy_copy(&mut dst, 7, 8);
+            } else if (diff >> 16) == 0 {
+                dst.write(1u8 << 2); // 2-byte literal tag
+                dst.add(1).cast::<u16>().write_unaligned(cur as u16);
+                dst = dst.add(3);
+                write_snappy_copy(&mut dst, 6, 8);
+            } else if (diff >> 24) == 0 {
+                dst.write(2u8 << 2); // 3-byte literal tag
+                std::ptr::copy_nonoverlapping(cur_ptr, dst.add(1), 3);
+                dst = dst.add(4);
+                write_snappy_copy(&mut dst, 5, 8);
+            } else {
+                dst.write(7u8 << 2); // 8-byte literal tag
+                dst.add(1).cast::<u64>().write_unaligned(cur);
+                dst = dst.add(9);
+            }
+            prev = cur;
+        }
+        if dup_bytes != 0 {
+            write_snappy_copy(&mut dst, dup_bytes, 8);
+        }
+        let written = dst.offset_from(out.as_ptr()) as usize;
+        out.set_len(written);
+    }
+    (out.to_vec(), uncompressed_size)
+}
+
 fn finish_def_levels(
     cols: &[&ArrayRef],
     max_def_level: i16,
@@ -2266,6 +2496,58 @@ fn encode_plain_direct_cols(
             if plain_len > DIRECT_PLAIN_MAX_BYTES {
                 return Ok(None);
             }
+            // Zero-copy fast path for a single non-empty non-null batch of 17-byte VINs:
+            // bypasses allocating and copying into `page_buf` and runs an adjacent-row
+            // spec-standard raw Snappy encoder directly from Arrow's byte buffer.
+            if compression == Compression::SNAPPY
+                && non_empty_cols == 1
+                && total_nulls == 0
+                && total_rows >= 2
+            {
+                let arr = single_non_empty
+                    .expect("non_empty_cols == 1")
+                    .as_string::<i32>();
+                let offsets = arr.value_offsets();
+                let base = offsets[0] as usize;
+                let expected_end = base + total_rows * 17;
+                if offsets[total_rows] as usize == expected_end {
+                    let mut start = base;
+                    let mut all_17 = true;
+                    for &end_i32 in &offsets[1..=total_rows] {
+                        let end = end_i32 as usize;
+                        if end - start != 17 {
+                            all_17 = false;
+                            break;
+                        }
+                        start = end;
+                    }
+                    if all_17 {
+                        let def_prefix = if max_def_level == 0 {
+                            Vec::new()
+                        } else {
+                            let mut def = DefLevelRle::new(16);
+                            def.push_run(1, total_rows);
+                            def.finish()
+                        };
+                        if def_prefix.len() <= 60
+                            && def_prefix.len().saturating_add(plain_len) <= DIRECT_PLAIN_MAX_BYTES
+                        {
+                            let vins_data = &arr.value_data()[base..expected_end];
+                            let (bytes, uncomp) =
+                                compress_vins_17_snappy(vins_data, total_rows, &def_prefix, scratch);
+                            return finish_plain_page(
+                                bytes,
+                                uncomp,
+                                total_rows,
+                                compression,
+                                descr,
+                                props,
+                            )
+                            .map(Some);
+                        }
+                    }
+                }
+            }
             let mut page_buf =
                 finish_def_levels(cols, max_def_level, total_rows, total_nulls, plain_len);
             let def_prefix_len = page_buf.len();
@@ -2349,7 +2631,11 @@ fn encode_plain_direct_cols(
                     .expect("non_empty_cols == 1")
                     .as_primitive::<arrow_array::types::UInt64Type>();
                 let raw = &arr.values().inner().as_slice()[..plain_len];
-                compress_page_slice(raw, compression, scratch)?
+                if compression == Compression::SNAPPY && total_rows >= 2 {
+                    compress_u64_snappy(raw, total_rows, scratch)
+                } else {
+                    compress_page_slice(raw, compression, scratch)?
+                }
             } else {
                 let mut page_buf =
                     finish_def_levels(cols, max_def_level, total_rows, total_nulls, plain_len);
@@ -7588,6 +7874,57 @@ mod tests {
                 let h = fib_hash_u64(dict.vals[idx]);
                 assert_eq!(slot & 0xFFFF_0000, (h as u32) & 0xFFFF_0000);
             }
+        }
+    }
+
+    #[test]
+    fn direct_snappy_encoders_round_trip_exact_bytes() {
+        let mut scratch = SnappyScratch::default();
+        let mut dec = snap::raw::Decoder::new();
+
+        // 17-byte VINs: identical runs (>63B), sorted prefix matches, random mismatches, def_prefix.
+        let mut vins = Vec::new();
+        for _ in 0..10 {
+            vins.extend_from_slice(b"1HGCM82633A004352");
+        }
+        vins.extend_from_slice(b"1HGCM82633A004353");
+        vins.extend_from_slice(b"1HGCM82633A999999");
+        vins.extend_from_slice(b"5YJSA1E26MF412345");
+        vins.extend_from_slice(b"5YJSA1E26MF412346");
+        vins.extend_from_slice(b"WBAVL1C5XEVY12345");
+        let n = vins.len() / 17;
+        for def_prefix in [&[][..], &[0x1E, 0x01][..]] {
+            let mut expected = Vec::from(def_prefix);
+            for i in 0..n {
+                expected.extend_from_slice(&17u32.to_le_bytes());
+                expected.extend_from_slice(&vins[i * 17..(i + 1) * 17]);
+            }
+            let (compressed, uncomp) =
+                compress_vins_17_snappy(&vins, n, def_prefix, &mut scratch);
+            assert_eq!(uncomp, expected.len());
+            let decoded = dec.decompress_vec(&compressed).expect("valid snappy");
+            assert_eq!(decoded, expected);
+        }
+
+        // UInt64: identical runs (>64B), monotonic (+1), 2-byte/3-byte diffs, full random diffs.
+        #[cfg(target_endian = "little")]
+        {
+            let mut vals: Vec<u64> = Vec::new();
+            vals.extend(std::iter::repeat_n(42u64, 20));
+            vals.extend(100..115u64);
+            vals.push(0x0000_0000_0000_1234);
+            vals.push(0x0000_0000_0000_5678);
+            vals.push(0x0000_0000_0099_5678);
+            vals.push(0xFEDC_BA98_7654_3210);
+            vals.push(0x0123_4567_89AB_CDEF);
+            let mut raw = Vec::with_capacity(vals.len() * 8);
+            for &v in &vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            let (compressed, uncomp) = compress_u64_snappy(&raw, vals.len(), &mut scratch);
+            assert_eq!(uncomp, raw.len());
+            let decoded = dec.decompress_vec(&compressed).expect("valid snappy");
+            assert_eq!(decoded, raw);
         }
     }
 }
