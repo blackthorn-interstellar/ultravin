@@ -457,8 +457,9 @@ impl RawStringColumn {
         let mut offsets = Vec::with_capacity(capacity.saturating_add(1).max(first_row + 2));
         offsets.push(0);
         let bpr_hint = first_value.len().clamp(8, 32);
-        let init_bytes = capacity.saturating_mul(bpr_hint);
+        let init_bytes = capacity.saturating_mul(bpr_hint).min(i32::MAX as usize);
         let values = Vec::with_capacity(init_bytes.max(first_value.len()));
+        assert!(values.capacity() <= i32::MAX as usize);
         let nulls = (first_row > 0).then(|| vec![0u8; capacity.max(first_row + 1).div_ceil(8)]);
         let mut col = Self {
             values,
@@ -479,6 +480,7 @@ impl RawStringColumn {
         let mut offsets = Vec::with_capacity(cap.saturating_add(1));
         offsets.push(0);
         let mut values = Vec::with_capacity(cap.saturating_mul(bytes.len()));
+        assert!(values.capacity() <= i32::MAX as usize);
         if count > 0 {
             fill_repeated_bytes(&mut values, bytes, count);
             fill_linear_offsets(&mut offsets, 0, bytes.len() as i32, count);
@@ -541,13 +543,29 @@ impl RawStringColumn {
             .checked_add(bytes.len())
             .and_then(|n| i32::try_from(n).ok())
             .expect("a decoded text column holds over 2 GiB in one batch");
-        if self.values.capacity() == 0 {
-            let init_bytes = self.capacity.saturating_mul(self.bpr_hint).max(bytes.len());
-            self.values.reserve(init_bytes);
-        } else {
-            self.values.reserve(bytes.len());
-        }
         let old = self.values.len();
+        if self.values.capacity() == 0 {
+            let init_bytes = self
+                .capacity
+                .saturating_mul(self.bpr_hint)
+                .max(bytes.len())
+                .min(i32::MAX as usize);
+            self.values.reserve_exact(init_bytes);
+        } else if next_len as usize > (i32::MAX as usize) / 2 {
+            self.values.reserve_exact(bytes.len());
+        } else {
+            let need = old + bytes.len();
+            if self.values.capacity() < need {
+                let target = self
+                    .values
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(need)
+                    .min(i32::MAX as usize);
+                self.values.reserve_exact(target - old);
+            }
+        }
+        assert!(self.values.capacity() <= i32::MAX as usize);
         // SAFETY: `reserve(...)` guarantees capacity for `bytes`; `bytes` does
         // not alias `self.values`.
         unsafe {
@@ -573,7 +591,6 @@ impl RawStringColumn {
             && !bytes.is_empty()
             && bytes.len() <= vcap - vlen
             && olen < ocap
-            && vcap <= i32::MAX as usize
         {
             if let Some(bits) = &mut self.nulls {
                 let byte_idx = row >> 3;
@@ -872,7 +889,6 @@ impl ArrowColumn {
                     && row < v.capacity
                     && blen <= vcap - vlen
                     && olen < ocap
-                    && vcap <= i32::MAX as usize
                 {
                     if let Some(bits) = &mut v.nulls {
                         let byte_idx = row >> 3;
