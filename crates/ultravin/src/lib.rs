@@ -4536,22 +4536,20 @@ fn project_into<'a>(
                 let index = usize::from(*item_at.get_unchecked(rank as usize).assume_init_ref());
                 let it = items.get_unchecked_mut(index);
                 let meta = meta_by_rank.get_unchecked(rank as usize);
-                let (el, is_owned) = projected_item(&lookup, meta, it);
+                let is_owned = write_projected_item(out, &lookup, meta, it);
                 if is_owned {
                     owned.record(out_idx);
                 }
-                out.write(el);
                 out = out.add(1);
                 out_idx += 1;
                 if dup_len != 0 {
                     for &(dup_rank, dup_idx) in &dups[..dup_len] {
                         if u32::from(dup_rank) == rank {
                             let dit = items.get_unchecked_mut(usize::from(dup_idx));
-                            let (el, is_owned) = projected_item(&lookup, meta, dit);
+                            let is_owned = write_projected_item(out, &lookup, meta, dit);
                             if is_owned {
                                 owned.record(out_idx);
                             }
-                            out.write(el);
                             out = out.add(1);
                             out_idx += 1;
                         }
@@ -4613,11 +4611,12 @@ fn project_into_slow<'a>(
             break;
         };
         if let Some(meta) = projection_meta(it.element_id) {
-            let (el, is_owned) = projected_item(&lookup, meta, it);
+            // SAFETY: `spare[written]` is aligned and valid for a `DecodedElement` write.
+            let is_owned =
+                unsafe { write_projected_item(spare[written].as_mut_ptr(), &lookup, meta, it) };
             if is_owned {
                 owned.record(base + written);
             }
-            spare[written].write(el);
             written += 1;
         }
     }
@@ -4640,14 +4639,18 @@ fn clone_correction_attr<'a>(value: &std::borrow::Cow<'a, str>) -> std::borrow::
     value.clone()
 }
 
-/// An item's output element, resolving `"XXX"` / scrubbing and moving owned
-/// text out of the item. Returns `(element, has_owned_text)`.
+/// Write an item's output element directly into `out`, resolving `"XXX"` /
+/// scrubbing and moving owned text out of the item. Returns `has_owned_text`.
+///
+/// # Safety
+/// `out` must be properly aligned and valid for writing a `DecodedElement<'a>`.
 #[inline(always)]
-fn projected_item<'a>(
+unsafe fn write_projected_item<'a>(
+    out: *mut DecodedElement<'a>,
     lookup: &db::LookupResolver<'a>,
     meta: &'a db::ProjectionMeta,
     it: &mut decode::DecodingItem<'a>,
-) -> (DecodedElement<'a>, bool) {
+) -> bool {
     let value = resolve::resolve_item_value(lookup, it);
     let mut attribute_id = take_cow_fast(&mut it.attribute_id);
     let source = take_cow_fast(&mut it.source);
@@ -4664,24 +4667,24 @@ fn projected_item<'a>(
         | matches!(attribute_id, std::borrow::Cow::Owned(_))
         | matches!(source, std::borrow::Cow::Owned(_))
         | matches!(keys, std::borrow::Cow::Owned(_));
-    let el = DecodedElement {
-        group_name: &meta.group_name,
-        variable: &meta.variable,
-        value,
-        element_id: it.element_id,
-        attribute_id,
-        code: &meta.code,
-        data_type: &meta.data_type,
-        decode: &meta.decode,
-        source,
-        pattern_id: opt_i32(it.pattern_id),
-        vin_schema_id: opt_i32(it.vin_schema_id),
-        keys,
-        created_on: opt_i64(it.created_on),
-        wmi_id: opt_i32(it.wmi_id),
-        to_be_qced: it.to_be_qced,
-    };
-    (el, is_owned)
+    // All fallible/allocating work happened above; write fields in place to avoid
+    // staging a 224-byte `DecodedElement` on the stack.
+    std::ptr::addr_of_mut!((*out).group_name).write(&meta.group_name);
+    std::ptr::addr_of_mut!((*out).variable).write(&meta.variable);
+    std::ptr::addr_of_mut!((*out).value).write(value);
+    std::ptr::addr_of_mut!((*out).element_id).write(it.element_id);
+    std::ptr::addr_of_mut!((*out).attribute_id).write(attribute_id);
+    std::ptr::addr_of_mut!((*out).code).write(&meta.code);
+    std::ptr::addr_of_mut!((*out).data_type).write(&meta.data_type);
+    std::ptr::addr_of_mut!((*out).decode).write(&meta.decode);
+    std::ptr::addr_of_mut!((*out).source).write(source);
+    std::ptr::addr_of_mut!((*out).pattern_id).write(opt_i32(it.pattern_id));
+    std::ptr::addr_of_mut!((*out).vin_schema_id).write(opt_i32(it.vin_schema_id));
+    std::ptr::addr_of_mut!((*out).keys).write(keys);
+    std::ptr::addr_of_mut!((*out).created_on).write(opt_i64(it.created_on));
+    std::ptr::addr_of_mut!((*out).wmi_id).write(opt_i32(it.wmi_id));
+    std::ptr::addr_of_mut!((*out).to_be_qced).write(it.to_be_qced);
+    is_owned
 }
 
 fn project_reusing<'a>(
