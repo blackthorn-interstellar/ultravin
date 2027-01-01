@@ -503,16 +503,7 @@ impl RawStringColumn {
 
     #[cold]
     #[inline(never)]
-    fn grow_and_set_null_bit(bits: &mut Vec<u8>, row: usize) {
-        let byte_idx = row >> 3;
-        let need = byte_idx + 1;
-        if bits.len() < need {
-            bits.resize(need, 0);
-        }
-        bits[byte_idx] |= 1 << (row & 7);
-    }
-
-    fn push(&mut self, row: usize, value: &str) {
+    fn push_slow(&mut self, row: usize, value: &str) {
         let gap = row - self.len;
         if gap > 0 {
             self.ensure_nulls(row + 1);
@@ -523,18 +514,18 @@ impl RawStringColumn {
         }
         if let Some(bits) = &mut self.nulls {
             let byte_idx = row >> 3;
-            debug_assert!(row >= self.capacity || byte_idx < bits.len());
-            if byte_idx < bits.len() {
-                // SAFETY: guarded by `byte_idx < bits.len()`.
-                unsafe {
-                    *bits.get_unchecked_mut(byte_idx) |= 1 << (row & 7);
-                }
-            } else {
-                Self::grow_and_set_null_bit(bits, row);
+            let need = byte_idx + 1;
+            if bits.len() < need {
+                bits.resize(need, 0);
             }
+            bits[byte_idx] |= 1 << (row & 7);
         }
         let bytes = value.as_bytes();
-        let next_len = i32::try_from(self.values.len() + bytes.len())
+        let next_len = self
+            .values
+            .len()
+            .checked_add(bytes.len())
+            .and_then(|n| i32::try_from(n).ok())
             .expect("a decoded text column holds over 2 GiB in one batch");
         self.values.reserve(bytes.len());
         let old = self.values.len();
@@ -550,6 +541,53 @@ impl RawStringColumn {
         }
         self.offsets.push(next_len);
         self.len = row + 1;
+    }
+
+    #[inline]
+    fn push(&mut self, row: usize, value: &str) {
+        let bytes = value.as_bytes();
+        let vlen = self.values.len();
+        let vcap = self.values.capacity();
+        let olen = self.offsets.len();
+        let ocap = self.offsets.capacity();
+        if row == self.len && bytes.len() <= vcap - vlen && olen < ocap && vcap <= i32::MAX as usize
+        {
+            if let Some(bits) = &mut self.nulls {
+                let byte_idx = row >> 3;
+                debug_assert!(row >= self.capacity || byte_idx < bits.len());
+                if byte_idx < bits.len() {
+                    // SAFETY: guarded by `byte_idx < bits.len()`.
+                    unsafe {
+                        *bits.get_unchecked_mut(byte_idx) |= 1 << (row & 7);
+                    }
+                } else {
+                    self.push_slow(row, value);
+                    return;
+                }
+            }
+            let new_vlen = vlen + bytes.len();
+            debug_assert_eq!(olen, self.len + 1);
+            debug_assert!(new_vlen <= vcap && new_vlen <= i32::MAX as usize);
+            // SAFETY:
+            // - `bytes.len() <= vcap - vlen` guarantees `self.values` has room
+            //   for `bytes`, and `&mut self` ensures `bytes` does not alias
+            //   `self.values`.
+            // - `olen < ocap` guarantees `self.offsets` has room for one offset.
+            // - `vcap <= i32::MAX as usize` guarantees `new_vlen` fits in `i32`.
+            unsafe {
+                crate::simd::copy_short_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.values.as_mut_ptr().add(vlen),
+                    bytes.len(),
+                );
+                self.values.set_len(new_vlen);
+                self.offsets.as_mut_ptr().add(olen).write(new_vlen as i32);
+                self.offsets.set_len(olen + 1);
+            }
+            self.len = row + 1;
+            return;
+        }
+        self.push_slow(row, value);
     }
 
     fn finish_rows(&mut self, rows: usize) {
@@ -722,10 +760,9 @@ impl ArrowColumn {
             Self::Float(mut v) => Arc::new(v.finish()),
         }
     }
-}
-
-impl ColumnWriter for ArrowColumn {
-    fn push_value(&mut self, row: usize, value: std::borrow::Cow<'_, str>) {
+    #[cold]
+    #[inline(never)]
+    fn push_str_cold(&mut self, row: usize, value: &str) {
         match self {
             Self::Empty {
                 dtype,
@@ -735,14 +772,14 @@ impl ColumnWriter for ArrowColumn {
                 let cap = *capacity;
                 match *dtype {
                     IdsDType::Str => {
-                        if row == 0 && crate::simd::eq_bytes_14(value.as_ref(), b"Not Applicable") {
+                        if row == 0 && crate::simd::eq_bytes_14(value, b"Not Applicable") {
                             *self = Self::ConstStr {
                                 value: "Not Applicable",
                                 capacity: cap,
                                 rows: 1,
                             };
                         } else {
-                            *self = Self::Str(RawStringColumn::new(cap, row, value.as_ref()));
+                            *self = Self::Str(RawStringColumn::new(cap, row, value));
                         }
                     }
                     IdsDType::Int => match value.parse::<i64>() {
@@ -771,15 +808,24 @@ impl ColumnWriter for ArrowColumn {
                 rows,
             } => {
                 debug_assert_eq!(*cval, "Not Applicable");
-                if row == *rows && crate::simd::eq_bytes_14(value.as_ref(), b"Not Applicable") {
-                    *rows += 1;
-                } else {
-                    let mut col = RawStringColumn::new_repeated(*capacity, *rows, cval);
-                    col.push(row, value.as_ref());
-                    *self = Self::Str(col);
-                }
+                let mut col = RawStringColumn::new_repeated(*capacity, *rows, cval);
+                col.push(row, value);
+                *self = Self::Str(col);
             }
-            Self::Str(v) => v.push(row, value.as_ref()),
+            _ => unreachable!("push_str_cold only handles Empty and transitioning ConstStr"),
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, row: usize, value: &str) {
+        match self {
+            Self::Str(v) => v.push(row, value),
+            Self::ConstStr {
+                value: cval, rows, ..
+            } if row == *rows && crate::simd::eq_bytes_14(value, b"Not Applicable") => {
+                debug_assert_eq!(*cval, "Not Applicable");
+                *rows += 1;
+            }
             Self::Int(v) => {
                 v.append_nulls(row - v.len());
                 v.append_option(value.parse::<i64>().ok());
@@ -788,7 +834,15 @@ impl ColumnWriter for ArrowColumn {
                 v.append_nulls(row - v.len());
                 v.append_option(value.parse::<f64>().ok());
             }
+            Self::Empty { .. } | Self::ConstStr { .. } => self.push_str_cold(row, value),
         }
+    }
+}
+
+impl ColumnWriter for ArrowColumn {
+    #[inline]
+    fn push_value(&mut self, row: usize, value: std::borrow::Cow<'_, str>) {
+        self.push_str(row, value.as_ref());
     }
 
     fn finish_rows(&mut self, rows: usize) {
@@ -897,7 +951,7 @@ mod results {
                 if e.value.is_empty() {
                     column.finish_rows(row + 1);
                 } else {
-                    column.push_value(row, std::borrow::Cow::Borrowed(&e.value));
+                    column.push_str(row, &e.value);
                 }
             }
             out.rows += 1;
@@ -926,19 +980,24 @@ mod results {
                 if column.len() > row {
                     continue;
                 }
-                let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-                    crate::resolve::felement_attribute_value(
+                if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+                    let value = crate::resolve::felement_attribute_value(
                         db,
                         it.element_id,
                         std::mem::take(&mut it.attribute_id),
-                    )
+                    );
+                    if value.is_empty() {
+                        column.finish_rows(row + 1);
+                    } else {
+                        column.push_str(row, value.as_ref());
+                    }
                 } else {
-                    crate::scrub_value(std::mem::take(&mut it.value))
-                };
-                if value.is_empty() {
-                    column.finish_rows(row + 1);
-                } else {
-                    column.push_value(row, value);
+                    crate::scrub_value_in_place(&mut it.value);
+                    if it.value.is_empty() {
+                        column.finish_rows(row + 1);
+                    } else {
+                        column.push_str(row, it.value.as_ref());
+                    }
                 }
             }
             if let Some((group, mask)) = defaults {
@@ -960,7 +1019,7 @@ mod results {
                     if record.value.is_empty() {
                         column.finish_rows(row + 1);
                     } else {
-                        column.push_value(row, std::borrow::Cow::Borrowed(record.value.as_ref()));
+                        column.push_str(row, record.value.as_ref());
                     }
                 }
             }
