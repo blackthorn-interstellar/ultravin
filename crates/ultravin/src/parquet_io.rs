@@ -1764,10 +1764,56 @@ fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
         };
 
     let mut i = 0usize;
-    while i < indices.len() {
+    let total = indices.len();
+    let ptr = indices.as_ptr();
+    while i < total {
+        if pending_len == 0 && i + 8 <= total {
+            // SAFETY: `i + 8 <= total`.
+            let (w0, w1) = unsafe {
+                (
+                    std::ptr::read_unaligned(ptr.add(i).cast::<u64>()),
+                    std::ptr::read_unaligned(ptr.add(i + 4).cast::<u64>()),
+                )
+            };
+            let v = unsafe { *ptr.add(i) };
+            let splat = u64::from(v).wrapping_mul(0x0001_0001_0001_0001);
+            if w0 != splat || w1 != splat {
+                // SAFETY: `i + 8 <= total` and `[u16; 8]` has the same layout as 8 contiguous `u16`s.
+                let group: [u16; 8] = unsafe { std::ptr::read_unaligned(ptr.add(i).cast()) };
+                pack_group_8(&mut bp_bytes[bp_len..bp_len + bw], bit_width, &group);
+                bp_len += bw;
+                bp_groups += 1;
+                if bp_groups == MAX_GROUPS {
+                    flush_bit_packed(buf, &bp_bytes, &mut bp_len, &mut bp_groups);
+                }
+                i += 8;
+                continue;
+            }
+            let mut run_end = i + 8;
+            while run_end + 8 <= total {
+                // SAFETY: `run_end + 8 <= total`.
+                let (nw0, nw1) = unsafe {
+                    (
+                        std::ptr::read_unaligned(ptr.add(run_end).cast::<u64>()),
+                        std::ptr::read_unaligned(ptr.add(run_end + 4).cast::<u64>()),
+                    )
+                };
+                if nw0 != splat || nw1 != splat {
+                    break;
+                }
+                run_end += 8;
+            }
+            while run_end < total && unsafe { *ptr.add(run_end) } == v {
+                run_end += 1;
+            }
+            flush_bit_packed(buf, &bp_bytes, &mut bp_len, &mut bp_groups);
+            push_rle_run(buf, bit_width, v, run_end - i);
+            i = run_end;
+            continue;
+        }
         let v = indices[i];
         let mut run_end = i + 1;
-        while run_end < indices.len() && indices[run_end] == v {
+        while run_end < total && indices[run_end] == v {
             run_end += 1;
         }
         let run_len = run_end - i;
@@ -5246,6 +5292,26 @@ fn encode_direct_vehicle_id(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn append_remapped_indices(dst: &mut Vec<u16>, src: &[u16], remap: &[u16], is_identity: bool) {
+    if is_identity {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let n = src.len();
+    dst.reserve(n);
+    let base = dst.len();
+    let out = dst.spare_capacity_mut();
+    debug_assert!(src.iter().all(|&i| (i as usize) < remap.len()));
+    for (k, &idx) in src.iter().enumerate() {
+        // SAFETY: `DirectUtf8Dict`/`DirectPrimDict` guarantee every index
+        // in `src` is `< dict.entries.len()`/`dict.vals.len() == remap.len()`.
+        out[k].write(unsafe { *remap.get_unchecked(idx as usize) });
+    }
+    // SAFETY: `out[..n]` were all initialized with no intervening panics.
+    unsafe { dst.set_len(base + n) };
+}
+
 fn encode_direct_vehicle_col(
     batches: &[DirectVehicleBatch],
     col_idx: usize,
@@ -5403,6 +5469,7 @@ fn encode_direct_vehicle_col(
                     merged.dict_buf.extend_from_slice(&dict.dict_buf);
                     merged.entries.extend_from_slice(&dict.entries);
                     merged.slots.extend_from_slice(&dict.slots);
+                    merged.indices.reserve(total_nn);
                     merged.indices.extend_from_slice(&dict.indices);
                     merged.total_non_null = dict.total_non_null;
                     merged.last_idx = dict.last_idx;
@@ -5412,10 +5479,12 @@ fn encode_direct_vehicle_col(
                 }
                 remap.clear();
                 remap.reserve(dict.entries.len());
+                let mut is_identity = true;
                 for j in 0..dict.entries.len() {
                     let Some(new_idx) = merged.intern_idx(dict.entry_bytes(j)) else {
                         return Ok(None);
                     };
+                    is_identity &= new_idx as usize == j;
                     remap.push(new_idx);
                 }
                 if merged.entries.len() == 1 {
@@ -5430,10 +5499,12 @@ fn encode_direct_vehicle_col(
                             .indices
                             .resize(merged.indices.len() + dict.total_non_null, remap[0]);
                     } else {
-                        merged.indices.reserve(dict.indices.len());
-                        for &idx in &dict.indices {
-                            merged.indices.push(remap[idx as usize]);
-                        }
+                        append_remapped_indices(
+                            &mut merged.indices,
+                            &dict.indices,
+                            &remap,
+                            is_identity,
+                        );
                     }
                     merged.total_non_null += dict.total_non_null;
                 }
@@ -5512,6 +5583,7 @@ fn merge_prim_dict_batches<const W: usize>(
         if merged.vals.is_empty() {
             merged.vals.extend_from_slice(&dict.vals);
             merged.slots.extend_from_slice(&dict.slots);
+            merged.indices.reserve(total_nn);
             merged.indices.extend_from_slice(&dict.indices);
             merged.total_non_null = dict.total_non_null;
             merged.last_key = dict.last_key;
@@ -5520,10 +5592,12 @@ fn merge_prim_dict_batches<const W: usize>(
         }
         remap.clear();
         remap.reserve(dict.vals.len());
-        for &v in &dict.vals {
+        let mut is_identity = true;
+        for (j, &v) in dict.vals.iter().enumerate() {
             let Some(new_idx) = merged.intern_idx(v) else {
                 return Ok(None);
             };
+            is_identity &= new_idx as usize == j;
             remap.push(new_idx);
         }
         if merged.vals.len() == 1 {
@@ -5538,10 +5612,7 @@ fn merge_prim_dict_batches<const W: usize>(
                     .indices
                     .resize(merged.indices.len() + dict.total_non_null, remap[0]);
             } else {
-                merged.indices.reserve(dict.indices.len());
-                for &idx in &dict.indices {
-                    merged.indices.push(remap[idx as usize]);
-                }
+                append_remapped_indices(&mut merged.indices, &dict.indices, &remap, is_identity);
             }
             merged.total_non_null += dict.total_non_null;
         }
