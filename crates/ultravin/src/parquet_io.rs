@@ -3194,9 +3194,7 @@ impl DirectUtf8Dict {
     fn init_table(&mut self) {
         self.cold.slots.resize(64, 0);
         if self.cold.entries.capacity() < 16 {
-            self.cold
-                .entries
-                .reserve(16 - self.cold.entries.len());
+            self.cold.entries.reserve(16 - self.cold.entries.len());
         }
         let h = fx_hash_bytes(self.entry_bytes(0));
         self.cold.slots[(h as usize) & 63] = pack_dict_slot(h, 0);
