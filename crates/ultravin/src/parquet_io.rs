@@ -1444,9 +1444,50 @@ fn by_column_balanced<X: Send, R: Send>(
     })
 }
 
-/// Encode column `i` of every batch with `writers[i]` on `encoders`, the
-/// columns balanced across workers, and return the finished chunks in order.
-/// Every column is flat, one parquet leaf each.
+/// O(1)-per-batch encoding cost estimate for a single column (zero row iteration).
+/// Returns `0` iff the column is all-null across `batches`.
+fn column_encode_cost(batches: &[RecordBatch], col_idx: usize) -> usize {
+    let mut cost = 0usize;
+    for batch in batches {
+        let col = batch.column(col_idx);
+        let non_null = col.len().saturating_sub(col.null_count());
+        if non_null == 0 {
+            continue;
+        }
+        let col_cost = match col.data_type() {
+            DataType::Utf8 => {
+                let s = col.as_string::<i32>();
+                let offsets = s.value_offsets();
+                let bytes = offsets
+                    .last()
+                    .zip(offsets.first())
+                    .map_or(0, |(&end, &start)| {
+                        end.saturating_sub(start).max(0) as usize
+                    });
+                bytes.saturating_add(non_null.saturating_mul(8))
+            }
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64 => non_null.saturating_mul(2),
+            _ => non_null.saturating_mul(4),
+        };
+        cost = cost.saturating_add(col_cost);
+    }
+    cost
+}
+
+/// Encode column `i` of every batch with `writers[i]` on `encoders`, using
+/// cost-weighted LPT ordering and per-column dynamic scheduling, and return
+/// the finished chunks in schema order. Every column is flat, one parquet leaf
+/// each.
 fn encode_columns(
     writers: Vec<ArrowColumnWriter>,
     batches: &[RecordBatch],
@@ -1456,40 +1497,24 @@ fn encode_columns(
     let schema = batches[0].schema();
     let num_cols = writers.len();
     assert_eq!(num_cols, schema.fields().len(), "one leaf per column");
-    let mut active: Vec<(usize, ArrowColumnWriter)> = Vec::with_capacity(num_cols);
+    let mut active: Vec<(usize, usize, ArrowColumnWriter)> = Vec::with_capacity(num_cols);
     let mut nulls: Vec<(usize, ArrowColumnWriter)> = Vec::new();
     for (i, writer) in writers.into_iter().enumerate() {
-        let all_null = batches
-            .iter()
-            .all(|b| b.column(i).null_count() == b.num_rows());
-        if all_null {
+        let cost = column_encode_cost(batches, i);
+        if cost == 0 {
             nulls.push((i, writer));
         } else {
-            active.push((i, writer));
+            active.push((cost, i, writer));
         }
     }
-    let stripe = |items: Vec<(usize, ArrowColumnWriter)>, buckets: usize| {
-        if buckets <= 1 || items.len() <= buckets {
-            return items;
-        }
-        let mut out: Vec<Vec<(usize, ArrowColumnWriter)>> = (0..buckets)
-            .map(|_| Vec::with_capacity(items.len().div_ceil(buckets)))
-            .collect();
-        for (rank, item) in items.into_iter().enumerate() {
-            let row = rank / buckets;
-            let col = rank % buckets;
-            let b = if row.is_multiple_of(2) {
-                col
-            } else {
-                buckets - 1 - col
-            };
-            out[b].push(item);
-        }
-        out.into_iter().flatten().collect()
-    };
-    let buckets = encoders.current_num_threads().max(1);
-    let mut work = stripe(active, buckets);
-    work.extend(stripe(nulls, buckets));
+    // Longest Processing Time first (tie-break by original column index for
+    // determinism) with all-null columns last so heavy dense string columns
+    // start immediately on separate cores and light/null columns steal cleanly
+    // into the tail.
+    active.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut work: Vec<(usize, ArrowColumnWriter)> = Vec::with_capacity(num_cols);
+    work.extend(active.into_iter().map(|(_, i, w)| (i, w)));
+    work.extend(nulls);
     let encode = |(i, mut writer): (usize, ArrowColumnWriter)| {
         for batch in batches {
             for leaf in compute_leaves(schema.field(i), batch.column(i))? {
@@ -1499,7 +1524,12 @@ fn encode_columns(
         writer.close().map(|chunk| (i, chunk))
     };
     let encoded: Vec<(usize, ArrowColumnChunk)> = encoders
-        .install(|| work.into_par_iter().map(encode).collect::<Result<_, _>>())
+        .install(|| {
+            work.into_par_iter()
+                .with_max_len(1)
+                .map(encode)
+                .collect::<Result<_, _>>()
+        })
         .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))?;
     let mut ordered: Vec<Option<ArrowColumnChunk>> = (0..num_cols).map(|_| None).collect();
     for (i, chunk) in encoded {
@@ -1927,7 +1957,7 @@ fn compact(
         let vins = scope.spawn(move || {
             vins_sink.write_chunked_parallel(vins_rx.into_iter(), VINS_SUB_ROW_GROUP, encoders)
         });
-        let (vehicles_tx, vehicles_rx) = mpsc::sync_channel(4);
+        let (vehicles_tx, vehicles_rx) = mpsc::sync_channel(8);
         let vehicles = scope.spawn(move || {
             vehicles_sink.write_parallel(vehicles_rx.into_iter(), VEHICLE_ROW_GROUP, encoders)
         });
@@ -3914,5 +3944,59 @@ mod tests {
         assert!(err.to_string().contains("boom"), "{err}");
         assert_eq!(std::fs::read(&dst).unwrap(), before);
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn column_encode_cost_and_write_parallel_round_trip() {
+        use arrow_array::{BooleanArray, Float64Array, Int64Array};
+
+        let dir = Scratch::new();
+        let dst = dir.join("out.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("all_null", DataType::Utf8, true),
+            Field::new("nums_i64", DataType::Int64, true),
+            Field::new("nums_f64", DataType::Float64, true),
+            Field::new("flags", DataType::Boolean, true),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+        let full_text = StringArray::from(vec![Some("drop"), Some("alpha"), None, Some("beta")]);
+        let sliced_text = full_text.slice(1, 3); // "alpha", null, "beta" => 9 bytes, 2 non-null
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![None::<&str>; 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(1), Some(2), None])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![None, Some(1.5), Some(2.5)])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])) as ArrayRef,
+                Arc::new(sliced_text) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        let batches = [batch.clone(), batch.clone()];
+        assert_eq!(column_encode_cost(&batches, 0), 0);
+        assert_eq!(column_encode_cost(&batches, 1), 8); // 2 non-null * 2 * 2 batches
+        assert_eq!(column_encode_cost(&batches, 2), 8); // 2 non-null * 2 * 2 batches
+        assert_eq!(column_encode_cost(&batches, 3), 16); // 2 non-null * 4 * 2 batches
+        assert_eq!(column_encode_cost(&batches, 4), 50); // (9 + 2 * 8) * 2 batches
+
+        let encoders = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_max_row_group_row_count(Some(6))
+            .build();
+        let sink = ParquetSink::with_props(schema.clone(), &dst, props, None).unwrap();
+        let (rows, written) = sink
+            .write_parallel(batches.iter().cloned().map(Ok), 6, &encoders)
+            .expect("write");
+        assert_eq!(rows, 6);
+        written.install().expect("install");
+
+        let got = read_all(&dst);
+        let expected = arrow_select::concat::concat_batches(&schema, &batches).expect("concat");
+        assert_eq!(got, expected);
     }
 }
