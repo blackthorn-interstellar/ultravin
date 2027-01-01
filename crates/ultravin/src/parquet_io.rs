@@ -24,6 +24,7 @@
 //! own threads.
 
 use std::collections::hash_map::RandomState;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -38,7 +39,9 @@ use arrow_array::{
 };
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowColumnWriter};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{
@@ -244,12 +247,24 @@ fn expand_src(src: &Path) -> Result<Vec<PathBuf>, ParquetError> {
     }
 }
 
+/// Metadata needed to prefetch row groups of a multi-row-group parquet file
+/// independently onto the encoder pool without re-parsing the footer.
+struct FilePrefetch {
+    path: PathBuf,
+    metadata: ArrowReaderMetadata,
+    mask: ProjectionMask,
+    vin_col: usize,
+    year_col: Option<usize>,
+    batch_size: usize,
+}
+
 /// Per-file reader state: the streaming reader, plus the decoder bound to the
 /// columns this file resolved.
 struct FileState {
     reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
     decoder: ArrowDecoder,
     rebatcher: ArrowBatchRebatcher,
+    prefetch: Option<FilePrefetch>,
     exhausted: bool,
 }
 
@@ -266,9 +281,12 @@ impl FileState {
     ) -> Result<Self, ParquetError> {
         let file =
             File::open(path).map_err(|e| ParquetError::Io(format!("{}: {e}", path.display())))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|e| {
-            ParquetError::Io(format!("{}: reading parquet footer: {e}", path.display()))
-        })?;
+        let arrow_meta =
+            ArrowReaderMetadata::load(&file, ArrowReaderOptions::default()).map_err(|e| {
+                ParquetError::Io(format!("{}: reading parquet footer: {e}", path.display()))
+            })?;
+        let num_row_groups = arrow_meta.metadata().num_row_groups();
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta.clone());
         let schema = builder.schema().clone();
 
         // The sniff corpus, read at most once per file and only if a name fails
@@ -326,29 +344,43 @@ impl FileState {
         keep.dedup();
         let projected = |i: usize| keep.iter().position(|&k| k == i).expect("a kept column");
         let mask = ProjectionMask::roots(builder.parquet_schema(), keep.iter().copied());
+        let batch_size = reader_batch_size.max(1);
         let reader = builder
-            .with_projection(mask)
-            .with_batch_size(reader_batch_size.max(1))
+            .with_projection(mask.clone())
+            .with_batch_size(batch_size)
             .build()
             .map_err(|e| ParquetError::Io(format!("{}: {e}", path.display())))?;
+
+        let vin_col = projected(vin_idx);
+        let year_col = year_idx.map(projected);
 
         // Validation (a non-text VIN column, one column claimed twice, a name
         // collision in the output) lives with the decoder, so `vin=` naming a
         // number column fails here exactly as it does for any other source.
         let decoder = ArrowDecoder::with_columns_dict_at(
             &reader.schema(),
-            projected(vin_idx),
-            year_idx.map(projected),
+            vin_col,
+            year_col,
             metas.to_vec(),
             opts.names,
             now_micros,
             opts.dictionary,
         )?;
 
+        let prefetch = (num_row_groups >= 2).then(|| FilePrefetch {
+            path: path.to_path_buf(),
+            metadata: arrow_meta,
+            mask,
+            vin_col,
+            year_col,
+            batch_size,
+        });
+
         Ok(FileState {
             reader,
             decoder,
             rebatcher: ArrowBatchRebatcher::new(),
+            prefetch,
             exhausted: false,
         })
     }
@@ -726,7 +758,7 @@ pub fn write_parquet_adaptive(
 /// beside `dst` is reserved and the writer built. Opening it before taking a
 /// one-shot source means a bad destination fails while the source is unread.
 pub struct ParquetSink {
-    writer: ArrowWriter<std::fs::File>,
+    writer: ArrowWriter<BufWriter<std::fs::File>>,
     tmp: TempOutput,
     dst: PathBuf,
     destination_permissions: Option<std::fs::Permissions>,
@@ -956,8 +988,9 @@ impl ParquetSink {
         feedback: Option<BatchFeedback>,
     ) -> Result<Self, ParquetError> {
         let (tmp, out, destination_permissions) = reserve_temp_file(dst)?;
-        let writer = ArrowWriter::try_new(out, schema, Some(props))
-            .map_err(|e| ParquetError::Io(format!("{}: {e}", tmp.0.display())))?;
+        let writer =
+            ArrowWriter::try_new(BufWriter::with_capacity(2 << 20, out), schema, Some(props))
+                .map_err(|e| ParquetError::Io(format!("{}: {e}", tmp.0.display())))?;
         Ok(Self {
             writer,
             tmp,
@@ -1584,7 +1617,7 @@ fn can_encode_utf8_dict_direct(
         )
 }
 
-#[inline]
+#[inline(always)]
 fn fx_hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
     let mut hash: u64 = 0;
@@ -2075,6 +2108,54 @@ fn encode_plain_direct(
     .map(Some)
 }
 
+/// Fast byte-slice equality using unaligned word loads for short strings
+/// (`n <= 32`) to avoid calling `_platform_memcmp` on dictionary lookups.
+#[inline(always)]
+fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    // SAFETY: `a` and `b` are valid slices of length `n`, and every branch
+    // reads strictly within `[0, n)`.
+    unsafe {
+        if n <= 8 {
+            if n >= 4 {
+                pa.cast::<u32>().read_unaligned() == pb.cast::<u32>().read_unaligned()
+                    && pa.add(n - 4).cast::<u32>().read_unaligned()
+                        == pb.add(n - 4).cast::<u32>().read_unaligned()
+            } else if n >= 2 {
+                pa.cast::<u16>().read_unaligned() == pb.cast::<u16>().read_unaligned()
+                    && *pa.add(n - 1) == *pb.add(n - 1)
+            } else {
+                n == 0 || *pa == *pb
+            }
+        } else if n <= 16 {
+            pa.cast::<u64>().read_unaligned() == pb.cast::<u64>().read_unaligned()
+                && pa.add(n - 8).cast::<u64>().read_unaligned()
+                    == pb.add(n - 8).cast::<u64>().read_unaligned()
+        } else if n <= 32 {
+            pa.cast::<u64>().read_unaligned() == pb.cast::<u64>().read_unaligned()
+                && pa.add(8).cast::<u64>().read_unaligned()
+                    == pb.add(8).cast::<u64>().read_unaligned()
+                && pa.add(n - 16).cast::<u64>().read_unaligned()
+                    == pb.add(n - 16).cast::<u64>().read_unaligned()
+                && pa.add(n - 8).cast::<u64>().read_unaligned()
+                    == pb.add(n - 8).cast::<u64>().read_unaligned()
+        } else {
+            a == b
+        }
+    }
+}
+
+#[inline(always)]
+fn pack_dict_slot(hash: u64, entry_idx: u16) -> u32 {
+    debug_assert!((entry_idx as usize) < DIRECT_DICT_MAX_ENTRIES);
+    ((hash as u32) & 0xFFFF_0000) | (u32::from(entry_idx) + 1)
+}
+
 /// Compact PLAIN-layout dictionary + open-addressed FxHash table with a 1-entry
 /// MRU fast path and lazy table/index allocation so constant columns do zero
 /// hashing and zero index-buffer writes.
@@ -2082,7 +2163,8 @@ struct DirectUtf8Dict {
     dict_buf: Vec<u8>,
     /// `(data_start_in_dict_buf, len)` for each unique entry.
     entries: Vec<(u32, u32)>,
-    /// Open-addressed table storing `entry_idx + 1` (`0` = empty). Allocated
+    /// Open-addressed table storing `((hash as u32) & 0xFFFF_0000) | (entry_idx + 1)`
+    /// (`0` = empty; valid since `DIRECT_DICT_MAX_ENTRIES == 4096`). Allocated
     /// lazily when the 2nd distinct value is inserted.
     slots: Vec<u32>,
     /// Row indices for non-null values. Allocated lazily when the 2nd distinct
@@ -2112,14 +2194,14 @@ impl DirectUtf8Dict {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn entry_bytes(&self, idx: usize) -> &[u8] {
         let (start, len) = self.entries[idx];
         let s = start as usize;
         &self.dict_buf[s..s + len as usize]
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, val: &[u8]) -> bool {
         if self.entries.is_empty() {
             let Some(idx) = self.append_entry(val) else {
@@ -2130,41 +2212,40 @@ impl DirectUtf8Dict {
             return true;
         }
         // 1-entry MRU check: 100% hit rate with 0 hashes on constant columns.
-        if val == &self.dict_buf[self.last_start..self.last_start + self.last_len] {
+        if fast_bytes_eq(
+            val,
+            &self.dict_buf[self.last_start..self.last_start + self.last_len],
+        ) {
             if !self.indices.is_empty() {
                 self.indices.push(self.last_idx);
             }
             self.total_non_null += 1;
             return true;
         }
-        self.push_slow(val)
-    }
-
-    #[inline(never)]
-    fn push_slow(&mut self, val: &[u8]) -> bool {
         if self.slots.is_empty() {
-            self.slots.resize(32, 0);
-            let h = fx_hash_bytes(self.entry_bytes(0));
-            let mask = self.slots.len() - 1;
-            self.slots[(h as usize) & mask] = 1;
+            self.init_table();
         }
+        let hash = fx_hash_bytes(val);
+        let tag = (hash as u32) & 0xFFFF_0000;
         let mask = self.slots.len() - 1;
-        let mut slot = (fx_hash_bytes(val) as usize) & mask;
+        let mut slot = (hash as usize) & mask;
         let idx = loop {
             let entry = self.slots[slot];
             if entry == 0 {
                 let Some(new_idx) = self.append_entry(val) else {
                     return false;
                 };
-                self.slots[slot] = u32::from(new_idx) + 1;
+                self.slots[slot] = tag | (u32::from(new_idx) + 1);
                 if self.entries.len() * 4 > self.slots.len() * 3 {
                     self.grow_table();
                 }
                 break new_idx;
             }
-            let cand = (entry - 1) as usize;
-            if self.entry_bytes(cand) == val {
-                break cand as u16;
+            if (entry & 0xFFFF_0000) == tag {
+                let cand = ((entry & 0xFFFF) - 1) as usize;
+                if fast_bytes_eq(self.entry_bytes(cand), val) {
+                    break cand as u16;
+                }
             }
             slot = (slot + 1) & mask;
         };
@@ -2173,12 +2254,24 @@ impl DirectUtf8Dict {
         self.last_start = start as usize;
         self.last_len = len as usize;
         if self.indices.is_empty() {
-            self.indices = Vec::with_capacity(self.non_null_hint.max(self.total_non_null + 1));
-            self.indices.resize(self.total_non_null, 0);
+            self.init_indices();
         }
         self.indices.push(idx);
         self.total_non_null += 1;
         true
+    }
+
+    #[cold]
+    fn init_table(&mut self) {
+        self.slots.resize(128, 0);
+        let h = fx_hash_bytes(self.entry_bytes(0));
+        self.slots[(h as usize) & 127] = pack_dict_slot(h, 0);
+    }
+
+    #[cold]
+    fn init_indices(&mut self) {
+        self.indices = Vec::with_capacity(self.non_null_hint.max(self.total_non_null + 1));
+        self.indices.resize(self.total_non_null, 0);
     }
 
     fn append_entry(&mut self, val: &[u8]) -> Option<u16> {
@@ -2209,11 +2302,12 @@ impl DirectUtf8Dict {
         let mask = new_cap - 1;
         let mut new_slots = vec![0u32; new_cap];
         for i in 0..self.entries.len() {
-            let mut slot = (fx_hash_bytes(self.entry_bytes(i)) as usize) & mask;
+            let h = fx_hash_bytes(self.entry_bytes(i));
+            let mut slot = (h as usize) & mask;
             while new_slots[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            new_slots[slot] = (i as u32) + 1;
+            new_slots[slot] = pack_dict_slot(h, i as u16);
         }
         self.slots = new_slots;
     }
@@ -2427,13 +2521,12 @@ fn encode_columns(
         }
     }
     // Longest Processing Time first (tie-break by original column index for
-    // determinism) with all-null columns last so heavy dense string columns
-    // start immediately on separate cores and light/null columns steal cleanly
-    // into the tail.
+    // determinism) on active columns with `with_max_len(1)`; isolate all-null
+    // columns behind `rayon::join` with `with_min_len(16)` so tiny null writes
+    // don't churn the scheduler or wake idle workers unnecessarily.
     active.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut work: Vec<(usize, ArrowColumnWriter)> = Vec::with_capacity(num_cols);
-    work.extend(active.into_iter().map(|(_, i, w)| (i, w)));
-    work.extend(nulls);
+    let active_work: Vec<(usize, ArrowColumnWriter)> =
+        active.into_iter().map(|(_, i, w)| (i, w)).collect();
     let encode = |(i, mut writer): (usize, ArrowColumnWriter)| {
         let descr = parquet_schema.column(i);
         if can_encode_utf8_dict_direct(schema.field(i), &descr, props) {
@@ -2448,16 +2541,40 @@ fn encode_columns(
         }
         writer.close().map(|chunk| (i, EncodedChunk::Arrow(chunk)))
     };
-    let encoded: Vec<(usize, EncodedChunk)> = encoders
-        .install(|| {
-            work.into_par_iter()
-                .with_max_len(1)
-                .map(encode)
-                .collect::<Result<_, _>>()
-        })
-        .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))?;
+    type EncodedBatch = WriteResult<Vec<(usize, EncodedChunk)>>;
+    let (active_res, null_res): (EncodedBatch, EncodedBatch) = encoders.install(|| {
+        if nulls.is_empty() {
+            (
+                active_work
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .map(encode)
+                    .collect(),
+                Ok(Vec::new()),
+            )
+        } else if active_work.is_empty() {
+            (
+                Ok(Vec::new()),
+                nulls.into_par_iter().with_min_len(16).map(encode).collect(),
+            )
+        } else {
+            rayon::join(
+                || {
+                    active_work
+                        .into_par_iter()
+                        .with_max_len(1)
+                        .map(encode)
+                        .collect()
+                },
+                || nulls.into_par_iter().with_min_len(16).map(encode).collect(),
+            )
+        }
+    });
     let mut ordered: Vec<Option<EncodedChunk>> = (0..num_cols).map(|_| None).collect();
-    for (i, chunk) in encoded {
+    for (i, chunk) in active_res.map_err(|e| ParquetError::Io(format!("encoding column: {e}")))? {
+        ordered[i] = Some(chunk);
+    }
+    for (i, chunk) in null_res.map_err(|e| ParquetError::Io(format!("encoding column: {e}")))? {
         ordered[i] = Some(chunk);
     }
     Ok(ordered
@@ -2526,6 +2643,170 @@ pub fn decode_compact_at(
     compact(src, dst_dir, opts, now_micros, COMPACT_CHUNK_ROWS)
 }
 
+/// Maximum row groups prefetched concurrently onto the existing `encoders`
+/// pool while draining strictly FIFO into the decode stage.
+const PARQUET_PREFETCH_WINDOW: usize = 3;
+
+fn batch_to_compact_chunk(
+    batch: RecordBatch,
+    vin_col: usize,
+    year_col: Option<usize>,
+) -> Result<CompactChunk, ParquetError> {
+    let vins = cast(batch.column(vin_col), &DataType::Utf8)
+        .map_err(|e| ParquetError::Io(format!("casting VIN column: {e}")))?;
+    let years = year_col
+        .map(|yi| cast(batch.column(yi), &DataType::Int32))
+        .transpose()
+        .map_err(|e| ParquetError::Io(format!("casting caller-year column to int: {e}")))?;
+    Ok(CompactChunk { vins, years })
+}
+
+fn spawn_row_group_reader(
+    spec: &FilePrefetch,
+    rg_idx: usize,
+    encoders: &rayon::ThreadPool,
+) -> mpsc::Receiver<Result<Option<CompactChunk>, ParquetError>> {
+    // Unbounded per-RG channel ensures the encoder worker never blocks on the
+    // reader/decode/writer pipeline (no deadlock even with 1 encoder thread).
+    // At most `PARQUET_PREFETCH_WINDOW` RGs are in flight at once.
+    let (tx, rx) = mpsc::channel();
+    let path = spec.path.clone();
+    let metadata = spec.metadata.clone();
+    let mask = spec.mask.clone();
+    let vin_col = spec.vin_col;
+    let year_col = spec.year_col;
+    let batch_size = spec.batch_size;
+    encoders.spawn(move || {
+        let run = || -> Result<(), ParquetError> {
+            let file = File::open(&path)
+                .map_err(|e| ParquetError::Io(format!("{}: {e}", path.display())))?;
+            let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
+                .with_row_groups(vec![rg_idx])
+                .with_projection(mask)
+                .with_batch_size(batch_size.max(1))
+                .build()
+                .map_err(|e| ParquetError::Io(format!("{}: {e}", path.display())))?;
+            for batch in reader {
+                let batch =
+                    batch.map_err(|e| ParquetError::Io(format!("reading row group: {e}")))?;
+                let chunk = batch_to_compact_chunk(batch, vin_col, year_col)?;
+                if tx.send(Ok(Some(chunk))).is_err() {
+                    return Ok(());
+                }
+            }
+            let _ = tx.send(Ok(None));
+            Ok(())
+        };
+        if let Err(e) = run() {
+            let _ = tx.send(Err(e));
+        }
+    });
+    rx
+}
+
+fn read_compact_inputs(
+    mut input: CompactInput,
+    chunk_rows: usize,
+    chunks_tx: mpsc::SyncSender<Result<CompactChunk, ParquetError>>,
+    encoders: &rayon::ThreadPool,
+) {
+    match &mut input {
+        CompactInput::Text(_) => loop {
+            let Some(chunk) = input.next(chunk_rows).transpose() else {
+                break;
+            };
+            let failed = chunk.is_err();
+            if chunks_tx.send(chunk).is_err() || failed {
+                break;
+            }
+        },
+        CompactInput::Parquet(iter) => loop {
+            if iter.state.is_none() {
+                match iter.advance_file() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        let _ = chunks_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+            let prefetch = iter
+                .state
+                .as_ref()
+                .expect("a file is open")
+                .prefetch
+                .as_ref();
+            if let Some(spec) = prefetch {
+                let num_rgs = spec.metadata.metadata().num_row_groups();
+                let mut next_rg = 0usize;
+                let mut in_flight = VecDeque::with_capacity(PARQUET_PREFETCH_WINDOW);
+                while next_rg < num_rgs && in_flight.len() < PARQUET_PREFETCH_WINDOW {
+                    in_flight.push_back(spawn_row_group_reader(spec, next_rg, encoders));
+                    next_rg += 1;
+                }
+                while let Some(rx) = in_flight.pop_front() {
+                    loop {
+                        match rx.recv() {
+                            Ok(Ok(Some(chunk))) => {
+                                if chunks_tx.send(Ok(chunk)).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(e)) => {
+                                let _ = chunks_tx.send(Err(e));
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = chunks_tx.send(Err(ParquetError::Io(
+                                    "row-group reader task terminated unexpectedly".to_string(),
+                                )));
+                                return;
+                            }
+                        }
+                    }
+                    if next_rg < num_rgs {
+                        in_flight.push_back(spawn_row_group_reader(spec, next_rg, encoders));
+                        next_rg += 1;
+                    }
+                }
+                iter.state = None;
+            } else {
+                let next = {
+                    let st = iter.state.as_mut().expect("a file is open");
+                    st.reader
+                        .next()
+                        .transpose()
+                        .map_err(|e| ParquetError::Io(format!("reading row group: {e}")))
+                        .and_then(|opt| {
+                            opt.map(|batch| {
+                                batch_to_compact_chunk(
+                                    batch,
+                                    st.decoder.vin_index(),
+                                    st.decoder.year_index(),
+                                )
+                            })
+                            .transpose()
+                        })
+                };
+                match next {
+                    Ok(Some(chunk)) => {
+                        if chunks_tx.send(Ok(chunk)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => iter.state = None,
+                    Err(e) => {
+                        let _ = chunks_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        },
+    }
+}
+
 /// One chunk of input: the VIN column as text and the caller years.
 struct CompactChunk {
     vins: ArrayRef,
@@ -2589,16 +2870,7 @@ impl CompactInput {
                 let Some((batch, decoder)) = iter.next_input()? else {
                     return Ok(None);
                 };
-                let vins = cast(batch.column(decoder.vin_index()), &DataType::Utf8)
-                    .map_err(|e| ParquetError::Io(format!("casting VIN column: {e}")))?;
-                let years = decoder
-                    .year_index()
-                    .map(|yi| cast(batch.column(yi), &DataType::Int32))
-                    .transpose()
-                    .map_err(|e| {
-                        ParquetError::Io(format!("casting caller-year column to int: {e}"))
-                    })?;
-                Ok(Some(CompactChunk { vins, years }))
+                batch_to_compact_chunk(batch, decoder.vin_index(), decoder.year_index()).map(Some)
             }
         }
     }
@@ -2800,7 +3072,7 @@ fn compact(
 ) -> Result<CompactRows, ParquetError> {
     let metas = resolve_columns(Db::embedded(), &opts.columns).map_err(ParquetError::Config)?;
     let compression = opts.compression.to_parquet();
-    let (mut input, wide) = CompactInput::open(src, opts, &metas, now_micros, chunk_rows)?;
+    let (input, wide) = CompactInput::open(src, opts, &metas, now_micros, chunk_rows)?;
     if let Some(field) = wide.fields().iter().find(|f| f.name() == VEHICLE_ID) {
         return Err(ParquetError::Config(format!(
             "input column {:?} collides with the {VEHICLE_ID} column of a compact decode; \
@@ -2868,16 +3140,9 @@ fn compact(
         .map_err(|e| ParquetError::Io(format!("starting parquet encoders: {e}")))?;
     let encoders = &encoders;
     std::thread::scope(|scope| {
-        let (chunks_tx, chunks) = mpsc::sync_channel(1);
-        let reader = scope.spawn(move || loop {
-            let Some(chunk) = input.next(chunk_rows).transpose() else {
-                break;
-            };
-            let failed = chunk.is_err();
-            if chunks_tx.send(chunk).is_err() || failed {
-                break;
-            }
-        });
+        let (chunks_tx, chunks) = mpsc::sync_channel(2);
+        let reader =
+            scope.spawn(move || read_compact_inputs(input, chunk_rows, chunks_tx, encoders));
         let (vins_tx, vins_rx) = mpsc::sync_channel(2);
         let vins = scope.spawn(move || {
             vins_sink.write_chunked_parallel(vins_rx.into_iter(), VINS_SUB_ROW_GROUP, encoders)
@@ -5609,5 +5874,210 @@ mod tests {
                 .set_column_bloom_filter_enabled(ColumnPath::from("vin"), true)
                 .build(),
         );
+    }
+
+    #[test]
+    fn fast_bytes_eq_matches_slice_eq_across_lengths_and_positions() {
+        for n in 0..=48 {
+            let a: Vec<u8> = (0..n)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
+            let b = a.clone();
+            assert!(fast_bytes_eq(&a, &b), "equal len {n}");
+            if n > 0 {
+                let mut shorter = a.clone();
+                shorter.pop();
+                assert!(!fast_bytes_eq(&a, &shorter), "len mismatch {n}");
+            }
+            for pos in 0..n {
+                let mut diff = a.clone();
+                diff[pos] ^= 1;
+                assert!(!fast_bytes_eq(&a, &diff), "diff len {n} pos {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_utf8_dict_packs_hash_tags_and_preserves_entries_across_growth() {
+        let mut dict = DirectUtf8Dict::new(4_096, DIRECT_DICT_MAX_BYTES);
+        assert!(dict.push(b"first"));
+        assert!(dict.slots.is_empty());
+        assert!(dict.push(b"first"));
+        assert!(dict.slots.is_empty());
+        assert!(dict.push(b"second"));
+        assert_eq!(dict.slots.len(), 128);
+        assert_eq!(dict.indices, vec![0, 0, 1]);
+
+        for &slot in &dict.slots {
+            if slot != 0 {
+                let idx = (slot & 0xFFFF) - 1;
+                assert!(idx < 2);
+                let h = fx_hash_bytes(dict.entry_bytes(idx as usize));
+                assert_eq!(slot & 0xFFFF_0000, (h as u32) & 0xFFFF_0000);
+            }
+        }
+
+        // Insert enough distinct entries to force multiple table doublings.
+        let vals: Vec<String> = (0..300).map(|i| format!("entry_{i:04}")).collect();
+        for v in &vals {
+            assert!(dict.push(v.as_bytes()));
+        }
+        for v in vals.iter().rev() {
+            assert!(dict.push(v.as_bytes()));
+        }
+        assert!(dict.slots.len() > 128);
+        assert_eq!(dict.entries.len(), 302);
+        for &slot in &dict.slots {
+            if slot != 0 {
+                let idx = ((slot & 0xFFFF) - 1) as usize;
+                let h = fx_hash_bytes(dict.entry_bytes(idx));
+                assert_eq!(slot & 0xFFFF_0000, (h as u32) & 0xFFFF_0000);
+            }
+        }
+        assert_eq!(dict.total_non_null, 603);
+        assert_eq!(dict.indices.len(), 603);
+        // Verify reversed lookup reused existing entry indices.
+        for (k, &entry_idx) in dict.indices[303..].iter().enumerate() {
+            assert_eq!(
+                dict.entry_bytes(entry_idx as usize),
+                vals[299 - k].as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn compact_prefetches_multi_row_group_parquet_in_order() {
+        if !loaded() {
+            return;
+        }
+        let dir = Scratch::new();
+        let src = dir.join("multi-rg.parquet");
+        let (vins, years) = mixed_corpus();
+        let vin_refs: Vec<Option<&str>> = vins.iter().map(Option::as_deref).collect();
+        let full = batch(vec![utf8("vin", &vin_refs), i32s("year", &years)]);
+        // Force >= 5 row groups so the W = 3 sliding window advances past the initial fill.
+        let rg_size = (full.num_rows() / 5).max(1);
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(rg_size))
+            .build();
+        let mut w =
+            ArrowWriter::try_new(File::create(&src).unwrap(), full.schema(), Some(props)).unwrap();
+        w.write(&full).unwrap();
+        w.close().unwrap();
+        let num_rgs = ParquetRecordBatchReaderBuilder::try_new(File::open(&src).unwrap())
+            .unwrap()
+            .metadata()
+            .num_row_groups();
+        assert!(num_rgs >= 5, "expected >= 5 row groups, got {num_rgs}");
+
+        let all = ParquetOpts {
+            columns: crate::all_public_ids(Db::embedded())
+                .into_iter()
+                .map(ColumnSpec::Id)
+                .collect(),
+            ..ParquetOpts::default()
+        };
+        let expected = wide(&src, &dir.join("wide.parquet"), all.clone());
+        let out = dir.join("compact");
+        // Small chunk_rows splits each row group into multiple chunks as well.
+        let rows = compact(&src, &out, all, NOW, (rg_size / 2).max(1)).expect("compact");
+        assert_eq!(rows.vins, vins.len());
+        assert_eq!(assert_joins_to(&out, &expected), rows.vehicles);
+
+        // Verify deadlock freedom even on a 1-thread encoder pool.
+        let one_thread = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool");
+        let metas = resolve_columns(Db::embedded(), &[ColumnSpec::from(MAKE)]).unwrap();
+        let input = CompactInput::open(&src, opts(&[MAKE]), &metas, NOW, rg_size.max(1))
+            .unwrap()
+            .0;
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut seen_rows = 0usize;
+        std::thread::scope(|scope| {
+            let reader =
+                scope.spawn(move || read_compact_inputs(input, rg_size.max(1), tx, &one_thread));
+            for chunk in rx {
+                let chunk = chunk.expect("chunk");
+                seen_rows += chunk.vins.len();
+            }
+            reader.join().unwrap();
+        });
+        assert_eq!(seen_rows, vins.len());
+    }
+
+    #[test]
+    fn encode_columns_handles_active_only_null_only_and_many_nulls() {
+        let dir = Scratch::new();
+        let encoders = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let run_case = |fields: Vec<Field>, arrays: Vec<ArrayRef>, name: &str| {
+            let schema = Arc::new(Schema::new(fields));
+            let b = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+            let dst = dir.join(name);
+            let sink = ParquetSink::with_props(schema.clone(), &dst, props.clone(), None).unwrap();
+            let (rows, written) = sink
+                .write_parallel(std::iter::once(Ok(b.clone())), 64, &encoders)
+                .expect("write_parallel");
+            assert_eq!(rows, b.num_rows());
+            written.install().expect("install");
+            assert_eq!(read_all(&dst), b);
+        };
+
+        // Active only.
+        run_case(
+            vec![
+                Field::new("a", DataType::Utf8, true),
+                Field::new("b", DataType::Utf8, true),
+            ],
+            vec![
+                Arc::new(StringArray::from(vec![Some("x"), Some("y"), Some("x")])),
+                Arc::new(StringArray::from(vec![Some("p"), None, Some("q")])),
+            ],
+            "active-only.parquet",
+        );
+        // Null only (> 16 columns to hit with_min_len(16) chunking).
+        run_case(
+            (0..20)
+                .map(|i| Field::new(format!("n{i}"), DataType::Utf8, true))
+                .collect(),
+            (0..20)
+                .map(|_| Arc::new(StringArray::from(vec![None::<&str>; 5])) as ArrayRef)
+                .collect(),
+            "null-only.parquet",
+        );
+        // Mixed active + >= 16 null columns.
+        let mut fields = vec![
+            Field::new("a0", DataType::Utf8, true),
+            Field::new("a1", DataType::Int64, true),
+        ];
+        let mut arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![
+                Some("m"),
+                Some("n"),
+                Some("m"),
+                None,
+                Some("n"),
+            ])),
+            Arc::new(arrow_array::Int64Array::from(vec![
+                Some(1),
+                Some(2),
+                None,
+                Some(4),
+                Some(5),
+            ])),
+        ];
+        for i in 0..20 {
+            fields.push(Field::new(format!("n{i}"), DataType::Utf8, true));
+            arrays.push(Arc::new(StringArray::from(vec![None::<&str>; 5])));
+        }
+        run_case(fields, arrays, "mixed.parquet");
     }
 }
