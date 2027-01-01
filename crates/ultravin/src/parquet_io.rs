@@ -4265,6 +4265,217 @@ fn decode_rle_bp_indices(
 /// fall back to `ParquetRecordBatchReader` when the row group uses any layout
 /// outside the supported non-null UTF-8 v2 fast path.
 #[cfg(unix)]
+fn snappy_read_len(src: &[u8]) -> Option<(usize, usize)> {
+    let mut len = 0u32;
+    for (i, &b) in src.iter().take(5).enumerate() {
+        let shift = i * 7;
+        if shift == 28 && b > 15 {
+            return None;
+        }
+        len |= u32::from(b & 0x7F) << shift;
+        if b & 0x80 == 0 {
+            return Some((len as usize, i + 1));
+        }
+    }
+    None
+}
+
+/// Bounds-checked raw Snappy decoder writing directly into `out`'s spare
+/// capacity (no zero-init). Returns `Ok(false)` if the encoded length does not
+/// equal `expected` so callers can fall back; returns `Err` on malformed input.
+#[cfg(unix)]
+fn decompress_snappy_fast(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    expected: usize,
+) -> Result<bool, ParquetError> {
+    let Some((dlen, hdr_len)) = snappy_read_len(src) else {
+        return Err(ParquetError::Io("malformed snappy length varint".to_string()));
+    };
+    if dlen != expected {
+        return Ok(false);
+    }
+    out.clear();
+    out.reserve(expected);
+    if expected == 0 {
+        return if hdr_len == src.len() {
+            Ok(true)
+        } else {
+            Err(ParquetError::Io("trailing bytes in empty snappy block".to_string()))
+        };
+    }
+
+    // SAFETY: `ip..src_end` is within `src`; `dst_base..dst_end` covers `expected`
+    // reserved (uninitialized) bytes of `out`. We never create `&mut [u8]` over
+    // uninitialized memory and only call `out.set_len(expected)` after verifying
+    // `op == dst_end`.
+    unsafe {
+        let mut ip = src.as_ptr().add(hdr_len);
+        let src_end = src.as_ptr().add(src.len());
+        let dst_base = out.as_mut_ptr();
+        let mut op = dst_base;
+        let dst_end = dst_base.add(expected);
+
+        while ip < src_end {
+            let tag = *ip;
+            ip = ip.add(1);
+            match tag & 3 {
+                0 => {
+                    // Literal.
+                    let code = (tag >> 2) as usize;
+                    let lit_len = if code < 60 {
+                        code + 1
+                    } else {
+                        let nb = code - 59; // 1..=4
+                        if (src_end.offset_from(ip) as usize) < nb {
+                            return Err(ParquetError::Io(
+                                "truncated snappy literal length".to_string(),
+                            ));
+                        }
+                        let mut v = 0u32;
+                        for k in 0..nb {
+                            v |= u32::from(*ip.add(k)) << (k * 8);
+                        }
+                        ip = ip.add(nb);
+                        (v as usize).saturating_add(1)
+                    };
+                    let src_rem = src_end.offset_from(ip) as usize;
+                    let dst_rem = dst_end.offset_from(op) as usize;
+                    if lit_len <= 16 && src_rem >= 16 && dst_rem >= 16 {
+                        op.cast::<u128>()
+                            .write_unaligned(ip.cast::<u128>().read_unaligned());
+                        ip = ip.add(lit_len);
+                        op = op.add(lit_len);
+                    } else {
+                        if lit_len > src_rem || lit_len > dst_rem {
+                            return Err(ParquetError::Io(
+                                "snappy literal out of bounds".to_string(),
+                            ));
+                        }
+                        std::ptr::copy_nonoverlapping(ip, op, lit_len);
+                        ip = ip.add(lit_len);
+                        op = op.add(lit_len);
+                    }
+                }
+                1 => {
+                    // Copy with 1-byte offset (len 4..=11, offset 1..=2047).
+                    if ip >= src_end {
+                        return Err(ParquetError::Io(
+                            "truncated snappy copy1 offset".to_string(),
+                        ));
+                    }
+                    let len = (((tag >> 2) & 7) as usize) + 4;
+                    let offset = (((tag >> 5) as usize) << 8) | (*ip as usize);
+                    ip = ip.add(1);
+                    let written = op.offset_from(dst_base) as usize;
+                    let dst_rem = dst_end.offset_from(op) as usize;
+                    if offset == 0 || offset > written || len > dst_rem {
+                        return Err(ParquetError::Io(
+                            "malformed snappy copy1 offset/length".to_string(),
+                        ));
+                    }
+                    if offset >= 16 && dst_rem >= 16 {
+                        let csrc = op.sub(offset);
+                        op.cast::<u128>()
+                            .write_unaligned(csrc.cast::<u128>().read_unaligned());
+                        op = op.add(len);
+                        // Fuse immediately-following short literal (< 16 B).
+                        if ip < src_end {
+                            let nt = *ip;
+                            if (nt & 3) == 0 && (nt >> 2) < 16 {
+                                let nlen = ((nt >> 2) as usize) + 1;
+                                if (src_end.offset_from(ip) as usize) >= 17
+                                    && (dst_end.offset_from(op) as usize) >= 16
+                                {
+                                    let lsrc = ip.add(1);
+                                    op.cast::<u128>()
+                                        .write_unaligned(lsrc.cast::<u128>().read_unaligned());
+                                    ip = lsrc.add(nlen);
+                                    op = op.add(nlen);
+                                }
+                            }
+                        }
+                    } else if offset >= len {
+                        std::ptr::copy_nonoverlapping(op.sub(offset), op, len);
+                        op = op.add(len);
+                    } else {
+                        let csrc = op.sub(offset);
+                        for i in 0..len {
+                            *op.add(i) = *csrc.add(i);
+                        }
+                        op = op.add(len);
+                    }
+                }
+                2 => {
+                    // Copy with 2-byte offset (len 1..=64).
+                    if (src_end.offset_from(ip) as usize) < 2 {
+                        return Err(ParquetError::Io(
+                            "truncated snappy copy2 offset".to_string(),
+                        ));
+                    }
+                    let len = ((tag >> 2) as usize) + 1;
+                    let offset = u16::from_le(ip.cast::<u16>().read_unaligned()) as usize;
+                    ip = ip.add(2);
+                    let written = op.offset_from(dst_base) as usize;
+                    let dst_rem = dst_end.offset_from(op) as usize;
+                    if offset == 0 || offset > written || len > dst_rem {
+                        return Err(ParquetError::Io(
+                            "malformed snappy copy2 offset/length".to_string(),
+                        ));
+                    }
+                    if len <= 16 && offset >= 16 && dst_rem >= 16 {
+                        op.cast::<u128>()
+                            .write_unaligned(op.sub(offset).cast::<u128>().read_unaligned());
+                    } else if offset >= len {
+                        std::ptr::copy_nonoverlapping(op.sub(offset), op, len);
+                    } else {
+                        let csrc = op.sub(offset);
+                        for i in 0..len {
+                            *op.add(i) = *csrc.add(i);
+                        }
+                    }
+                    op = op.add(len);
+                }
+                _ => {
+                    // Copy with 4-byte offset (len 1..=64).
+                    if (src_end.offset_from(ip) as usize) < 4 {
+                        return Err(ParquetError::Io(
+                            "truncated snappy copy4 offset".to_string(),
+                        ));
+                    }
+                    let len = ((tag >> 2) as usize) + 1;
+                    let offset = u32::from_le(ip.cast::<u32>().read_unaligned()) as usize;
+                    ip = ip.add(4);
+                    let written = op.offset_from(dst_base) as usize;
+                    let dst_rem = dst_end.offset_from(op) as usize;
+                    if offset == 0 || offset > written || len > dst_rem {
+                        return Err(ParquetError::Io(
+                            "malformed snappy copy4 offset/length".to_string(),
+                        ));
+                    }
+                    if offset >= len {
+                        std::ptr::copy_nonoverlapping(op.sub(offset), op, len);
+                    } else {
+                        let csrc = op.sub(offset);
+                        for i in 0..len {
+                            *op.add(i) = *csrc.add(i);
+                        }
+                    }
+                    op = op.add(len);
+                }
+            }
+        }
+        if op != dst_end {
+            return Err(ParquetError::Io(
+                "snappy output length mismatch".to_string(),
+            ));
+        }
+        out.set_len(expected);
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
 fn try_stream_rg_v2_strings(
     file: &File,
     metadata: &ArrowReaderMetadata,
@@ -4387,7 +4598,6 @@ fn try_stream_rg_v2_strings(
     }
 
     // Pass 2: decompress & decode straight into `batch_size`-capped `StringArray`s.
-    let mut decoder = snap::raw::Decoder::new();
     let mut uncomp_buf = Vec::<u8>::new();
     let mut dict_bytes = Vec::<u8>::new();
     let mut dict_offs = Vec::<(u32, u32)>::new();
@@ -4444,19 +4654,10 @@ fn try_stream_rg_v2_strings(
                 let payload = match compression {
                     Compression::UNCOMPRESSED => src,
                     Compression::SNAPPY => {
-                        let dlen = snap::raw::decompress_len(src).map_err(|e| {
-                            ParquetError::Io(format!("snappy dictionary length: {e}"))
-                        })?;
-                        if dlen != *uncomp_size {
+                        if !decompress_snappy_fast(src, &mut uncomp_buf, *uncomp_size)? {
                             return Ok(false);
                         }
-                        if uncomp_buf.len() < dlen {
-                            uncomp_buf.resize(dlen, 0);
-                        }
-                        decoder
-                            .decompress(src, &mut uncomp_buf[..dlen])
-                            .map_err(|e| ParquetError::Io(format!("snappy dictionary: {e}")))?;
-                        &uncomp_buf[..dlen]
+                        &uncomp_buf[..*uncomp_size]
                     }
                     _ => return Ok(false),
                 };
@@ -4496,18 +4697,10 @@ fn try_stream_rg_v2_strings(
                 let src = &raw[page.data_start + levels_len..page.data_end];
                 let expected = uncomp_size - levels_len;
                 let payload = if *is_compressed && compression == Compression::SNAPPY {
-                    let dlen = snap::raw::decompress_len(src)
-                        .map_err(|e| ParquetError::Io(format!("snappy page length: {e}")))?;
-                    if dlen != expected {
+                    if !decompress_snappy_fast(src, &mut uncomp_buf, expected)? {
                         return Ok(false);
                     }
-                    if uncomp_buf.len() < dlen {
-                        uncomp_buf.resize(dlen, 0);
-                    }
-                    decoder
-                        .decompress(src, &mut uncomp_buf[..dlen])
-                        .map_err(|e| ParquetError::Io(format!("snappy page: {e}")))?;
-                    &uncomp_buf[..dlen]
+                    &uncomp_buf[..expected]
                 } else {
                     if src.len() != expected {
                         return Ok(false);
@@ -4518,6 +4711,8 @@ fn try_stream_rg_v2_strings(
                     // PLAIN BYTE_ARRAY
                     let mut pos = 0usize;
                     let mut rem = *num_values;
+                    let p_len = payload.len();
+                    let p_ptr = payload.as_ptr();
                     while rem > 0 {
                         if cur_rows == batch_size
                             && !flush_chunk(&mut values, &mut offsets, &mut cur_rows)?
@@ -4526,32 +4721,81 @@ fn try_stream_rg_v2_strings(
                         }
                         let take = rem.min(batch_size - cur_rows);
                         offsets.reserve(take);
-                        values.reserve(payload.len().saturating_sub(pos).min(take * 21));
+                        values.reserve(p_len.saturating_sub(pos).min(take * 21));
+                        let mut v_len = values.len();
+                        let mut v_cap = values.capacity();
+                        let mut v_ptr = values.as_mut_ptr();
+                        let mut o_len = offsets.len();
+                        let o_ptr = offsets.as_mut_ptr();
                         for _ in 0..take {
-                            let Some(lb) = payload.get(pos..pos + 4) else {
+                            if p_len.saturating_sub(pos) < 4 {
+                                // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+                                unsafe {
+                                    values.set_len(v_len);
+                                    offsets.set_len(o_len);
+                                }
                                 return Err(ParquetError::Io(
                                     "truncated PLAIN string length".to_string(),
                                 ));
-                            };
-                            let slen = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
+                            }
+                            // SAFETY: `pos + 4 <= p_len`.
+                            let slen =
+                                u32::from_le(unsafe { p_ptr.add(pos).cast::<u32>().read_unaligned() })
+                                    as usize;
                             pos += 4;
-                            let Some(s) = payload.get(pos..pos + slen) else {
+                            if p_len - pos < slen {
+                                // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+                                unsafe {
+                                    values.set_len(v_len);
+                                    offsets.set_len(o_len);
+                                }
                                 return Err(ParquetError::Io(
                                     "truncated PLAIN string bytes".to_string(),
                                 ));
-                            };
-                            pos += slen;
-                            if values
-                                .len()
+                            }
+                            let Some(new_vlen) = v_len
                                 .checked_add(slen)
-                                .is_none_or(|n| n > i32::MAX as usize)
-                            {
+                                .filter(|&n| n <= i32::MAX as usize)
+                            else {
+                                // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+                                unsafe {
+                                    values.set_len(v_len);
+                                    offsets.set_len(o_len);
+                                }
                                 return Err(ParquetError::Io(
                                     "VIN batch exceeds 2 GiB offset limit".to_string(),
                                 ));
+                            };
+                            if new_vlen > v_cap {
+                                // SAFETY: `values[..v_len]` is initialized.
+                                unsafe { values.set_len(v_len) };
+                                values.reserve(slen);
+                                v_ptr = values.as_mut_ptr();
+                                v_cap = values.capacity();
                             }
-                            values.extend_from_slice(s);
-                            offsets.push(values.len() as i32);
+                            // SAFETY: `pos + slen <= p_len`, `new_vlen <= v_cap`,
+                            // and `o_len < offsets.capacity()`.
+                            unsafe {
+                                let src_s = p_ptr.add(pos);
+                                let dst_s = v_ptr.add(v_len);
+                                if slen == 17 {
+                                    dst_s
+                                        .cast::<u128>()
+                                        .write_unaligned(src_s.cast::<u128>().read_unaligned());
+                                    *dst_s.add(16) = *src_s.add(16);
+                                } else {
+                                    std::ptr::copy_nonoverlapping(src_s, dst_s, slen);
+                                }
+                                o_ptr.add(o_len).write(new_vlen as i32);
+                            }
+                            pos += slen;
+                            v_len = new_vlen;
+                            o_len += 1;
+                        }
+                        // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+                        unsafe {
+                            values.set_len(v_len);
+                            offsets.set_len(o_len);
                         }
                         cur_rows += take;
                         rem -= take;
@@ -10928,5 +11172,106 @@ mod tests {
             }
         }
         assert_eq!(rows, 50);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decompress_snappy_fast_matches_snap_reference_and_rejects_malformed() {
+        let mut enc = snap::raw::Encoder::new();
+        let mut out = Vec::new();
+        let check = |raw: &[u8], out: &mut Vec<u8>, enc: &mut snap::raw::Encoder| {
+            let comp = enc.compress_vec(raw).expect("compress");
+            assert!(decompress_snappy_fast(&comp, out, raw.len()).expect("decompress"));
+            assert_eq!(out.as_slice(), raw);
+            // Wrong expected length returns Ok(false).
+            assert!(!decompress_snappy_fast(&comp, out, raw.len() + 1).expect("mismatch"));
+        };
+
+        // Empty and literal lengths 1..=60 and >60 (extended 1-byte / 2-byte).
+        check(b"", &mut out, &mut enc);
+        let pseudo: Vec<u8> = (0..1024).map(|i| (i * 73 + 19) as u8).collect();
+        for len in (1..=65).chain([128, 255, 256, 300, 1024]) {
+            check(&pseudo[..len], &mut out, &mut enc);
+        }
+
+        // Overlapping RLE copies for offsets 1, 2, 3, 4, 7, 8.
+        for offset in [1usize, 2, 3, 4, 7, 8] {
+            let pat: Vec<u8> = (0..offset).map(|i| b'A' + i as u8).collect();
+            let raw: Vec<u8> = pat.iter().copied().cycle().take(128).collect();
+            check(&raw, &mut out, &mut enc);
+        }
+
+        // Copy1 (offset < 2048), Copy2 (offset >= 2048), and direct Copy1+short literal fusion.
+        let mut copy1_lit = Vec::new();
+        copy1_lit.extend_from_slice(b"1HGCM82633A004352");
+        copy1_lit.extend_from_slice(b"1HGCM82633A004353");
+        copy1_lit.extend_from_slice(b"1HGCM82633A004354");
+        check(&copy1_lit, &mut out, &mut enc);
+
+        let mut scratch = SnappyScratch::default();
+        let mut vins = Vec::new();
+        for i in 0..40u8 {
+            let mut v = *b"1HGCM82633A004350";
+            v[15] = b'0' + (i / 10);
+            v[16] = b'0' + (i % 10);
+            vins.extend_from_slice(&v);
+        }
+        let (vins_comp, vins_uncomp) = compress_vins_17_snappy(&vins, 40, &[], &mut scratch);
+        let vins_ref = snap::raw::Decoder::new()
+            .decompress_vec(&vins_comp)
+            .expect("ref");
+        assert!(decompress_snappy_fast(&vins_comp, &mut out, vins_uncomp).expect("vins"));
+        assert_eq!(out, vins_ref);
+
+        // Copy2 (offset > 2048) and Copy4 (offset > 65535).
+        let mut copy2 = (0..3000u32).map(|i| (i * 31 + 7) as u8).collect::<Vec<_>>();
+        let head2 = copy2[..64].to_vec();
+        copy2.extend_from_slice(&head2);
+        check(&copy2, &mut out, &mut enc);
+
+        // Manually crafted Copy4 (tag 0x03 | ((len-1)<<2)) referencing offset 70000.
+        let mut copy4_raw = vec![0xAAu8; 70_020];
+        for (i, b) in copy4_raw.iter_mut().take(32).enumerate() {
+            *b = i as u8;
+        }
+        copy4_raw.extend_from_slice(&(0..20u8).collect::<Vec<_>>());
+        let mut copy4_comp = Vec::new();
+        let mut n = copy4_raw.len() as u32;
+        loop {
+            let mut byte = (n & 0x7F) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            copy4_comp.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        // Literal of 70_020 bytes: code 62 (3-byte length).
+        copy4_comp.push(62 << 2);
+        copy4_comp.extend_from_slice(&(70_019u32).to_le_bytes()[..3]);
+        copy4_comp.extend_from_slice(&copy4_raw[..70_020]);
+        // Copy4 of length 20 from offset 70_020.
+        copy4_comp.push((19 << 2) | 3);
+        copy4_comp.extend_from_slice(&(70_020u32).to_le_bytes());
+        assert!(decompress_snappy_fast(&copy4_comp, &mut out, copy4_raw.len()).expect("copy4"));
+        assert_eq!(out, copy4_raw);
+
+        // Malformed inputs.
+        assert!(decompress_snappy_fast(&[], &mut out, 0).is_err());
+        assert!(decompress_snappy_fast(&[0x80, 0x80, 0x80, 0x80, 0x80], &mut out, 0).is_err());
+        assert!(decompress_snappy_fast(&[0, 1], &mut out, 0).is_err());
+        // Copy1 with offset 0.
+        assert!(decompress_snappy_fast(&[4, 0x01, 0x00], &mut out, 4).is_err());
+        // Copy1 with offset > written.
+        assert!(decompress_snappy_fast(&[5, 0x00, b'a', 0x01, 0x02], &mut out, 5).is_err());
+        // Truncated literal.
+        assert!(decompress_snappy_fast(&[5, 0x10, b'a'], &mut out, 5).is_err());
+        // Short output length mismatch.
+        assert!(decompress_snappy_fast(&[5, 0x00, b'a'], &mut out, 5).is_err());
+        // Truncated copy2/copy4.
+        assert!(decompress_snappy_fast(&[2, 0x02, 0x01], &mut out, 2).is_err());
+        assert!(decompress_snappy_fast(&[2, 0x03, 0x01, 0x00], &mut out, 2).is_err());
     }
 }
