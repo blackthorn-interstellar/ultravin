@@ -47,21 +47,23 @@ pub fn felement_attribute_value<'a>(
     }
 }
 
-/// Rewrite every `XXX` item value in place, and scrub every value. Most
-/// values are lookup names, whose tables already know which need scrubbing.
-pub fn resolve_xxx<'a>(db: &'a Db, items: &mut [DecodingItem<'a>]) {
-    let lookup = db.lookup_resolver();
-    for it in items.iter_mut() {
-        if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-            it.value = match element_lookup_tag(it.element_id) {
-                Some(tag) => parse_id(&it.attribute_id)
-                    .and_then(|id| lookup.scrubbed(tag, id))
-                    .unwrap_or_default(),
-                None => crate::scrub_value(it.attribute_id.clone()),
-            };
-        } else {
-            crate::scrub_value_in_place(&mut it.value);
+/// Resolve and scrub one item's value without writing back into `it.value`.
+/// Owned non-`"XXX"` values are moved out via [`crate::take_cow_fast`];
+/// `"XXX"` values leave `it.value` borrowed so clearing the item vec is free.
+#[inline(always)]
+pub(crate) fn resolve_item_value<'a>(
+    lookup: &crate::db::LookupResolver<'a>,
+    it: &mut DecodingItem<'a>,
+) -> Cow<'a, str> {
+    if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+        match element_lookup_tag(it.element_id) {
+            Some(tag) => parse_id(&it.attribute_id)
+                .and_then(|id| lookup.scrubbed(tag, id))
+                .unwrap_or_default(),
+            None => crate::scrub_value(it.attribute_id.clone()),
         }
+    } else {
+        crate::scrub_value(crate::take_cow_fast(&mut it.value))
     }
 }
 

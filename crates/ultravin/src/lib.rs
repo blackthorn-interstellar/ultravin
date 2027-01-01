@@ -349,6 +349,7 @@ pub(crate) fn scrub_value(v: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, 
 }
 
 /// Scrub line-control bytes in place without moving `Cow` on clean values.
+#[cfg(feature = "arrow")]
 #[inline]
 pub(crate) fn scrub_value_in_place(v: &mut std::borrow::Cow<'_, str>) {
     if has_line_control(v.as_bytes()) {
@@ -3391,7 +3392,6 @@ impl<'a> RawResult<'a> {
 
     fn full(mut self) -> DecodeResult<'a> {
         let defaults = self.default_records();
-        resolve::resolve_xxx(self.db, &mut self.items);
         DecodeResult {
             vin: self.vin,
             wmi: self.wmi,
@@ -3736,7 +3736,6 @@ impl<'a> RawResult<'a> {
         mut elements: Vec<DecodedElement<'a>>,
         workspace: &mut DecodeWorkspace<'a>,
     ) -> DecodeResult<'a> {
-        resolve::resolve_xxx(self.db, &mut self.items);
         let owned = project_reusing(self.db, &mut self.items, defaults, &mut elements);
         let result = DecodeResult {
             vin: self.vin,
@@ -4468,6 +4467,7 @@ fn project_into<'a>(
         elements::OwnedInline::UNKNOWN
     };
     elements.reserve(placed_count + mask.count_ones() as usize);
+    let lookup = db.lookup_resolver();
     let base = elements.len();
     let mut out_idx = base;
     // SAFETY: `reserve` allocated at least `placed_count + mask.count_ones()`
@@ -4494,8 +4494,8 @@ fn project_into<'a>(
                 let index = usize::from(*item_at.get_unchecked(rank as usize).assume_init_ref());
                 let it = items.get_unchecked_mut(index);
                 let meta = meta_by_rank.get_unchecked(rank as usize);
-                let el = projected_item(meta, it);
-                if elements::has_owned_text(&el) {
+                let (el, is_owned) = projected_item(&lookup, meta, it);
+                if is_owned {
                     owned.record(out_idx);
                 }
                 out.write(el);
@@ -4505,8 +4505,8 @@ fn project_into<'a>(
                     for &(dup_rank, dup_idx) in &dups[..dup_len] {
                         if u32::from(dup_rank) == rank {
                             let dit = items.get_unchecked_mut(usize::from(dup_idx));
-                            let el = projected_item(meta, dit);
-                            if elements::has_owned_text(&el) {
+                            let (el, is_owned) = projected_item(&lookup, meta, dit);
+                            if is_owned {
                                 owned.record(out_idx);
                             }
                             out.write(el);
@@ -4544,6 +4544,7 @@ fn project_into_slow<'a>(
     let mut order = ProjectionOrderScratch::take();
     fill_projection_order(&mut order, db, items);
     let projection_meta = db.projection_meta_lookup();
+    let lookup = db.lookup_resolver();
     let mut next = 0usize;
     let mut written = 0usize;
     let mut remaining_mask = mask;
@@ -4570,8 +4571,8 @@ fn project_into_slow<'a>(
             break;
         };
         if let Some(meta) = projection_meta(it.element_id) {
-            let el = projected_item(meta, it);
-            if elements::has_owned_text(&el) {
+            let (el, is_owned) = projected_item(&lookup, meta, it);
+            if is_owned {
                 owned.record(base + written);
             }
             spare[written].write(el);
@@ -4584,32 +4585,46 @@ fn project_into_slow<'a>(
 }
 
 #[inline(always)]
-fn take_cow_fast<'a>(cow: &mut std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+pub(crate) fn take_cow_fast<'a>(cow: &mut std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
     match *cow {
         std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s),
         std::borrow::Cow::Owned(_) => std::mem::take(cow),
     }
 }
 
-/// An item's output element, moving its owned text out of the item.
+#[cold]
+#[inline(never)]
+fn clone_correction_attr<'a>(value: &std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+    value.clone()
+}
+
+/// An item's output element, resolving `"XXX"` / scrubbing and moving owned
+/// text out of the item. Returns `(element, has_owned_text)`.
 #[inline(always)]
 fn projected_item<'a>(
+    lookup: &db::LookupResolver<'a>,
     meta: &'a db::ProjectionMeta,
     it: &mut decode::DecodingItem<'a>,
-) -> DecodedElement<'a> {
-    let value = take_cow_fast(&mut it.value);
+) -> (DecodedElement<'a>, bool) {
+    let value = resolve::resolve_item_value(lookup, it);
     let mut attribute_id = take_cow_fast(&mut it.attribute_id);
+    let source = take_cow_fast(&mut it.source);
     // Owned correction rows defer cloning `value` into `attribute_id` until
     // full projection needs it (see `append_correction`).
-    if attribute_id.is_empty() && !value.is_empty() && it.source == "Corrections" {
-        attribute_id = value.clone();
+    if attribute_id.is_empty()
+        && !value.is_empty()
+        && simd::eq_bytes_9_to_16::<11>(source.as_ref(), b"Corrections")
+    {
+        attribute_id = clone_correction_attr(&value);
     }
-    let source = take_cow_fast(&mut it.source);
     let keys = take_cow_fast(&mut it.keys);
-    DecodedElement {
+    let is_owned = matches!(value, std::borrow::Cow::Owned(_))
+        | matches!(attribute_id, std::borrow::Cow::Owned(_))
+        | matches!(source, std::borrow::Cow::Owned(_))
+        | matches!(keys, std::borrow::Cow::Owned(_));
+    let el = DecodedElement {
         group_name: &meta.group_name,
         variable: &meta.variable,
-        // `resolve_xxx` already scrubbed it.
         value,
         element_id: it.element_id,
         attribute_id,
@@ -4623,7 +4638,8 @@ fn projected_item<'a>(
         created_on: opt_i64(it.created_on),
         wmi_id: opt_i32(it.wmi_id),
         to_be_qced: it.to_be_qced,
-    }
+    };
+    (el, is_owned)
 }
 
 fn project_reusing<'a>(
