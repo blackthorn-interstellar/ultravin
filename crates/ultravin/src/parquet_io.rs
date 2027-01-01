@@ -249,8 +249,10 @@ fn expand_src(src: &Path) -> Result<Vec<PathBuf>, ParquetError> {
 /// independently onto the encoder pool without re-parsing the footer.
 struct FilePrefetch {
     path: PathBuf,
+    file: Arc<File>,
     metadata: ArrowReaderMetadata,
     mask: ProjectionMask,
+    vin_file_col: usize,
     vin_col: usize,
     year_col: Option<usize>,
     batch_size: usize,
@@ -284,6 +286,13 @@ impl FileState {
                 ParquetError::Io(format!("{}: reading parquet footer: {e}", path.display()))
             })?;
         let num_row_groups = arrow_meta.metadata().num_row_groups();
+        let prefetch_file = (num_row_groups >= 2)
+            .then(|| {
+                File::open(path)
+                    .map(Arc::new)
+                    .map_err(|e| ParquetError::Io(format!("{}: {e}", path.display())))
+            })
+            .transpose()?;
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta.clone());
         let schema = builder.schema().clone();
 
@@ -365,10 +374,12 @@ impl FileState {
             opts.dictionary,
         )?;
 
-        let prefetch = (num_row_groups >= 2).then(|| FilePrefetch {
+        let prefetch = prefetch_file.map(|file| FilePrefetch {
             path: path.to_path_buf(),
+            file,
             metadata: arrow_meta,
             mask,
+            vin_file_col: vin_idx,
             vin_col,
             year_col,
             batch_size,
@@ -3922,6 +3933,676 @@ fn batch_to_compact_chunk(
     Ok(CompactChunk { vins, years })
 }
 
+struct ThriftCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ThriftCursor<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    #[inline]
+    fn read_varint(&mut self) -> Option<u64> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = self.read_u8()?;
+            out |= u64::from(b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                return Some(out);
+            }
+            shift += 7;
+            if shift >= 70 {
+                return None;
+            }
+        }
+    }
+
+    #[inline]
+    fn read_i32_zigzag(&mut self) -> Option<i32> {
+        let v = self.read_varint()?;
+        let z = v as u32;
+        Some(((z >> 1) as i32) ^ -((z & 1) as i32))
+    }
+
+    #[inline]
+    fn read_field_header(&mut self, last_id: &mut i16) -> Option<Option<(i16, u8)>> {
+        let b = self.read_u8()?;
+        if b == 0 {
+            return Some(None);
+        }
+        let delta = (b >> 4) as i16;
+        let ftype = b & 0x0F;
+        let id = if delta == 0 {
+            let z = self.read_varint()?;
+            ((z >> 1) as i16) ^ -((z & 1) as i16)
+        } else {
+            *last_id + delta
+        };
+        *last_id = id;
+        Some(Some((id, ftype)))
+    }
+
+    fn skip_field(&mut self, ftype: u8) -> Option<()> {
+        match ftype {
+            1 | 2 => Some(()), // BOOL_TRUE / BOOL_FALSE (no payload)
+            3 => {
+                self.read_u8()?;
+                Some(())
+            }
+            4 | 5 | 6 => {
+                self.read_varint()?;
+                Some(())
+            }
+            7 => {
+                // DOUBLE
+                self.pos = self.pos.checked_add(8)?;
+                (self.pos <= self.buf.len()).then_some(())
+            }
+            8 => {
+                // BINARY / STRING
+                let len = usize::try_from(self.read_varint()?).ok()?;
+                self.pos = self.pos.checked_add(len)?;
+                (self.pos <= self.buf.len()).then_some(())
+            }
+            9 | 10 => {
+                // LIST / SET
+                let hdr = self.read_u8()?;
+                let elem_type = hdr & 0x0F;
+                let count = if (hdr >> 4) == 0x0F {
+                    usize::try_from(self.read_varint()?).ok()?
+                } else {
+                    usize::from(hdr >> 4)
+                };
+                for _ in 0..count {
+                    self.skip_field(elem_type)?;
+                }
+                Some(())
+            }
+            11 => {
+                // MAP
+                let count = usize::try_from(self.read_varint()?).ok()?;
+                if count > 0 {
+                    let kv = self.read_u8()?;
+                    let kt = kv >> 4;
+                    let vt = kv & 0x0F;
+                    for _ in 0..count {
+                        self.skip_field(kt)?;
+                        self.skip_field(vt)?;
+                    }
+                }
+                Some(())
+            }
+            12 => {
+                // STRUCT
+                let mut last = 0i16;
+                while let Some((_id, ft)) = self.read_field_header(&mut last)? {
+                    self.skip_field(ft)?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+enum ParsedPageHeader {
+    Dict {
+        uncomp_size: usize,
+        comp_size: usize,
+        num_values: usize,
+        encoding: i32,
+    },
+    DataV2 {
+        uncomp_size: usize,
+        comp_size: usize,
+        num_values: usize,
+        num_nulls: i32,
+        num_rows: usize,
+        encoding: i32,
+        def_len: usize,
+        rep_len: usize,
+        is_compressed: bool,
+    },
+}
+
+fn parse_page_header(buf: &[u8]) -> Option<(ParsedPageHeader, usize)> {
+    let mut cur = ThriftCursor::new(buf);
+    let mut last = 0i16;
+    let mut page_type = None;
+    let mut uncomp_size = None;
+    let mut comp_size = None;
+    let mut dict_hdr = None;
+    let mut v2_hdr = None;
+    while let Some((id, ft)) = cur.read_field_header(&mut last)? {
+        match (id, ft) {
+            (1, 5) => page_type = Some(cur.read_i32_zigzag()?),
+            (2, 5) => uncomp_size = usize::try_from(cur.read_i32_zigzag()?).ok(),
+            (3, 5) => comp_size = usize::try_from(cur.read_i32_zigzag()?).ok(),
+            (7, 12) => {
+                let mut sub = 0i16;
+                let mut num_values = None;
+                let mut encoding = None;
+                while let Some((sid, sft)) = cur.read_field_header(&mut sub)? {
+                    match (sid, sft) {
+                        (1, 5) => num_values = usize::try_from(cur.read_i32_zigzag()?).ok(),
+                        (2, 5) => encoding = Some(cur.read_i32_zigzag()?),
+                        _ => cur.skip_field(sft)?,
+                    }
+                }
+                dict_hdr = Some((num_values?, encoding?));
+            }
+            (8, 12) => {
+                let mut sub = 0i16;
+                let mut num_values = None;
+                let mut num_nulls = None;
+                let mut num_rows = None;
+                let mut encoding = None;
+                let mut def_len = None;
+                let mut rep_len = None;
+                let mut is_compressed = true;
+                while let Some((sid, sft)) = cur.read_field_header(&mut sub)? {
+                    match (sid, sft) {
+                        (1, 5) => num_values = usize::try_from(cur.read_i32_zigzag()?).ok(),
+                        (2, 5) => num_nulls = Some(cur.read_i32_zigzag()?),
+                        (3, 5) => num_rows = usize::try_from(cur.read_i32_zigzag()?).ok(),
+                        (4, 5) => encoding = Some(cur.read_i32_zigzag()?),
+                        (5, 5) => def_len = usize::try_from(cur.read_i32_zigzag()?).ok(),
+                        (6, 5) => rep_len = usize::try_from(cur.read_i32_zigzag()?).ok(),
+                        (7, 1) => is_compressed = true,
+                        (7, 2) => is_compressed = false,
+                        _ => cur.skip_field(sft)?,
+                    }
+                }
+                v2_hdr = Some((
+                    num_values?,
+                    num_nulls?,
+                    num_rows?,
+                    encoding?,
+                    def_len?,
+                    rep_len?,
+                    is_compressed,
+                ));
+            }
+            _ => cur.skip_field(ft)?,
+        }
+    }
+    let uncomp_size = uncomp_size?;
+    let comp_size = comp_size?;
+    let hdr = match page_type? {
+        2 => {
+            let (num_values, encoding) = dict_hdr?;
+            ParsedPageHeader::Dict {
+                uncomp_size,
+                comp_size,
+                num_values,
+                encoding,
+            }
+        }
+        3 => {
+            let (num_values, num_nulls, num_rows, encoding, def_len, rep_len, is_compressed) =
+                v2_hdr?;
+            ParsedPageHeader::DataV2 {
+                uncomp_size,
+                comp_size,
+                num_values,
+                num_nulls,
+                num_rows,
+                encoding,
+                def_len,
+                rep_len,
+                is_compressed,
+            }
+        }
+        _ => return None,
+    };
+    Some((hdr, cur.pos))
+}
+
+/// Decode `num_values` Parquet RLE/bit-packed dictionary indices into `out`.
+fn decode_rle_bp_indices(
+    payload: &[u8],
+    num_values: usize,
+    dict_len: usize,
+    out: &mut Vec<u32>,
+) -> Option<()> {
+    out.clear();
+    out.reserve(num_values);
+    let bit_width = *payload.first()?;
+    if bit_width > 32 {
+        return None;
+    }
+    if bit_width == 0 {
+        if dict_len == 0 && num_values > 0 {
+            return None;
+        }
+        out.resize(num_values, 0);
+        return Some(());
+    }
+    let bw = usize::from(bit_width);
+    let byte_width = bw.div_ceil(8);
+    let mask = if bw == 32 { u32::MAX } else { (1u32 << bw) - 1 };
+    let mut pos = 1usize;
+    let mut remaining = num_values;
+    while remaining > 0 {
+        let mut hdr = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = *payload.get(pos)?;
+            pos += 1;
+            hdr |= u64::from(b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 63 {
+                return None;
+            }
+        }
+        if hdr & 1 == 0 {
+            let count = usize::try_from(hdr >> 1).ok()?.min(remaining);
+            if count == 0 || pos + byte_width > payload.len() {
+                return None;
+            }
+            let mut val = 0u32;
+            for j in 0..byte_width {
+                val |= u32::from(payload[pos + j]) << (j * 8);
+            }
+            pos += byte_width;
+            if (val as usize) >= dict_len {
+                return None;
+            }
+            out.resize(out.len() + count, val);
+            remaining -= count;
+        } else {
+            let groups = usize::try_from(hdr >> 1).ok()?;
+            if groups == 0 {
+                return None;
+            }
+            let total_vals = groups.checked_mul(8)?;
+            let total_bytes = groups.checked_mul(bw)?;
+            let end = pos.checked_add(total_bytes)?;
+            if end > payload.len() {
+                return None;
+            }
+            let mut acc = 0u64;
+            let mut bits = 0usize;
+            let mut bp = pos;
+            let take = total_vals.min(remaining);
+            for _ in 0..take {
+                while bits < bw {
+                    acc |= u64::from(payload[bp]) << bits;
+                    bp += 1;
+                    bits += 8;
+                }
+                let val = (acc as u32) & mask;
+                if (val as usize) >= dict_len {
+                    return None;
+                }
+                out.push(val);
+                acc >>= bw;
+                bits -= bw;
+            }
+            pos = end;
+            remaining -= take;
+        }
+    }
+    Some(())
+}
+
+/// Fast direct single-column `DATA_PAGE_V2` (`PLAIN` + `RLE_DICTIONARY`) reader
+/// using stateless Unix `pread` on a shared `Arc<File>`. Returns `Ok(false)` to
+/// fall back to `ParquetRecordBatchReader` when the row group uses any layout
+/// outside the supported non-null UTF-8 v2 fast path.
+#[cfg(unix)]
+fn try_stream_rg_v2_strings(
+    file: &File,
+    metadata: &ArrowReaderMetadata,
+    rg_idx: usize,
+    vin_file_col: usize,
+    batch_size: usize,
+    tx: &mpsc::Sender<Result<Option<CompactChunk>, ParquetError>>,
+) -> Result<bool, ParquetError> {
+    use std::os::unix::fs::FileExt;
+    let rg_meta = metadata.metadata().row_group(rg_idx);
+    let rg_rows = usize::try_from(rg_meta.num_rows()).ok().unwrap_or(0);
+    if rg_rows == 0 || batch_size == 0 {
+        return Ok(false);
+    }
+    let col_meta = rg_meta.column(vin_file_col);
+    let descr = col_meta.column_descr();
+    if descr.physical_type() != ParquetType::BYTE_ARRAY
+        || descr.max_rep_level() != 0
+        || descr.max_def_level() > 1
+        || !(matches!(descr.logical_type_ref(), Some(LogicalType::String))
+            || descr.converted_type() == ConvertedType::UTF8)
+    {
+        return Ok(false);
+    }
+    let compression = col_meta.compression();
+    if !matches!(compression, Compression::SNAPPY | Compression::UNCOMPRESSED) {
+        return Ok(false);
+    }
+    if col_meta.statistics().and_then(|s| s.null_count_opt()) != Some(0) {
+        return Ok(false);
+    }
+    let start_off = col_meta
+        .dictionary_page_offset()
+        .unwrap_or_else(|| col_meta.data_page_offset());
+    if start_off < 0 {
+        return Ok(false);
+    }
+    let total_comp = usize::try_from(col_meta.compressed_size()).ok();
+    let Some(total_comp) = total_comp.filter(|&n| n > 0) else {
+        return Ok(false);
+    };
+    let mut raw = vec![0u8; total_comp];
+    if file.read_exact_at(&mut raw, start_off as u64).is_err() {
+        return Ok(false);
+    }
+
+    // Pass 1: validate every page header in the column chunk before emitting
+    // any chunk, guaranteeing clean fallback on unsupported layouts.
+    struct PageSpan {
+        hdr: ParsedPageHeader,
+        data_start: usize,
+        data_end: usize,
+    }
+    let mut pages = Vec::with_capacity(64);
+    let mut off = 0usize;
+    let mut total_rows_seen = 0usize;
+    let mut has_dict = false;
+    while off < raw.len() {
+        let Some((hdr, hlen)) = parse_page_header(&raw[off..]) else {
+            return Ok(false);
+        };
+        let (comp_size, ok) = match &hdr {
+            ParsedPageHeader::Dict {
+                comp_size,
+                encoding,
+                ..
+            } => {
+                if has_dict || !matches!(*encoding, 0 | 2) {
+                    return Ok(false);
+                }
+                has_dict = true;
+                (*comp_size, true)
+            }
+            ParsedPageHeader::DataV2 {
+                comp_size,
+                uncomp_size,
+                num_values,
+                num_nulls,
+                num_rows,
+                encoding,
+                def_len,
+                rep_len,
+                ..
+            } => {
+                if *num_nulls != 0
+                    || *rep_len != 0
+                    || *num_values != *num_rows
+                    || !matches!(*encoding, 0 | 8)
+                    || (*encoding == 8 && !has_dict)
+                    || *def_len + *rep_len > *comp_size
+                    || *def_len + *rep_len > *uncomp_size
+                {
+                    return Ok(false);
+                }
+                total_rows_seen = total_rows_seen.saturating_add(*num_rows);
+                (*comp_size, true)
+            }
+        };
+        let data_start = off
+            .checked_add(hlen)
+            .ok_or_else(|| ParquetError::Io("parquet page header offset overflow".to_string()))?;
+        let Some(data_end) = data_start.checked_add(comp_size) else {
+            return Ok(false);
+        };
+        if !ok || data_end > raw.len() {
+            return Ok(false);
+        }
+        pages.push(PageSpan {
+            hdr,
+            data_start,
+            data_end,
+        });
+        off = data_end;
+        if total_rows_seen >= rg_rows {
+            break;
+        }
+    }
+    if total_rows_seen != rg_rows {
+        return Ok(false);
+    }
+
+    // Pass 2: decompress & decode straight into `batch_size`-capped `StringArray`s.
+    let mut decoder = snap::raw::Decoder::new();
+    let mut uncomp_buf = Vec::<u8>::new();
+    let mut dict_bytes = Vec::<u8>::new();
+    let mut dict_offs = Vec::<(u32, u32)>::new();
+    let mut idx_buf = Vec::<u32>::new();
+
+    let mut values = Vec::<u8>::with_capacity(batch_size.saturating_mul(18));
+    let mut offsets = Vec::<i32>::with_capacity(batch_size + 1);
+    offsets.push(0);
+    let mut cur_rows = 0usize;
+
+    let flush_chunk = |values: &mut Vec<u8>,
+                       offsets: &mut Vec<i32>,
+                       cur_rows: &mut usize|
+     -> Result<bool, ParquetError> {
+        if *cur_rows == 0 {
+            return Ok(true);
+        }
+        if !values.is_ascii() {
+            for pair in offsets.windows(2) {
+                let lo = pair[0] as usize;
+                let hi = pair[1] as usize;
+                std::str::from_utf8(&values[lo..hi])
+                    .map_err(|e| ParquetError::Io(format!("invalid UTF-8 in VIN column: {e}")))?;
+            }
+        }
+        let out_vals = std::mem::replace(values, Vec::with_capacity(batch_size.saturating_mul(18)));
+        let out_offs = std::mem::replace(offsets, Vec::with_capacity(batch_size + 1));
+        offsets.push(0);
+        *cur_rows = 0;
+        // SAFETY: `offsets` starts at 0, grows monotonically to `out_vals.len()`,
+        // and every slice was verified ASCII or valid UTF-8 above.
+        let arr: ArrayRef = Arc::new(unsafe {
+            arrow_array::StringArray::new_unchecked(
+                arrow_buffer::OffsetBuffer::new_unchecked(out_offs.into()),
+                out_vals.into(),
+                None,
+            )
+        });
+        let chunk = CompactChunk {
+            vins: arr,
+            years: None,
+        };
+        Ok(tx.send(Ok(Some(chunk))).is_ok())
+    };
+
+    for page in &pages {
+        match &page.hdr {
+            ParsedPageHeader::Dict {
+                uncomp_size,
+                num_values,
+                ..
+            } => {
+                let src = &raw[page.data_start..page.data_end];
+                let payload = match compression {
+                    Compression::UNCOMPRESSED => src,
+                    Compression::SNAPPY => {
+                        let dlen = snap::raw::decompress_len(src).map_err(|e| {
+                            ParquetError::Io(format!("snappy dictionary length: {e}"))
+                        })?;
+                        if dlen != *uncomp_size {
+                            return Ok(false);
+                        }
+                        if uncomp_buf.len() < dlen {
+                            uncomp_buf.resize(dlen, 0);
+                        }
+                        decoder
+                            .decompress(src, &mut uncomp_buf[..dlen])
+                            .map_err(|e| ParquetError::Io(format!("snappy dictionary: {e}")))?;
+                        &uncomp_buf[..dlen]
+                    }
+                    _ => return Ok(false),
+                };
+                if payload.len() > u32::MAX as usize {
+                    return Ok(false);
+                }
+                dict_bytes.clear();
+                dict_bytes.reserve(payload.len());
+                dict_offs.clear();
+                dict_offs.reserve(*num_values);
+                let mut pos = 0usize;
+                for _ in 0..*num_values {
+                    let Some(len_bytes) = payload.get(pos..pos + 4) else {
+                        return Ok(false);
+                    };
+                    let slen = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+                    pos += 4;
+                    let Some(s) = payload.get(pos..pos + slen) else {
+                        return Ok(false);
+                    };
+                    pos += slen;
+                    let start = dict_bytes.len() as u32;
+                    dict_bytes.extend_from_slice(s);
+                    dict_offs.push((start, slen as u32));
+                }
+            }
+            ParsedPageHeader::DataV2 {
+                uncomp_size,
+                num_values,
+                encoding,
+                def_len,
+                rep_len,
+                is_compressed,
+                ..
+            } => {
+                let levels_len = def_len + rep_len;
+                let src = &raw[page.data_start + levels_len..page.data_end];
+                let expected = uncomp_size - levels_len;
+                let payload = if *is_compressed && compression == Compression::SNAPPY {
+                    let dlen = snap::raw::decompress_len(src)
+                        .map_err(|e| ParquetError::Io(format!("snappy page length: {e}")))?;
+                    if dlen != expected {
+                        return Ok(false);
+                    }
+                    if uncomp_buf.len() < dlen {
+                        uncomp_buf.resize(dlen, 0);
+                    }
+                    decoder
+                        .decompress(src, &mut uncomp_buf[..dlen])
+                        .map_err(|e| ParquetError::Io(format!("snappy page: {e}")))?;
+                    &uncomp_buf[..dlen]
+                } else {
+                    if src.len() != expected {
+                        return Ok(false);
+                    }
+                    src
+                };
+                if *encoding == 0 {
+                    // PLAIN BYTE_ARRAY
+                    let mut pos = 0usize;
+                    let mut rem = *num_values;
+                    while rem > 0 {
+                        if cur_rows == batch_size
+                            && !flush_chunk(&mut values, &mut offsets, &mut cur_rows)?
+                        {
+                            return Ok(true);
+                        }
+                        let take = rem.min(batch_size - cur_rows);
+                        offsets.reserve(take);
+                        values.reserve(payload.len().saturating_sub(pos).min(take * 21));
+                        for _ in 0..take {
+                            let Some(lb) = payload.get(pos..pos + 4) else {
+                                return Err(ParquetError::Io(
+                                    "truncated PLAIN string length".to_string(),
+                                ));
+                            };
+                            let slen = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
+                            pos += 4;
+                            let Some(s) = payload.get(pos..pos + slen) else {
+                                return Err(ParquetError::Io(
+                                    "truncated PLAIN string bytes".to_string(),
+                                ));
+                            };
+                            pos += slen;
+                            if values
+                                .len()
+                                .checked_add(slen)
+                                .is_none_or(|n| n > i32::MAX as usize)
+                            {
+                                return Err(ParquetError::Io(
+                                    "VIN batch exceeds 2 GiB offset limit".to_string(),
+                                ));
+                            }
+                            values.extend_from_slice(s);
+                            offsets.push(values.len() as i32);
+                        }
+                        cur_rows += take;
+                        rem -= take;
+                    }
+                } else {
+                    // RLE_DICTIONARY
+                    if decode_rle_bp_indices(payload, *num_values, dict_offs.len(), &mut idx_buf)
+                        .is_none()
+                    {
+                        return Err(ParquetError::Io(
+                            "malformed RLE_DICTIONARY index stream".to_string(),
+                        ));
+                    }
+                    let mut at = 0usize;
+                    while at < idx_buf.len() {
+                        if cur_rows == batch_size
+                            && !flush_chunk(&mut values, &mut offsets, &mut cur_rows)?
+                        {
+                            return Ok(true);
+                        }
+                        let take = (idx_buf.len() - at).min(batch_size - cur_rows);
+                        offsets.reserve(take);
+                        for &idx in &idx_buf[at..at + take] {
+                            let (s, l) = dict_offs[idx as usize];
+                            let slen = l as usize;
+                            if values
+                                .len()
+                                .checked_add(slen)
+                                .is_none_or(|n| n > i32::MAX as usize)
+                            {
+                                return Err(ParquetError::Io(
+                                    "VIN batch exceeds 2 GiB offset limit".to_string(),
+                                ));
+                            }
+                            values.extend_from_slice(&dict_bytes[s as usize..s as usize + slen]);
+                            offsets.push(values.len() as i32);
+                        }
+                        cur_rows += take;
+                        at += take;
+                    }
+                }
+            }
+        }
+    }
+    if !flush_chunk(&mut values, &mut offsets, &mut cur_rows)? {
+        return Ok(true);
+    }
+    let _ = tx.send(Ok(None));
+    Ok(true)
+}
+
 fn spawn_row_group_reader(
     spec: &FilePrefetch,
     rg_idx: usize,
@@ -3932,13 +4613,29 @@ fn spawn_row_group_reader(
     // At most `PARQUET_PREFETCH_WINDOW` RGs are in flight at once.
     let (tx, rx) = mpsc::channel();
     let path = spec.path.clone();
+    let file = Arc::clone(&spec.file);
     let metadata = spec.metadata.clone();
     let mask = spec.mask.clone();
+    let vin_file_col = spec.vin_file_col;
     let vin_col = spec.vin_col;
     let year_col = spec.year_col;
     let batch_size = spec.batch_size;
     encoders.spawn(move || {
         let run = || -> Result<(), ParquetError> {
+            #[cfg(unix)]
+            if year_col.is_none()
+                && try_stream_rg_v2_strings(
+                    &file,
+                    &metadata,
+                    rg_idx,
+                    vin_file_col,
+                    batch_size.max(1),
+                    &tx,
+                )?
+            {
+                return Ok(());
+            }
+            let _ = (&file, vin_file_col);
             let file = File::open(&path)
                 .map_err(|e| ParquetError::Io(format!("{}: {e}", path.display())))?;
             let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
@@ -9961,5 +10658,135 @@ mod tests {
             arr.as_string::<i32>().value(DIRECT_DICT_MAX_ENTRIES + 4),
             format!("v{}", DIRECT_DICT_MAX_ENTRIES + 4)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_direct_reader_handles_dict_plain_utf8_multibatch_and_fallbacks() {
+        let dir = Scratch::new();
+        let write_file = |name: &str,
+                          vals: Vec<Option<String>>,
+                          version: WriterVersion,
+                          year_col: bool|
+         -> PathBuf {
+            let path = dir.join(name);
+            let mut fields = vec![Field::new("vin", DataType::Utf8, true)];
+            let mut cols: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vals.clone()))];
+            if year_col {
+                fields.push(Field::new("model_year", DataType::Int32, true));
+                cols.push(Arc::new(Int32Array::from(vec![Some(2020); vals.len()])));
+            }
+            let schema = Arc::new(Schema::new(fields));
+            let batch = RecordBatch::try_new(schema.clone(), cols).expect("batch");
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_compression(Compression::SNAPPY)
+                .set_data_page_row_count_limit(200)
+                .build();
+            let file = File::create(&path).expect("create");
+            let mut w = ArrowWriter::try_new(file, schema, Some(props)).expect("writer");
+            w.write(&batch).expect("write");
+            w.close().expect("close");
+            path
+        };
+        let read_all = |path: &Path, batch_size: usize| -> (bool, Vec<String>) {
+            let file = File::open(path).expect("open");
+            let meta = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default()).expect("md");
+            let (tx, rx) = mpsc::channel();
+            let used =
+                try_stream_rg_v2_strings(&file, &meta, 0, 0, batch_size, &tx).expect("direct");
+            drop(tx);
+            let mut out = Vec::new();
+            for msg in rx {
+                match msg.expect("ok") {
+                    Some(chunk) => {
+                        let arr = chunk.vins.as_string::<i32>();
+                        for i in 0..arr.len() {
+                            out.push(arr.value(i).to_string());
+                        }
+                    }
+                    None => break,
+                }
+            }
+            (used, out)
+        };
+
+        // Case 1: DATA_PAGE_V2 mixed dict + plain + non-ASCII UTF-8 + multi-batch split.
+        let mut mixed: Vec<Option<String>> = Vec::with_capacity(1_500);
+        for i in 0..300 {
+            mixed.push(Some(format!("1HGCM82633A{:06}", i % 5)));
+        }
+        for i in 0..1_200 {
+            let s = if i == 50 {
+                "CAFÉ1234567890123".to_string()
+            } else {
+                format!("ZZZ{i:014}")
+            };
+            mixed.push(Some(s));
+        }
+        let v2_path = write_file(
+            "v2.parquet",
+            mixed.clone(),
+            WriterVersion::PARQUET_2_0,
+            false,
+        );
+        let (used, got) = read_all(&v2_path, 350);
+        assert!(used, "expected DATA_PAGE_V2 fast path to fire");
+        assert_eq!(
+            got,
+            mixed.into_iter().map(Option::unwrap).collect::<Vec<_>>()
+        );
+
+        // Case 2: Nulls trigger clean fallback (Ok(false)) with zero emitted chunks.
+        let nulls = vec![Some("1HGCM82633A004352".to_string()), None];
+        let null_path = write_file("nulls.parquet", nulls, WriterVersion::PARQUET_2_0, false);
+        let (used_null, got_null) = read_all(&null_path, 16);
+        assert!(!used_null);
+        assert!(got_null.is_empty());
+
+        // Case 3: DATA_PAGE v1 triggers clean fallback (Ok(false)).
+        let v1_vals = vec![Some("1HGCM82633A004352".to_string()); 50];
+        let v1_path = write_file("v1.parquet", v1_vals, WriterVersion::PARQUET_1_0, false);
+        let (used_v1, got_v1) = read_all(&v1_path, 16);
+        assert!(!used_v1);
+        assert!(got_v1.is_empty());
+
+        // Case 4: `year_col.is_some()` skips fast path via `spawn_row_group_reader`.
+        let yr_path = write_file(
+            "yr.parquet",
+            vec![Some("1HGCM82633A004352".to_string()); 50],
+            WriterVersion::PARQUET_2_0,
+            true,
+        );
+        let yr_file = File::open(&yr_path).expect("open");
+        let yr_meta =
+            ArrowReaderMetadata::load(&yr_file, ArrowReaderOptions::default()).expect("md");
+        let mask = ProjectionMask::roots(yr_meta.parquet_schema(), [0, 1]);
+        let spec = FilePrefetch {
+            path: yr_path,
+            file: Arc::new(yr_file),
+            metadata: yr_meta,
+            mask,
+            vin_file_col: 0,
+            vin_col: 0,
+            year_col: Some(1),
+            batch_size: 32,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("pool");
+        let rx = spawn_row_group_reader(&spec, 0, &pool);
+        let mut rows = 0usize;
+        for msg in rx {
+            match msg.expect("ok") {
+                Some(c) => {
+                    assert!(c.years.is_some());
+                    rows += c.vins.len();
+                }
+                None => break,
+            }
+        }
+        assert_eq!(rows, 50);
     }
 }
