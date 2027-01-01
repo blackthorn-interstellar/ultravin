@@ -1814,30 +1814,26 @@ fn compact(
     let props = |row_group: usize| {
         WriterProperties::builder()
             .set_compression(compression)
-            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_write_batch_size(VEHICLE_BATCH_ROWS)
             .set_max_row_group_row_count(Some(row_group))
     };
-    // VINs are all distinct: a dictionary would only be built to be dropped.
+    // VINs and vehicle_id are distinct: dictionaries would only be built to be dropped.
     let vins_props = props(chunk_rows)
         .set_column_dictionary_enabled(ColumnPath::from(vin_field.name().as_str()), false)
+        .set_column_dictionary_enabled(ColumnPath::from(VEHICLE_ID), false)
         .build();
     let vins_sink = ParquetSink::with_props(vins_schema.clone(), &vins_dst, vins_props, None)?;
     // The wide layout is `[vin, year?, decoded_model_year, ..projected]`.
     let has_year = wide.fields().len() == metas.len() + 3;
-    // Skip dictionaries on unique vehicle_id and high-cardinality Vehicle Descriptor (196).
+    // `vehicle_id` and `Vehicle Descriptor` (id 196) have high cardinality;
+    // keep dictionary encoding on the remaining repeated attribute columns.
     let mut vehicles_props =
         props(VEHICLE_ROW_GROUP).set_column_dictionary_enabled(ColumnPath::from(VEHICLE_ID), false);
-    for (meta, field) in
-        metas.iter().zip(
-            vehicles_schema
-                .fields()
-                .iter()
-                .skip(if has_year { 3 } else { 2 }),
-        )
-    {
+    for meta in &metas {
         if meta.id == 196 {
             vehicles_props = vehicles_props
-                .set_column_dictionary_enabled(ColumnPath::from(field.name().as_str()), false);
+                .set_column_dictionary_enabled(ColumnPath::from(meta.name.as_str()), false);
         }
     }
     let vehicles_props = vehicles_props.build();
