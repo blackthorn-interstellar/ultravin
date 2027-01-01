@@ -314,14 +314,59 @@ pub struct Db {
     schema_key_depths: OnceLock<Box<[OnceLock<u8>]>>,
     /// Fallback cache for orphan `vinschemaid`s not present in `vinschema`.
     orphan_schema_key_depths: OnceLock<std::sync::Mutex<IntMap<i32, u8>>>,
-    /// Number of `patterns_for` lookups before building the O(1) `pattern_ranges`
-    /// index; keeps cold single-VIN decodes off the 67 MiB pattern table scan.
-    pattern_lookups: std::sync::atomic::AtomicU32,
-    /// Single-builder claim so concurrent threads fall back to `slice_eq_range`
-    /// instead of piling up behind `OnceLock` while `pattern_ranges` builds.
-    pattern_ranges_building: std::sync::atomic::AtomicBool,
-    /// `vinschemaid -> pattern` slice bounds, built lazily on batch workloads.
-    pattern_ranges: OnceLock<Option<RowIndex>>,
+    /// Lock-free lazy `vinschemaid -> pattern` slice bounds (`0` = uncomputed,
+    /// `u64::MAX` = absent, else `(end << 32) | start`). Initialized in O(1)
+    /// from the first and last row keys, avoiding a cold 67 MiB scan.
+    pattern_ranges: OnceLock<Option<LazyPatternRanges>>,
+}
+
+struct LazyPatternRanges {
+    base: i32,
+    slots: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl LazyPatternRanges {
+    fn from_sorted_bounds(rows: &[ArchivedPattern]) -> Option<Self> {
+        let first = rows.first()?.vinschemaid.to_native();
+        let last = rows.last()?.vinschemaid.to_native();
+        if last < first || rows.len() > u32::MAX as usize {
+            return None;
+        }
+        let span = i128::from(last) - i128::from(first) + 1;
+        if span <= 0 || span > 1_048_576 || span as usize > rows.len().saturating_mul(2) {
+            return None;
+        }
+        let slots = (0..span as usize)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        Some(Self { base: first, slots })
+    }
+
+    #[inline]
+    fn range(&self, rows: &[ArchivedPattern], vinschemaid: i32) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        let offset = (i128::from(vinschemaid) - i128::from(self.base)) as isize;
+        if offset < 0 || offset as usize >= self.slots.len() {
+            return (0, 0);
+        }
+        let slot = &self.slots[offset as usize];
+        let packed = slot.load(Ordering::Relaxed);
+        if packed != 0 {
+            return if packed == u64::MAX {
+                (0, 0)
+            } else {
+                (packed as u32 as usize, (packed >> 32) as usize)
+            };
+        }
+        let (start, end) = slice_eq_range(rows, vinschemaid, |p| p.vinschemaid.to_native());
+        let encoded = if start == end {
+            u64::MAX
+        } else {
+            ((end as u64) << 32) | (start as u64)
+        };
+        slot.store(encoded, Ordering::Relaxed);
+        (start, end)
+    }
 }
 
 pub(crate) struct DescriptorYears {
@@ -525,8 +570,6 @@ impl Db {
             wmi_key_depths: OnceLock::new(),
             schema_key_depths: OnceLock::new(),
             orphan_schema_key_depths: OnceLock::new(),
-            pattern_lookups: std::sync::atomic::AtomicU32::new(0),
-            pattern_ranges_building: std::sync::atomic::AtomicBool::new(false),
             pattern_ranges: OnceLock::new(),
         }
     }
@@ -755,30 +798,14 @@ impl Db {
     }
 
     fn pattern_range(&self, vinschemaid: i32) -> (usize, usize) {
-        use std::sync::atomic::Ordering;
         let rows = self.a().pattern.as_slice();
-        if let Some(index) = self.pattern_ranges.get() {
-            return match index {
-                Some(index) => index.range(vinschemaid).unwrap_or((0, 0)),
-                None => slice_eq_range(rows, vinschemaid, |p| p.vinschemaid.to_native()),
-            };
-        }
-        // Build the O(1) index once a workload has touched enough schemas to
-        // amortize one sequential scan, avoiding thousands of random 21-step
-        // binary searches across the 67 MiB pattern table. Only one thread
-        // builds it; concurrent callers fall back to `slice_eq_range` instead
-        // of blocking behind `OnceLock` initialization.
-        if !self.pattern_ranges_building.load(Ordering::Relaxed)
-            && self.pattern_lookups.fetch_add(1, Ordering::Relaxed) >= 64
-            && !self.pattern_ranges_building.swap(true, Ordering::AcqRel)
+        match self
+            .pattern_ranges
+            .get_or_init(|| LazyPatternRanges::from_sorted_bounds(rows))
         {
-            let built = RowIndex::build(rows, |p| p.vinschemaid.to_native());
-            let _ = self.pattern_ranges.set(built);
-            if let Some(Some(index)) = self.pattern_ranges.get() {
-                return index.range(vinschemaid).unwrap_or((0, 0));
-            }
+            Some(index) => index.range(rows, vinschemaid),
+            None => slice_eq_range(rows, vinschemaid, |p| p.vinschemaid.to_native()),
         }
-        slice_eq_range(rows, vinschemaid, |p| p.vinschemaid.to_native())
     }
 
     /// Contiguous `pattern` rows for a vin schema id.
@@ -2249,12 +2276,7 @@ mod tests {
             }
         }
         assert!(checked > 64, "expected to cross the 64-lookup threshold");
-        assert!(
-            db.pattern_ranges.get().is_some()
-                || db
-                    .pattern_ranges_building
-                    .load(std::sync::atomic::Ordering::Acquire)
-        );
+        assert!(db.pattern_ranges.get().is_some());
         for missing in [i32::MIN, -1, i32::MAX] {
             assert_eq!(db.pattern_range(missing), (0, 0));
             assert!(schemas.vinschema_and_pattern_index(missing).is_none());
