@@ -2166,14 +2166,17 @@ pub(crate) fn decode_id_raw_cached<'a>(
     now_micros: i64,
     current_year: i32,
     caller_year: Option<i32>,
-    table: &result_cache::Table<'a>,
+    table: &result_cache::IdTable,
     workspace: &mut DecodeWorkspace<'a>,
 ) -> (u64, Option<RawResult<'a>>) {
-    if workspace.results.wants_probe(table) {
+    if workspace.results.wants_id_probe(table) {
         if input.len() == 17 {
-            match workspace.results.probe_id(table, db, input, caller_year) {
+            match workspace
+                .results
+                .probe_id_table(table, db, input, caller_year)
+            {
                 result_cache::ProbeId::Hit(id) => return (id, None),
-                result_cache::ProbeId::Miss(index, key) => {
+                result_cache::ProbeId::Miss(_, key) => {
                     return decode_id_raw_cached_miss(
                         db,
                         input,
@@ -2182,7 +2185,7 @@ pub(crate) fn decode_id_raw_cached<'a>(
                         caller_year,
                         table,
                         workspace,
-                        Some((index, key)),
+                        Some(key),
                     );
                 }
                 result_cache::ProbeId::Skip => {}
@@ -2220,7 +2223,7 @@ fn decode_id_raw_cached_dirty_or_skip<'a>(
     now_micros: i64,
     current_year: i32,
     caller_year: Option<i32>,
-    table: &result_cache::Table<'a>,
+    table: &result_cache::IdTable,
     workspace: &mut DecodeWorkspace<'a>,
 ) -> (u64, Option<RawResult<'a>>) {
     let sanitized = sanitize_into(input, std::mem::take(&mut workspace.vin_buf));
@@ -2228,13 +2231,13 @@ fn decode_id_raw_cached_dirty_or_skip<'a>(
     if sanitized != input {
         match workspace
             .results
-            .probe_id(table, db, &sanitized, caller_year)
+            .probe_id_table(table, db, &sanitized, caller_year)
         {
             result_cache::ProbeId::Hit(id) => {
                 workspace.vin_buf = sanitized;
                 return (id, None);
             }
-            result_cache::ProbeId::Miss(index, key) => miss = Some((index, key)),
+            result_cache::ProbeId::Miss(_, key) => miss = Some(key),
             result_cache::ProbeId::Skip => {}
         }
     }
@@ -2261,17 +2264,17 @@ fn decode_id_raw_cached_miss<'a>(
     now_micros: i64,
     current_year: i32,
     caller_year: Option<i32>,
-    table: &result_cache::Table<'a>,
+    table: &result_cache::IdTable,
     workspace: &mut DecodeWorkspace<'a>,
-    miss: Option<(usize, result_cache::Key)>,
+    miss: Option<result_cache::Key>,
 ) -> (u64, Option<RawResult<'a>>) {
     let raw =
         decode_items_with_workspace(db, input, now_micros, current_year, caller_year, workspace);
     let id = workspace.results.new_id();
-    if let Some((index, key)) = miss {
+    if let Some(key) = miss {
         if raw.error_codes == [0] && raw.corrected_vin.is_empty() {
             debug_assert!(raw.check_digit_valid);
-            workspace.results.store_id_eligible(table, index, key, id);
+            workspace.results.store_id_table(table, key, id);
         }
     }
     (id, Some(raw))

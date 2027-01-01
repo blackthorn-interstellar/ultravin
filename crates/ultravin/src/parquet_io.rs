@@ -1071,6 +1071,92 @@ impl ParquetSink {
         let written = Written::new(self.tmp, self.dst, self.destination_permissions)?;
         Ok((rows, written))
     }
+
+    /// Write every batch by slicing it zero-copy into row groups of at most
+    /// `sub_row_group` rows and encoding all `(slice, column)` pairs in
+    /// parallel on `encoders` (splitting a narrow column such as `vin` across
+    /// workers), appending row groups strictly in slice order. Leaves `dst`
+    /// untouched until [`Written::install`].
+    fn write_chunked_parallel(
+        self,
+        batches: impl Iterator<Item = Result<RecordBatch, ParquetError>>,
+        sub_row_group: usize,
+        encoders: &rayon::ThreadPool,
+    ) -> Result<(usize, Written), ParquetError> {
+        use rayon::prelude::*;
+        let io =
+            |e: parquet::errors::ParquetError| ParquetError::Io(format!("writing row group: {e}"));
+        let (mut file, columns) = self.writer.into_serialized_writer().map_err(io)?;
+        let step = sub_row_group.max(1);
+        let (mut rows, mut groups) = (0usize, 0usize);
+        for batch in batches {
+            let batch = batch?;
+            let total = batch.num_rows();
+            if total == 0 {
+                continue;
+            }
+            rows += total;
+            let schema = batch.schema();
+            let num_cols = schema.fields().len();
+            let n_slices = total.div_ceil(step);
+            let mut slices = Vec::with_capacity(n_slices);
+            let mut tasks = Vec::with_capacity(n_slices * num_cols);
+            for slice_idx in 0..n_slices {
+                let off = slice_idx * step;
+                let len = step.min(total - off);
+                slices.push(if off == 0 && len == total {
+                    batch.clone()
+                } else {
+                    batch.slice(off, len)
+                });
+                let writers = columns
+                    .create_column_writers(groups + slice_idx)
+                    .map_err(io)?;
+                assert_eq!(writers.len(), num_cols, "one leaf per column");
+                for (col_idx, writer) in writers.into_iter().enumerate() {
+                    tasks.push((slice_idx, col_idx, writer));
+                }
+            }
+            let encoded: Vec<(usize, usize, ArrowColumnChunk)> = encoders
+                .install(|| {
+                    tasks
+                        .into_par_iter()
+                        .map(|(slice_idx, col_idx, mut writer)| {
+                            let slice = &slices[slice_idx];
+                            for leaf in
+                                compute_leaves(schema.field(col_idx), slice.column(col_idx))?
+                            {
+                                writer.write(&leaf)?;
+                            }
+                            writer.close().map(|chunk| (slice_idx, col_idx, chunk))
+                        })
+                        .collect::<Result<_, _>>()
+                })
+                .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))?;
+            let mut ordered: Vec<Vec<Option<ArrowColumnChunk>>> = (0..n_slices)
+                .map(|_| (0..num_cols).map(|_| None).collect())
+                .collect();
+            for (slice_idx, col_idx, chunk) in encoded {
+                ordered[slice_idx][col_idx] = Some(chunk);
+            }
+            for slice_chunks in ordered {
+                let mut group = file.next_row_group().map_err(io)?;
+                for chunk in slice_chunks {
+                    chunk
+                        .expect("every column encoded")
+                        .append_to_row_group(&mut group)
+                        .map_err(io)?;
+                }
+                group.close().map_err(io)?;
+            }
+            groups += n_slices;
+        }
+        let tmp = &self.tmp.0;
+        file.close()
+            .map_err(|e| ParquetError::Io(format!("finalizing {}: {e}", tmp.display())))?;
+        let written = Written::new(self.tmp, self.dst, self.destination_permissions)?;
+        Ok((rows, written))
+    }
 }
 
 /// A finished parquet file waiting beside its destination; dropping it
@@ -1435,9 +1521,12 @@ pub const COMPACT_VEHICLES: &str = "vehicles.parquet";
 pub const VEHICLE_ID: &str = "vehicle_id";
 
 /// Input rows a compact decode streams at once. Each chunk is one native
-/// stream and one row group of [`COMPACT_VINS`]: 512Ki rows ran as fast as
-/// 1Mi on sorted NY and held ~0.2 GB less; 4Mi was slower.
+/// stream: 512Ki rows ran as fast as 1Mi on sorted NY and held ~0.2 GB less;
+/// 4Mi was slower.
 const COMPACT_CHUNK_ROWS: usize = 1 << 19;
+/// Rows per row group of [`COMPACT_VINS`], sliced zero-copy from each chunk
+/// so Snappy encoding of the `vin` column fans out across encoder threads.
+const VINS_SUB_ROW_GROUP: usize = 65_536;
 /// Vehicle rows gathered into one batch before they are handed on: a stream
 /// batch adds a few, and building columns costs per column.
 const VEHICLE_BATCH_ROWS: usize = 8_192;
@@ -1789,7 +1878,7 @@ fn compact(
             .set_max_row_group_row_count(Some(row_group))
     };
     // VINs and vehicle_id are distinct: dictionaries would only be built to be dropped.
-    let vins_props = props(chunk_rows)
+    let vins_props = props(VINS_SUB_ROW_GROUP)
         .set_column_dictionary_enabled(ColumnPath::from(vin_field.name().as_str()), false)
         .set_column_dictionary_enabled(ColumnPath::from(VEHICLE_ID), false)
         .build();
@@ -1834,8 +1923,10 @@ fn compact(
                 break;
             }
         });
-        let (vins_tx, vins_rx) = mpsc::sync_channel(1);
-        let vins = scope.spawn(move || vins_sink.write_parallel(vins_rx.into_iter(), 1, encoders));
+        let (vins_tx, vins_rx) = mpsc::sync_channel(2);
+        let vins = scope.spawn(move || {
+            vins_sink.write_chunked_parallel(vins_rx.into_iter(), VINS_SUB_ROW_GROUP, encoders)
+        });
         let (vehicles_tx, vehicles_rx) = mpsc::sync_channel(4);
         let vehicles = scope.spawn(move || {
             vehicles_sink.write_parallel(vehicles_rx.into_iter(), VEHICLE_ROW_GROUP, encoders)
@@ -1894,8 +1985,7 @@ fn compact_chunks(
 ) -> Result<(), ParquetError> {
     let stopped = || ParquetError::Io("a compact output writer stopped".to_string());
     let db = Db::embedded();
-    let table =
-        crate::result_cache::Table::new(crate::result_cache::configured_entries_capped(2_048));
+    let table = crate::result_cache::IdTable::configured_entries_capped(16_384);
     for chunk in chunks {
         let CompactChunk { vins, years } = chunk?;
         let vin_arr = vins.as_string::<i32>();
@@ -3746,5 +3836,83 @@ mod tests {
             Err(ParquetError::Config(m)) => assert!(m.contains("source being decoded"), "{m}"),
             other => panic!("expected dst==src refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn write_chunked_parallel_preserves_order_row_groups_and_cleans_up_on_error() {
+        let dir = Scratch::new();
+        let dst = dir.join("vins.parquet");
+        let make_batch = |start: u64, len: usize| {
+            let vins: Vec<Option<String>> = (0..len)
+                .map(|i| Some(format!("VIN{:014}", start + i as u64)))
+                .collect();
+            let ids: Vec<u64> = (start..start + len as u64).collect();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("vin", DataType::Utf8, true),
+                Field::new(VEHICLE_ID, DataType::UInt64, false),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vins)) as ArrayRef,
+                    Arc::new(UInt64Array::from(ids)) as ArrayRef,
+                ],
+            )
+            .expect("batch")
+        };
+        let empty = make_batch(0, 0);
+        let b1 = make_batch(0, 100);
+        let b2 = make_batch(100, 32);
+        let schema = b1.schema();
+        let encoders = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_max_row_group_row_count(Some(32))
+            .set_column_dictionary_enabled(ColumnPath::from("vin"), false)
+            .set_column_dictionary_enabled(ColumnPath::from(VEHICLE_ID), false)
+            .build();
+        let sink = ParquetSink::with_props(schema.clone(), &dst, props.clone(), None).unwrap();
+        let (rows, written) = sink
+            .write_chunked_parallel(
+                [Ok(empty), Ok(b1.clone()), Ok(b2.clone())].into_iter(),
+                32,
+                &encoders,
+            )
+            .expect("write");
+        assert_eq!(rows, 132);
+        written.install().expect("install");
+
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&dst).unwrap()).expect("footer");
+        let metadata = builder.metadata();
+        // 100 rows at 32/group = 4 groups (32, 32, 32, 4), plus 32 rows = 1 group.
+        assert_eq!(metadata.num_row_groups(), 5);
+        let rg_rows: Vec<i64> = (0..5).map(|i| metadata.row_group(i).num_rows()).collect();
+        assert_eq!(rg_rows, vec![32, 32, 32, 4, 32]);
+        let got = read_all(&dst);
+        let expected = arrow_select::concat::concat_batches(&schema, &[b1, b2]).expect("concat");
+        assert_eq!(got, expected);
+
+        // Error propagation leaves destination untouched and removes temp file.
+        let before = std::fs::read(&dst).unwrap();
+        let sink = ParquetSink::with_props(schema, &dst, props, None).unwrap();
+        let err = match sink.write_chunked_parallel(
+            [
+                Ok(make_batch(0, 40)),
+                Err(ParquetError::Io("boom".to_string())),
+            ]
+            .into_iter(),
+            16,
+            &encoders,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error"),
+        };
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert_eq!(std::fs::read(&dst).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 }

@@ -47,6 +47,11 @@
 //! id hold equal results apart from `vin`. Ids are unique in the process.
 //! Workers take them in blocks from one counter, so they are not dense.
 
+#[cfg(any(feature = "parquet", test))]
+use std::sync::atomic::{
+    fence,
+    Ordering::{Acquire, Release},
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -278,6 +283,142 @@ pub(crate) enum ProbeId {
 
 /// Slots in a worker's private compact `(Key, id)` L1 table for ID-only streams.
 const LOCAL_ID_ENTRIES: usize = 256;
+
+/// One cache-line-isolated seqlock slot storing a `(Key, id)` pair.
+#[cfg(any(feature = "parquet", test))]
+#[repr(align(64))]
+struct IdSlot {
+    seq: AtomicU64,
+    w0: AtomicU64,
+    w1: AtomicU64,
+    w2: AtomicU64,
+    id: AtomicU64,
+}
+
+#[cfg(any(feature = "parquet", test))]
+impl IdSlot {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            w0: AtomicU64::new(0),
+            w1: AtomicU64::new(0),
+            w2: AtomicU64::new(0),
+            id: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free, zero-`unsafe` direct-mapped `(Key, id)` table backed by a per-slot
+/// seqlock. Wait-free on reads (no `arc-swap` debt registration) and
+/// non-blocking on writes (contended slots simply skip publishing).
+#[cfg(any(feature = "parquet", test))]
+pub(crate) struct IdTable {
+    slots: Option<Box<[IdSlot]>>,
+    mask: usize,
+}
+
+#[cfg(any(feature = "parquet", test))]
+impl IdTable {
+    /// `entries` rounds up to a power of two; capacity `0` disables caching.
+    pub(crate) fn new(entries: usize) -> Self {
+        if entries == 0 {
+            return Self {
+                slots: None,
+                mask: 0,
+            };
+        }
+        let capacity = entries.next_power_of_two();
+        let slots = (0..capacity)
+            .map(|_| IdSlot::empty())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots: Some(slots),
+            mask: capacity - 1,
+        }
+    }
+
+    /// Honor `ULTRAVIN_RESULT_CACHE` like [`configured_entries_capped`],
+    /// otherwise default to `DEFAULT_ENTRIES.min(max)` rounded up to a power of
+    /// two.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn configured_entries_capped(max: usize) -> Self {
+        Self::new(configured_entries_capped(max))
+    }
+
+    #[inline]
+    #[cfg(feature = "parquet")]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.slots.is_some()
+    }
+
+    /// Wait-free seqlock lookup. Returns `None` if disabled, empty, contended,
+    /// or occupied by a different key.
+    #[inline]
+    pub(crate) fn probe(&self, key: Key) -> Option<u64> {
+        let slots = self.slots.as_deref()?;
+        let slot = &slots[key.index(self.mask)];
+        let seq1 = slot.seq.load(Acquire);
+        if seq1 == 0 || (seq1 & 1) != 0 {
+            return None;
+        }
+        let w0 = slot.w0.load(Relaxed);
+        let w1 = slot.w1.load(Relaxed);
+        let w2 = slot.w2.load(Relaxed);
+        let id = slot.id.load(Relaxed);
+        fence(Acquire);
+        let seq2 = slot.seq.load(Relaxed);
+        if seq1 == seq2 && Key([w0, w1, w2]) == key {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Non-blocking seqlock publish. Skips the store if disabled, already
+    /// populated with `key`, or contended by another writer.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn store(&self, key: Key, id: u64) {
+        let _ = self.store_if_new(key, id);
+    }
+
+    /// Like [`Self::store`], returning `true` if a new entry was published.
+    #[inline]
+    fn store_if_new(&self, key: Key, id: u64) -> bool {
+        let Some(slots) = self.slots.as_deref() else {
+            return false;
+        };
+        let slot = &slots[key.index(self.mask)];
+        let s = slot.seq.load(Acquire);
+        if (s & 1) != 0 {
+            return false;
+        }
+        if s != 0 {
+            let w0 = slot.w0.load(Relaxed);
+            let w1 = slot.w1.load(Relaxed);
+            let w2 = slot.w2.load(Relaxed);
+            fence(Acquire);
+            if slot.seq.load(Relaxed) == s && Key([w0, w1, w2]) == key {
+                return false;
+            }
+        }
+        if slot
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Acquire, Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        fence(Release);
+        slot.w0.store(key.0[0], Relaxed);
+        slot.w1.store(key.0[1], Relaxed);
+        slot.w2.store(key.0[2], Relaxed);
+        slot.id.store(id, Relaxed);
+        slot.seq.store(s.wrapping_add(2), Release);
+        true
+    }
+}
 
 /// WMI depths remembered per worker, so a probe rarely searches the database.
 const DEPTH_MEMO: usize = 512;
@@ -697,6 +838,103 @@ impl<'a> Worker<'a> {
             }
         }
         ProbeId::Miss(index, key)
+    }
+
+    #[cfg(feature = "parquet")]
+    #[inline(always)]
+    fn sync_id_table(&mut self, table: &IdTable) {
+        let ptr = std::ptr::from_ref(table) as usize;
+        if self.local_table_ptr != ptr {
+            self.local_table_ptr = ptr;
+            self.last_id = (Key([0; 3]), 0);
+            if let Some(local_ids) = self.local_ids.as_deref_mut() {
+                local_ids.fill((Key([0; 3]), 0));
+            }
+        }
+    }
+
+    /// Admission check for an [`IdTable`]; mirrors [`Self::wants_probe`].
+    #[cfg(feature = "parquet")]
+    pub(crate) fn wants_id_probe(&mut self, table: &IdTable) -> bool {
+        if !table.is_enabled() {
+            return false;
+        }
+        self.seen += 1;
+        self.recent_stores <= 4 * self.recent_hits + 16 || self.seen.is_multiple_of(64)
+    }
+
+    /// Classify a VIN and look up only its result id in a lock-free [`IdTable`],
+    /// avoiding `arc-swap` debt registration and `Arc` allocations.
+    #[cfg(feature = "parquet")]
+    #[inline]
+    pub(crate) fn probe_id_table(
+        &mut self,
+        table: &IdTable,
+        db: &Db,
+        vin: &str,
+        caller_year: Option<i32>,
+    ) -> ProbeId {
+        let Some((key, has_exc)) = self.keys.compute_key(db, vin, caller_year) else {
+            return ProbeId::Skip;
+        };
+        self.probes += 1;
+        if self.probes.is_multiple_of(1024) {
+            self.recent_hits /= 2;
+            self.recent_stores /= 2;
+        }
+        if has_exc && db.vinexception_checkdigit(vin) {
+            return ProbeId::Skip;
+        }
+        self.sync_id_table(table);
+        // Valid VIN byte 0 is never '\0', so default `Key([0; 3])` never matches.
+        if self.last_id.0 == key {
+            self.hits += 1;
+            self.recent_hits += 1;
+            return ProbeId::Hit(self.last_id.1);
+        }
+        let local_slot = key.index(LOCAL_ID_ENTRIES - 1);
+        if let Some(local_ids) = self.local_ids.as_deref() {
+            let entry = local_ids[local_slot];
+            if entry.0 == key {
+                self.last_id = entry;
+                self.hits += 1;
+                self.recent_hits += 1;
+                return ProbeId::Hit(entry.1);
+            }
+        }
+        if let Some(id) = table.probe(key) {
+            let local_ids = self.local_ids.get_or_insert_with(|| {
+                vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("fixed size")
+            });
+            local_ids[local_slot] = (key, id);
+            self.last_id = (key, id);
+            self.hits += 1;
+            self.recent_hits += 1;
+            return ProbeId::Hit(id);
+        }
+        ProbeId::Miss(0, key)
+    }
+
+    /// Publish `(key, id)` for a verified clean decode into a lock-free
+    /// [`IdTable`] without allocating an `Arc<Entry>`.
+    #[cfg(feature = "parquet")]
+    #[inline]
+    pub(crate) fn store_id_table(&mut self, table: &IdTable, key: Key, id: u64) {
+        let local_slot = key.index(LOCAL_ID_ENTRIES - 1);
+        let local_ids = self.local_ids.get_or_insert_with(|| {
+            vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]
+                .into_boxed_slice()
+                .try_into()
+                .expect("fixed size")
+        });
+        local_ids[local_slot] = (key, id);
+        self.last_id = (key, id);
+        if table.store_if_new(key, id) {
+            self.recent_stores += 1;
+        }
     }
 
     /// Publish `(key, id)` for a clean decode without copying or sharing its
@@ -1190,5 +1428,67 @@ mod tests {
         ));
         // Switching tables clears the worker-local cache.
         assert!(matches!(w2.probe(&table2, db, vin, None), Probe::Miss(..)));
+    }
+
+    #[test]
+    fn id_table_disabled_at_zero_and_never_tears_under_contention() {
+        let disabled = IdTable::new(0);
+        let key = Key([0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00, 42]);
+        disabled.store(key, 7);
+        assert_eq!(disabled.probe(key), None);
+
+        // Tiny table with 16 hot keys forces heavy concurrent read/write collisions.
+        let table = IdTable::new(4);
+        let writers = 4usize;
+        let readers = 4usize;
+        let iters = 50_000u64;
+        let make_pair = |slot: u64, gen: u64| {
+            let w0 = (b'1' as u64) | (slot << 8) | (gen << 16);
+            let w1 = slot.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ gen;
+            let w2 = (gen & 0xFF) | ((slot + 1) << 8);
+            (Key([w0, w1, w2]), w0 ^ w1 ^ w2)
+        };
+        // Seed slot 0..4 so readers always observe hits even under skewed scheduling.
+        for slot in 0..16u64 {
+            let (k, id) = make_pair(slot, 0);
+            table.store(k, id);
+        }
+        std::thread::scope(|scope| {
+            let mut writer_handles = Vec::with_capacity(writers);
+            for tid in 0..writers as u64 {
+                let table = &table;
+                writer_handles.push(scope.spawn(move || {
+                    for i in 0..iters {
+                        let slot = (i + tid) % 16;
+                        let (k, id) = make_pair(slot, i % 8);
+                        table.store(k, id);
+                    }
+                }));
+            }
+            let mut reader_handles = Vec::with_capacity(readers);
+            for rid in 0..readers as u64 {
+                let table = &table;
+                reader_handles.push(scope.spawn(move || {
+                    let mut checks = 0u64;
+                    for i in 0..iters {
+                        let slot = (i + rid) % 16;
+                        let (k, expected) = make_pair(slot, i % 8);
+                        if let Some(observed) = table.probe(k) {
+                            assert_eq!(observed, expected, "torn (key, id) observed");
+                            checks += 1;
+                        }
+                    }
+                    checks
+                }));
+            }
+            for h in writer_handles {
+                h.join().expect("writer thread");
+            }
+            let total_checks: u64 = reader_handles
+                .into_iter()
+                .map(|h| h.join().expect("reader thread"))
+                .sum();
+            assert!(total_checks > 0, "expected concurrent IdTable hits");
+        });
     }
 }
