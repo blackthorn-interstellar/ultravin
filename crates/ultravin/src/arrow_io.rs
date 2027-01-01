@@ -842,24 +842,74 @@ impl ArrowColumn {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_int(v: &mut Int64Builder, row: usize, value: &str) {
+        v.append_nulls(row - v.len());
+        v.append_option(value.parse::<i64>().ok());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_float(v: &mut Float64Builder, row: usize, value: &str) {
+        v.append_nulls(row - v.len());
+        v.append_option(value.parse::<f64>().ok());
+    }
+
     #[inline]
     fn push_str(&mut self, row: usize, value: &str) {
         match self {
-            Self::Str(v) => v.push(row, value),
+            Self::Str(v) => {
+                let bytes = value.as_bytes();
+                let blen = bytes.len();
+                let vlen = v.values.len();
+                let vcap = v.values.capacity();
+                let olen = v.offsets.len();
+                let ocap = v.offsets.capacity();
+                if blen <= 16
+                    && blen != 0
+                    && row == v.len
+                    && row < v.capacity
+                    && blen <= vcap - vlen
+                    && olen < ocap
+                    && vcap <= i32::MAX as usize
+                {
+                    if let Some(bits) = &mut v.nulls {
+                        let byte_idx = row >> 3;
+                        debug_assert!(byte_idx < bits.len());
+                        // SAFETY: `ensure_nulls` and `RawStringColumn::new` allocate at
+                        // least `self.capacity.div_ceil(8)` bytes, and `row < v.capacity`.
+                        unsafe {
+                            *bits.get_unchecked_mut(byte_idx) |= 1 << (row & 7);
+                        }
+                    }
+                    let new_vlen = vlen + blen;
+                    debug_assert_eq!(olen, v.len + 1);
+                    debug_assert!(new_vlen <= vcap && new_vlen <= i32::MAX as usize);
+                    // SAFETY: guarded by `blen <= vcap - vlen`, `olen < ocap`, and `vcap <= i32::MAX`.
+                    unsafe {
+                        crate::simd::copy_short_nonoverlapping(
+                            bytes.as_ptr(),
+                            v.values.as_mut_ptr().add(vlen),
+                            blen,
+                        );
+                        v.values.set_len(new_vlen);
+                        v.offsets.as_mut_ptr().add(olen).write(new_vlen as i32);
+                        v.offsets.set_len(olen + 1);
+                    }
+                    v.len = row + 1;
+                } else {
+                    v.push(row, value);
+                }
+            }
             Self::ConstStr {
                 value: cval, rows, ..
             } if row == *rows && crate::simd::eq_bytes_14(value, b"Not Applicable") => {
                 debug_assert_eq!(*cval, "Not Applicable");
                 *rows += 1;
             }
-            Self::Int(v) => {
-                v.append_nulls(row - v.len());
-                v.append_option(value.parse::<i64>().ok());
-            }
-            Self::Float(v) => {
-                v.append_nulls(row - v.len());
-                v.append_option(value.parse::<f64>().ok());
-            }
+            Self::Int(v) => Self::push_int(v, row, value),
+            Self::Float(v) => Self::push_float(v, row, value),
             Self::Empty { .. } | Self::ConstStr { .. } => self.push_str_cold(row, value),
         }
     }
@@ -869,6 +919,11 @@ impl ColumnWriter for ArrowColumn {
     #[inline]
     fn push_value(&mut self, row: usize, value: std::borrow::Cow<'_, str>) {
         self.push_str(row, value.as_ref());
+    }
+
+    #[inline]
+    fn push_str(&mut self, row: usize, value: &str) {
+        ArrowColumn::push_str(self, row, value);
     }
 
     fn finish_rows(&mut self, rows: usize) {

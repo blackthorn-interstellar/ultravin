@@ -161,6 +161,10 @@ pub struct IdsBatch {
 /// avoiding a scan of every requested column for every decoded row.
 pub(crate) trait ColumnWriter: Send {
     fn push_value(&mut self, row: usize, value: std::borrow::Cow<'_, str>);
+    #[inline]
+    fn push_str(&mut self, row: usize, value: &str) {
+        self.push_value(row, std::borrow::Cow::Borrowed(value));
+    }
     fn finish_rows(&mut self, rows: usize);
 }
 
@@ -365,10 +369,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                                     continue;
                                 }
                                 // Default records are pre-resolved and pre-scrubbed.
-                                columns[ci].push_value(
-                                    row,
-                                    std::borrow::Cow::Borrowed(record.value.as_ref()),
-                                );
+                                columns[ci].push_str(row, record.value.as_ref());
                             }
                         }
                         workspace.put_items(r.items);
