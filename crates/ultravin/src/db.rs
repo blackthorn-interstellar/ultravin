@@ -143,6 +143,11 @@ impl<'a> LookupResolver<'a> {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn arena_bounds(&self) -> (usize, usize) {
+        (self.arena_bytes.as_ptr() as usize, self.arena_bytes.len())
+    }
+
     #[inline]
     pub(crate) fn scrubbed(&self, tag: u16, id: i32) -> Option<Cow<'a, str>> {
         let (name, clean) = self.entry(tag, id)?;

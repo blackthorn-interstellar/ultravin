@@ -2787,11 +2787,16 @@ struct DirectUtf8Dict {
     /// Row indices for non-null values. Allocated lazily when the 2nd distinct
     /// value is inserted; for 0 or 1 distinct values, `total_non_null` suffices.
     indices: Vec<u16>,
+    /// Direct-mapped pointer cache `(src_ptr, (len << 16) | (entry_idx + 1))`
+    /// for immutable strings (Db arena / `'static` defaults), skipping byte
+    /// hashing and comparison on repeats. Allocated lazily with `slots`.
+    ptr_cache: Vec<(usize, u32)>,
     total_non_null: usize,
     non_null_hint: usize,
     last_idx: u16,
     last_start: usize,
     last_len: usize,
+    last_src_ptr: usize,
     max_dict_bytes: usize,
 }
 
@@ -2802,11 +2807,13 @@ impl DirectUtf8Dict {
             entries: Vec::new(),
             slots: Vec::new(),
             indices: Vec::new(),
+            ptr_cache: Vec::new(),
             total_non_null: 0,
             non_null_hint,
             last_idx: 0,
             last_start: 0,
             last_len: 0,
+            last_src_ptr: 0,
             max_dict_bytes,
         }
     }
@@ -2820,25 +2827,66 @@ impl DirectUtf8Dict {
 
     #[inline(always)]
     fn push(&mut self, val: &[u8]) -> bool {
+        self.push_inner(val, false)
+    }
+
+    /// Push with an optional guarantee that `val.as_ptr()` refers to immutable
+    /// memory (Db string arena or `'static` default) whose contents cannot
+    /// change or be freed for the lifetime of this dictionary.
+    #[inline(always)]
+    fn push_inner(&mut self, val: &[u8], immutable: bool) -> bool {
+        let src_ptr = val.as_ptr() as usize;
         if self.entries.is_empty() {
             let Some(idx) = self.append_entry(val) else {
                 return false;
             };
             self.last_idx = idx;
+            self.last_src_ptr = if immutable { src_ptr } else { 0 };
             self.total_non_null += 1;
             return true;
         }
-        // 1-entry MRU check: 100% hit rate with 0 hashes on constant columns.
-        if fast_bytes_eq(
-            val,
-            &self.dict_buf[self.last_start..self.last_start + self.last_len],
-        ) {
+        // 1-entry MRU check: pointer match first for immutable strings (0 byte loads).
+        if immutable && src_ptr == self.last_src_ptr && val.len() == self.last_len {
             if !self.indices.is_empty() {
                 self.indices.push(self.last_idx);
             }
             self.total_non_null += 1;
             return true;
         }
+        if fast_bytes_eq(
+            val,
+            &self.dict_buf[self.last_start..self.last_start + self.last_len],
+        ) {
+            if immutable {
+                self.last_src_ptr = src_ptr;
+            }
+            if !self.indices.is_empty() {
+                self.indices.push(self.last_idx);
+            }
+            self.total_non_null += 1;
+            return true;
+        }
+        // Direct-mapped pointer cache for immutable strings (Db arena / `'static`).
+        let vlen = val.len();
+        if immutable && !self.ptr_cache.is_empty() && vlen <= u16::MAX as usize {
+            let slot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
+            let (cp, packed) = self.ptr_cache[slot];
+            if cp == src_ptr && (packed >> 16) as usize == vlen && packed != 0 {
+                let idx = ((packed & 0xFFFF) - 1) as u16;
+                let (start, len) = self.entries[idx as usize];
+                self.last_idx = idx;
+                self.last_start = start as usize;
+                self.last_len = len as usize;
+                self.last_src_ptr = src_ptr;
+                self.indices.push(idx);
+                self.total_non_null += 1;
+                return true;
+            }
+        }
+        self.push_miss(val, immutable)
+    }
+
+    fn push_miss(&mut self, val: &[u8], immutable: bool) -> bool {
         if self.slots.is_empty() {
             self.init_table();
         }
@@ -2870,6 +2918,17 @@ impl DirectUtf8Dict {
         self.last_idx = idx;
         self.last_start = start as usize;
         self.last_len = len as usize;
+        if immutable && len as usize <= u16::MAX as usize {
+            let src_ptr = val.as_ptr() as usize;
+            self.last_src_ptr = src_ptr;
+            if self.ptr_cache.is_empty() {
+                self.ptr_cache.resize(64, (0, 0));
+            }
+            let pslot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
+            self.ptr_cache[pslot] = (src_ptr, ((len) << 16) | (u32::from(idx) + 1));
+        } else {
+            self.last_src_ptr = 0;
+        }
         if self.indices.is_empty() {
             self.init_indices();
         }
@@ -4269,8 +4328,14 @@ impl VehicleCol {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn push_str(&mut self, row: usize, value: &str, hint: usize) {
+        self.push_str_inner(row, value, hint, false);
+    }
+
+    #[inline(always)]
+    fn push_str_inner(&mut self, row: usize, value: &str, hint: usize, immutable: bool) {
         let cur = self.len();
         if cur > row {
             return;
@@ -4280,7 +4345,7 @@ impl VehicleCol {
             Self::Utf8Dict { dict, def, len } => {
                 def.push(false, gap);
                 def.push(true, 1);
-                if dict.push(value.as_bytes()) {
+                if dict.push_inner(value.as_bytes(), immutable) {
                     *len = row + 1;
                 } else {
                     let mut buf = dict.to_plain_bytes();
@@ -4356,7 +4421,16 @@ impl VehicleCol {
     #[inline(always)]
     fn push_str_typed(&mut self, row: usize, value: &str, dtype: IdsDType, hint: usize) {
         match dtype {
-            IdsDType::Str => self.push_str(row, value, hint),
+            IdsDType::Str => self.push_str_inner(row, value, hint, false),
+            IdsDType::Int => self.push_int(row, value),
+            IdsDType::Float => self.push_float(row, value),
+        }
+    }
+
+    #[inline(always)]
+    fn push_str_typed_imm(&mut self, row: usize, value: &str, dtype: IdsDType, hint: usize) {
+        match dtype {
+            IdsDType::Str => self.push_str_inner(row, value, hint, true),
             IdsDType::Int => self.push_int(row, value),
             IdsDType::Float => self.push_float(row, value),
         }
@@ -4601,20 +4675,24 @@ struct DirectVehicleBatch {
     caller_years: Option<VehicleCol>,
     model_years: VehicleCol,
     cols: Vec<VehicleCol>,
+    /// Compact 2-byte length mirror keeping duplicate-element skips in L1d.
+    col_len: Vec<u16>,
     rows: usize,
 }
 
 impl DirectVehicleBatch {
     fn new(metas: &[IdMeta], has_year: bool, cap: usize) -> Self {
-        let cols = metas
+        let cols: Vec<VehicleCol> = metas
             .iter()
             .map(|m| VehicleCol::empty(m.dtype, m.id != 196))
             .collect();
+        let col_len = vec![0u16; cols.len()];
         Self {
             ids: Vec::with_capacity(cap),
             caller_years: has_year.then(|| VehicleCol::empty(IdsDType::Int, true)),
             model_years: VehicleCol::empty(IdsDType::Int, true),
             cols,
+            col_len,
             rows: 0,
         }
     }
@@ -4630,6 +4708,8 @@ impl DirectVehicleBatch {
         workspace: &mut crate::DecodeWorkspace<'a>,
     ) {
         let row = self.rows;
+        debug_assert!(row < u16::MAX as usize);
+        let row_u16 = row as u16;
         let defaults = raw.default_records();
         self.ids.push(id);
         if let Some(cy) = &mut self.caller_years {
@@ -4638,29 +4718,43 @@ impl DirectVehicleBatch {
         self.model_years.push_i32_opt(row, raw.model_year);
         let metas = proj.metas();
         let lookup = db.lookup_resolver();
+        let (arena_start, arena_len) = lookup.arena_bounds();
         let hint = self.ids.capacity();
         for it in &mut raw.items {
             let Some(ci) = proj.column_of(it.element_id) else {
                 continue;
             };
-            let col = &mut self.cols[ci];
-            if col.len() > row {
+            if self.col_len[ci] > row_u16 {
                 continue;
             }
+            self.col_len[ci] = row_u16 + 1;
+            let col = &mut self.cols[ci];
             let dtype = metas[ci].dtype;
             if crate::simd::eq_bytes_3(&it.value, b"XXX") {
                 let value = crate::resolve::resolve_item_value(&lookup, it);
                 if value.is_empty() {
                     col.finish_rows(row + 1);
                 } else {
-                    col.push_str_typed(row, value.as_ref(), dtype, hint);
+                    let s = value.as_ref();
+                    let imm = (s.as_ptr() as usize).wrapping_sub(arena_start) < arena_len;
+                    if imm {
+                        col.push_str_typed_imm(row, s, dtype, hint);
+                    } else {
+                        col.push_str_typed(row, s, dtype, hint);
+                    }
                 }
             } else {
                 crate::scrub_value_in_place(&mut it.value);
                 if it.value.is_empty() {
                     col.finish_rows(row + 1);
                 } else {
-                    col.push_str_typed(row, it.value.as_ref(), dtype, hint);
+                    let s = it.value.as_ref();
+                    let imm = (s.as_ptr() as usize).wrapping_sub(arena_start) < arena_len;
+                    if imm {
+                        col.push_str_typed_imm(row, s, dtype, hint);
+                    } else {
+                        col.push_str_typed(row, s, dtype, hint);
+                    }
                 }
             }
         }
@@ -4673,14 +4767,16 @@ impl DirectVehicleBatch {
                 let Some(ci) = proj.column_of(record.element_id) else {
                     continue;
                 };
-                let col = &mut self.cols[ci];
-                if col.len() > row {
+                if self.col_len[ci] > row_u16 {
                     continue;
                 }
+                self.col_len[ci] = row_u16 + 1;
+                let col = &mut self.cols[ci];
                 if record.value.is_empty() {
                     col.finish_rows(row + 1);
                 } else {
-                    col.push_str_typed(row, record.value.as_ref(), metas[ci].dtype, hint);
+                    // `DefaultGroup` records are `'static` immutable strings.
+                    col.push_str_typed_imm(row, record.value.as_ref(), metas[ci].dtype, hint);
                 }
             }
         }
