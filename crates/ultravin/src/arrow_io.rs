@@ -1152,28 +1152,28 @@ impl Repeats {
 
     /// Group every row of the batch.
     fn group(vins: &[&str], years: Option<&[Option<i32>]>) -> Repeats {
-        use rayon::prelude::*;
-        const KEY_ROWS: usize = 4_096;
-        let keys: Vec<_> = crate::install_batch_work(|| {
-            (0..vins.len().div_ceil(KEY_ROWS))
-                .into_par_iter()
-                .flat_map_iter(|chunk| {
-                    let mut keys = BatchKeys::new(vins, years);
-                    let rows = chunk * KEY_ROWS..vins.len().min((chunk + 1) * KEY_ROWS);
-                    rows.map(move |row| keys.key(row))
-                })
-                .collect()
-        });
+        const GROUP_PAR_MIN_ROWS: usize = 4_096;
+        if vins.len() < GROUP_PAR_MIN_ROWS {
+            Self::group_seq(vins, years)
+        } else {
+            Self::group_par(vins, years)
+        }
+    }
+
+    /// Single-threaded grouping for small batches (and reference oracle in tests).
+    fn group_seq(vins: &[&str], years: Option<&[Option<i32>]>) -> Repeats {
+        let n = vins.len();
+        let mut keys = BatchKeys::new(vins, years);
         let mut firsts_map: HashMap<_, u32, crate::hash::FxBuildHasher> =
-            HashMap::with_capacity_and_hasher(vins.len() / 8, Default::default());
-        let mut first = Vec::with_capacity(vins.len());
-        let mut firsts = Vec::with_capacity(vins.len() / 4);
-        let mut slot = Vec::with_capacity(vins.len());
+            HashMap::with_capacity_and_hasher(n / 4, Default::default());
+        let mut first = Vec::with_capacity(n);
+        let mut firsts = Vec::with_capacity(n / 4);
+        let mut slot = Vec::with_capacity(n);
         // Neighbours often share a key: only a new one is looked up.
         let mut last = None;
-        for (row_idx, key) in keys.iter().enumerate() {
+        for row_idx in 0..n {
             let row = row_idx as u32;
-            let Some(key) = key else {
+            let Some(key) = keys.key(row_idx) else {
                 let at = firsts.len() as u32;
                 firsts.push(row);
                 first.push(row);
@@ -1181,10 +1181,10 @@ impl Repeats {
                 continue;
             };
             let first_row = match last {
-                Some((k, f)) if k == *key => f,
+                Some((k, f)) if k == key => f,
                 _ => {
-                    let f = *firsts_map.entry(*key).or_insert(row);
-                    last = Some((*key, f));
+                    let f = *firsts_map.entry(key).or_insert(row);
+                    last = Some((key, f));
                     f
                 }
             };
@@ -1194,6 +1194,119 @@ impl Repeats {
                 firsts.push(row);
                 slot.push(at);
             } else {
+                slot.push(u32::MAX);
+            }
+        }
+        Repeats {
+            first,
+            firsts,
+            slot,
+        }
+    }
+
+    /// Sharded parallel grouping: compute keys and collapse contiguous runs in
+    /// parallel chunks, deduplicate each shard's run-heads on its own L1/L2-sized
+    /// map in ascending chunk order, then assign `firsts`/`slot` in one linear pass.
+    fn group_par(vins: &[&str], years: Option<&[Option<i32>]>) -> Repeats {
+        use rayon::prelude::*;
+        const KEY_ROWS: usize = 4_096;
+        const SHARDS: usize = 32;
+        #[inline]
+        fn key_shard(key: crate::result_cache::Key) -> usize {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = crate::hash::FxBuildHasher::default().build_hasher();
+            std::hash::Hash::hash(&key, &mut h);
+            let mut x = h.finish();
+            // Mix independently of FxHasher bits used by HashMap probing.
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+            x ^= x >> 33;
+            ((x >> 32) as usize) & (SHARDS - 1)
+        }
+
+        let n = vins.len();
+        // Allocate `first` on the caller thread so pool threads do not retain it.
+        let mut first = vec![0u32; n];
+        let updates: Vec<Vec<(u32, u32)>> = crate::install_batch_work(|| {
+            let chunk_shards: Vec<Vec<Vec<(u32, crate::result_cache::Key)>>> = first
+                .par_chunks_mut(KEY_ROWS)
+                .enumerate()
+                .map(|(chunk, first_chunk)| {
+                    let start = chunk * KEY_ROWS;
+                    let mut keys = BatchKeys::new(vins, years);
+                    let mut shards: Vec<Vec<(u32, crate::result_cache::Key)>> =
+                        (0..SHARDS).map(|_| Vec::new()).collect();
+                    let mut last: Option<(crate::result_cache::Key, u32)> = None;
+                    for (offset, slot_first) in first_chunk.iter_mut().enumerate() {
+                        let row = (start + offset) as u32;
+                        let Some(key) = keys.key(start + offset) else {
+                            *slot_first = row;
+                            last = None;
+                            continue;
+                        };
+                        match last {
+                            Some((prev_key, head_row)) if prev_key == key => {
+                                *slot_first = head_row;
+                            }
+                            _ => {
+                                *slot_first = row;
+                                last = Some((key, row));
+                                shards[key_shard(key)].push((row, key));
+                            }
+                        }
+                    }
+                    shards
+                })
+                .collect();
+            (0..SHARDS)
+                .into_par_iter()
+                .map(|s| {
+                    let total: usize = chunk_shards.iter().map(|cs| cs[s].len()).sum();
+                    if total == 0 {
+                        return Vec::new();
+                    }
+                    let mut map: HashMap<
+                        crate::result_cache::Key,
+                        u32,
+                        crate::hash::FxBuildHasher,
+                    > = HashMap::with_capacity_and_hasher(total, Default::default());
+                    let mut shard_updates = Vec::new();
+                    for cs in &chunk_shards {
+                        for &(head_row, key) in &cs[s] {
+                            match map.entry(key) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(head_row);
+                                }
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    shard_updates.push((head_row, *e.get()));
+                                }
+                            }
+                        }
+                    }
+                    shard_updates
+                })
+                .collect()
+        });
+        for shard_updates in updates {
+            for (row, min_row) in shard_updates {
+                debug_assert!(min_row < row);
+                first[row as usize] = min_row;
+            }
+        }
+        let mut firsts = Vec::with_capacity(n / 4);
+        let mut slot = Vec::with_capacity(n);
+        for row_idx in 0..n {
+            let row = row_idx as u32;
+            let f = first[row_idx];
+            if f == row {
+                let at = firsts.len() as u32;
+                firsts.push(row);
+                slot.push(at);
+            } else {
+                // Run-heads already hold the global minimum, so one hop suffices.
+                let root = first[f as usize];
+                debug_assert_eq!(first[root as usize], root);
+                first[row_idx] = root;
                 slot.push(u32::MAX);
             }
         }
@@ -1214,7 +1327,6 @@ impl Repeats {
         now_micros: i64,
         dictionary: bool,
     ) -> Result<Decoded, ArrowError> {
-        use rayon::prelude::*;
         let n = self.first.len();
         let pick = |rows: &[u32]| {
             let vins: Vec<&str> = rows.iter().map(|&r| vins[r as usize]).collect();
@@ -1226,7 +1338,7 @@ impl Repeats {
             (vins, years)
         };
         let (first_vins, first_years) = pick(&self.firsts);
-        let ((mut model_year, mut columns), clean) = decode_rows(
+        let ((mut model_year, columns), clean) = decode_rows(
             &first_vins,
             first_years.as_deref(),
             metas,
@@ -1239,33 +1351,23 @@ impl Repeats {
                 first != row && !clean[self.slot[first as usize] as usize]
             })
             .collect();
+        let mut rest_columns: Option<Vec<ArrayRef>> = None;
         if !rest.is_empty() {
             let (rest_vins, rest_years) = pick(&rest);
-            let ((rest_year, rest_columns), _) =
+            let ((rest_year, rc), _) =
                 decode_rows(&rest_vins, rest_years.as_deref(), metas, now_micros, false)?;
             for (at, &row) in rest.iter().enumerate() {
                 self.slot[row as usize] = (self.firsts.len() + at) as u32;
             }
             model_year.extend(rest_year);
-            columns = crate::install_batch_work(|| {
-                columns
-                    .into_par_iter()
-                    .zip(rest_columns.into_par_iter())
-                    .map(|(a, b)| {
-                        if a.null_count() == a.len() && b.null_count() == b.len() {
-                            Ok(arrow_array::new_null_array(
-                                a.data_type(),
-                                a.len() + b.len(),
-                            ))
-                        } else {
-                            concat(&[a.as_ref(), b.as_ref()])
-                        }
-                    })
-                    .collect::<Result<_, _>>()
-            })
-            .map_err(|e| ArrowError::Io(format!("assembling decoded columns: {e}")))?;
+            rest_columns = Some(rc);
         }
-        let distinct = columns.first().map_or(0, |c| c.len());
+        let first_len = columns.first().map_or(0, |c| c.len());
+        let rest_len = rest_columns
+            .as_ref()
+            .and_then(|rc| rc.first())
+            .map_or(0, |c| c.len());
+        let distinct = first_len + rest_len;
         let mut out_model_year = Vec::with_capacity(n);
         let mut runs: Vec<(u32, u32)> = Vec::with_capacity(distinct.min(n));
         let mut cur = u32::MAX;
@@ -1301,7 +1403,7 @@ impl Repeats {
                 rows: n,
                 distinct,
             }
-            .gather(&columns, dictionary),
+            .gather_pair(&columns, rest_columns.as_deref(), dictionary),
         ))
     }
 }
@@ -1317,15 +1419,36 @@ struct Runs {
 }
 
 impl Runs {
-    /// Every column's rows, in output order. All-null columns share one set of
-    /// zero buffers (skipping allocation and run iteration for ~two thirds of a
-    /// wide schema). Active columns allocate buffers here and fill them on the
+    /// Every column's rows, in output order.
+    #[cfg(test)]
+    fn gather(&self, columns: &[ArrayRef], dictionary: bool) -> Vec<ArrayRef> {
+        self.gather_pair(columns, None, dictionary)
+    }
+
+    /// Every column's rows, in output order, indexing `columns` for slots
+    /// `< first_len` and `rest_columns` (when present) for slots `>= first_len`
+    /// without concatenating first. All-null columns share one set of zero
+    /// buffers (skipping allocation and run iteration for ~two thirds of a wide
+    /// schema). Active columns allocate buffers here and fill them on the
     /// decoder pool: allocating them on pool threads and freeing them on the
     /// caller's left each pool thread's allocator holding its own share of old
     /// batches (+25% peak RSS at 8 workers).
-    fn gather(&self, columns: &[ArrayRef], dictionary: bool) -> Vec<ArrayRef> {
+    fn gather_pair(
+        &self,
+        columns: &[ArrayRef],
+        rest_columns: Option<&[ArrayRef]>,
+        dictionary: bool,
+    ) -> Vec<ArrayRef> {
         use rayon::prelude::*;
-        let decoded_rows = columns.first().map_or(0, |c| c.len());
+        assert!(
+            rest_columns.is_none_or(|rc| rc.len() == columns.len()),
+            "rest_columns length must match columns length"
+        );
+        let first_len = columns.first().map_or(0, |c| c.len());
+        let rest_len = rest_columns
+            .and_then(|rc| rc.first())
+            .map_or(0, |c| c.len());
+        let decoded_rows = first_len + rest_len;
         let mut counts = vec![0u32; decoded_rows];
         for &(s, n) in &self.runs {
             counts[s as usize] += n;
@@ -1342,7 +1465,9 @@ impl Runs {
         let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
         let mut active: Vec<(usize, Space, Option<&str>)> = Vec::with_capacity(columns.len());
         for (ci, column) in columns.iter().enumerate() {
-            if column.null_count() == column.len() {
+            let rest = rest_columns.map(|rc| &rc[ci]);
+            if column.null_count() == column.len() && rest.is_none_or(|b| b.null_count() == b.len())
+            {
                 let templates = null_templates.get_or_insert_with(|| NullTemplates::new(self.rows));
                 let dt = if dictionary && column.data_type() == &DataType::Utf8 {
                     &dict_dt
@@ -1356,7 +1481,13 @@ impl Runs {
             if !dictionary {
                 match column.data_type() {
                     DataType::Utf8 => {
-                        if let Some(val) = constant_string_value(column.as_string::<i32>()) {
+                        if let Some(val) =
+                            constant_string_value(column.as_string::<i32>()).filter(|&v| {
+                                rest.is_none_or(|b| {
+                                    constant_string_value(b.as_string::<i32>()) == Some(v)
+                                })
+                            })
+                        {
                             if let Some(&(_, owner)) = const_str_owners[..const_str_len]
                                 .iter()
                                 .find(|&&(v, _)| v == val)
@@ -1374,7 +1505,13 @@ impl Runs {
                     DataType::Int64 => {
                         if let Some(bits) = constant_i64_bits(
                             column.as_primitive::<arrow_array::types::Int64Type>(),
-                        ) {
+                        )
+                        .filter(|&bits| {
+                            rest.is_none_or(|b| {
+                                constant_i64_bits(b.as_primitive::<arrow_array::types::Int64Type>())
+                                    == Some(bits)
+                            })
+                        }) {
                             if let Some(&(_, owner)) = const_i64_owners[..const_i64_len]
                                 .iter()
                                 .find(|&&(b, _)| b == bits)
@@ -1391,7 +1528,14 @@ impl Runs {
                     DataType::Float64 => {
                         if let Some(bits) = constant_f64_bits(
                             column.as_primitive::<arrow_array::types::Float64Type>(),
-                        ) {
+                        )
+                        .filter(|&bits| {
+                            rest.is_none_or(|b| {
+                                constant_f64_bits(
+                                    b.as_primitive::<arrow_array::types::Float64Type>(),
+                                ) == Some(bits)
+                            })
+                        }) {
                             if let Some(&(_, owner)) = const_f64_owners[..const_f64_len]
                                 .iter()
                                 .find(|&&(b, _)| b == bits)
@@ -1408,7 +1552,11 @@ impl Runs {
                     _ => {}
                 }
             }
-            active.push((ci, self.space(column, &counts, dictionary), known_const_str));
+            active.push((
+                ci,
+                self.space(column, rest, first_len, &counts, dictionary),
+                known_const_str,
+            ));
         }
         if !active.is_empty() {
             // Sort descending by work bytes and snake-stripe into contiguous
@@ -1438,7 +1586,8 @@ impl Runs {
                 active
                     .into_par_iter()
                     .map(|(ci, space, known_const_str)| {
-                        (ci, self.fill(&columns[ci], space, known_const_str))
+                        let rest = rest_columns.map(|rc| &rc[ci]);
+                        (ci, self.fill(&columns[ci], rest, space, known_const_str))
                     })
                     .collect()
             });
@@ -1455,17 +1604,35 @@ impl Runs {
             .collect()
     }
 
-    fn space(&self, column: &ArrayRef, counts: &[u32], dictionary: bool) -> Space {
-        let nulls = (column.null_count() > 0).then(|| vec![0u8; self.rows.div_ceil(8)]);
+    fn space(
+        &self,
+        column: &ArrayRef,
+        rest: Option<&ArrayRef>,
+        first_len: usize,
+        counts: &[u32],
+        dictionary: bool,
+    ) -> Space {
+        let has_nulls = column.null_count() + rest.map_or(0, |b| b.null_count()) > 0;
+        let nulls = has_nulls.then(|| vec![0u8; self.rows.div_ceil(8)]);
         let values = match column.data_type() {
             DataType::Utf8 if dictionary => Values::Dict(Vec::with_capacity(self.rows)),
             DataType::Utf8 => {
-                let offsets = column.as_string::<i32>().value_offsets();
-                let bytes: u64 = offsets
+                let mut bytes: u64 = column
+                    .as_string::<i32>()
+                    .value_offsets()
                     .windows(2)
-                    .zip(counts)
+                    .zip(&counts[..first_len])
                     .map(|(w, &c)| u64::from((w[1] - w[0]) as u32) * u64::from(c))
                     .sum();
+                if let Some(b) = rest {
+                    bytes += b
+                        .as_string::<i32>()
+                        .value_offsets()
+                        .windows(2)
+                        .zip(&counts[first_len..])
+                        .map(|(w, &c)| u64::from((w[1] - w[0]) as u32) * u64::from(c))
+                        .sum::<u64>();
+                }
                 // As a `StringBuilder` would, refuse what `i32` offsets cannot hold.
                 let bytes = usize::try_from(
                     i32::try_from(bytes)
@@ -1481,13 +1648,21 @@ impl Runs {
         Space { values, nulls }
     }
 
-    fn fill(&self, column: &ArrayRef, space: Space, known_const_str: Option<&str>) -> ArrayRef {
+    fn fill(
+        &self,
+        column: &ArrayRef,
+        rest: Option<&ArrayRef>,
+        space: Space,
+        known_const_str: Option<&str>,
+    ) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
-        assert_eq!(column.len(), self.distinct);
+        let first_len = column.len();
+        assert_eq!(first_len + rest.map_or(0, |b| b.len()), self.distinct);
         match space.values {
             Values::Str(values, ends) => {
                 return Arc::new(self.strings(
                     column.as_string::<i32>(),
+                    rest.map(|b| b.as_string::<i32>()),
                     values,
                     ends,
                     space.nulls,
@@ -1495,21 +1670,31 @@ impl Runs {
                 ));
             }
             Values::Dict(keys) => {
-                return Arc::new(self.dict_strings(column.as_string::<i32>(), keys, space.nulls));
+                return Arc::new(self.dict_strings(
+                    column.as_string::<i32>(),
+                    rest.map(|b| b.as_string::<i32>()),
+                    keys,
+                    space.nulls,
+                ));
             }
             _ => {}
         }
         let nulls = space.nulls.map(|mut bits| {
-            let source = column
-                .nulls()
-                .expect("space for nulls only when there are some");
+            let nulls_a = column.nulls();
+            let nulls_b = rest.and_then(|b| b.nulls());
             assert!(bits.len() >= self.rows.div_ceil(8));
             let bits_ptr = bits.as_mut_ptr();
             let mut bit = 0usize;
             let mut valid_count = 0usize;
             for &(s, n) in &self.runs {
+                let s = s as usize;
                 let count = n as usize;
-                if source.is_valid(s as usize) {
+                let is_valid = if s < first_len {
+                    nulls_a.is_none_or(|m| m.is_valid(s))
+                } else {
+                    nulls_b.is_none_or(|m| m.is_valid(s - first_len))
+                };
+                if is_valid {
                     // SAFETY: `bits` has at least `self.rows.div_ceil(8)` bytes
                     // and `bit + count <= self.rows`.
                     unsafe { set_bits_unchecked(bits_ptr, bit, count) };
@@ -1533,12 +1718,18 @@ impl Runs {
         });
         match space.values {
             Values::Str(..) | Values::Dict(..) => unreachable!("handled above"),
-            Values::Int(values) => {
-                Arc::new(self.primitives(column.as_primitive::<Int64Type>(), values, nulls))
-            }
-            Values::Float(values) => {
-                Arc::new(self.primitives(column.as_primitive::<Float64Type>(), values, nulls))
-            }
+            Values::Int(values) => Arc::new(self.primitives(
+                column.as_primitive::<Int64Type>(),
+                rest.map(|b| b.as_primitive::<Int64Type>()),
+                values,
+                nulls,
+            )),
+            Values::Float(values) => Arc::new(self.primitives(
+                column.as_primitive::<Float64Type>(),
+                rest.map(|b| b.as_primitive::<Float64Type>()),
+                values,
+                nulls,
+            )),
         }
     }
 
@@ -1546,45 +1737,45 @@ impl Runs {
     fn dict_strings(
         &self,
         column: &arrow_array::StringArray,
+        rest: Option<&arrow_array::StringArray>,
         mut keys: Vec<i32>,
         dst_nulls: Option<Vec<u8>>,
     ) -> arrow_array::DictionaryArray<arrow_array::types::Int32Type> {
-        assert_eq!(column.len(), self.distinct);
+        let first_len = column.len();
+        assert_eq!(first_len + rest.map_or(0, |b| b.len()), self.distinct);
         let mut dict = HashMap::<&str, i32, crate::hash::FxBuildHasher>::with_capacity_and_hasher(
-            column.len().min(64),
+            self.distinct.min(64),
             Default::default(),
         );
         let mut dict_values = Vec::<u8>::new();
-        let mut dict_offsets = Vec::<i32>::with_capacity(column.len().min(64) + 1);
+        let mut dict_offsets = Vec::<i32>::with_capacity(self.distinct.min(64) + 1);
         dict_offsets.push(0);
-        let mut remap = Vec::<i32>::with_capacity(column.len());
-        let src_nulls = dst_nulls.as_ref().map(|_| {
-            column
-                .nulls()
-                .expect("space for nulls only when there are some")
-        });
-        for s in 0..column.len() {
-            if src_nulls.is_some_and(|n| !n.is_valid(s)) {
-                remap.push(0);
-                continue;
-            }
-            let val = column.value(s);
-            let key = match dict.entry(val) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let k = i32::try_from(dict_offsets.len() - 1)
-                        .expect("a decoded dictionary column exceeds i32::MAX unique values");
-                    dict_values.extend_from_slice(val.as_bytes());
-                    let next_off = i32::try_from(dict_values.len())
-                        .expect("a decoded dictionary column holds over 2 GiB of unique text");
-                    dict_offsets.push(next_off);
-                    *entry.insert(k)
+        let mut remap = Vec::<i32>::with_capacity(self.distinct);
+        for arr in [Some(column), rest].into_iter().flatten() {
+            let nulls = dst_nulls.as_ref().and_then(|_| arr.nulls());
+            for s in 0..arr.len() {
+                if nulls.is_some_and(|n| !n.is_valid(s)) {
+                    remap.push(0);
+                    continue;
                 }
-            };
-            remap.push(key);
+                let val = arr.value(s);
+                let key = match dict.entry(val) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let k = i32::try_from(dict_offsets.len() - 1)
+                            .expect("a decoded dictionary column exceeds i32::MAX unique values");
+                        dict_values.extend_from_slice(val.as_bytes());
+                        let next_off = i32::try_from(dict_values.len())
+                            .expect("a decoded dictionary column holds over 2 GiB of unique text");
+                        dict_offsets.push(next_off);
+                        *entry.insert(k)
+                    }
+                };
+                remap.push(key);
+            }
         }
         // SAFETY: `dict_offsets` starts at 0 and grows monotonically by valid
-        // UTF-8 byte lengths from `column`.
+        // UTF-8 byte lengths from `column` (and `rest`).
         let values: ArrayRef = Arc::new(unsafe {
             arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(dict_offsets.into()),
@@ -1601,20 +1792,26 @@ impl Runs {
         assert!(keys.capacity() >= self.rows);
         assert_eq!(remap.len(), self.distinct);
         // SAFETY: `Runs::space` reserved `self.rows` slots in `keys` and
-        // `self.rows.div_ceil(8)` bytes in `dst_nulls`. `Runs::of` validated
+        // `self.rows.div_ceil(8)` bytes in `dst_nulls`. `Repeats::decode` validated
         // every `s < self.distinct == remap.len()`.
         unsafe {
             let k_base = keys.as_mut_ptr();
             let mut pos = 0usize;
             let nulls = if let Some(mut bits) = dst_nulls {
                 assert!(bits.len() >= self.rows.div_ceil(8));
-                let src_nulls = src_nulls.expect("present when dst_nulls is Some");
+                let nulls_a = column.nulls();
+                let nulls_b = rest.and_then(|b| b.nulls());
                 let bits_ptr = bits.as_mut_ptr();
                 let mut valid_count = 0usize;
                 for &(s, n) in &self.runs {
                     let s = s as usize;
                     let count = n as usize;
-                    if src_nulls.is_valid(s) {
+                    let is_valid = if s < first_len {
+                        nulls_a.is_none_or(|m| m.is_valid(s))
+                    } else {
+                        nulls_b.is_none_or(|m| m.is_valid(s - first_len))
+                    };
+                    if is_valid {
                         set_bits_unchecked(bits_ptr, pos, count);
                         valid_count += count;
                     }
@@ -1660,41 +1857,69 @@ impl Runs {
     fn primitives<T: arrow_array::ArrowPrimitiveType>(
         &self,
         column: &arrow_array::PrimitiveArray<T>,
+        rest: Option<&arrow_array::PrimitiveArray<T>>,
         mut values: Vec<T::Native>,
         nulls: Option<arrow_buffer::NullBuffer>,
     ) -> arrow_array::PrimitiveArray<T>
     where
         T::Native: PartialEq,
     {
-        assert_eq!(column.len(), self.distinct);
+        let first_len = column.len();
+        assert_eq!(first_len + rest.map_or(0, |b| b.len()), self.distinct);
         assert!(values.capacity() >= self.rows);
         let source = column.values();
         if nulls.is_none() && !source.is_empty() {
             let first = source[0];
-            if source[1..].iter().all(|&v| v == first) {
+            if source[1..].iter().all(|&v| v == first)
+                && rest.is_none_or(|b| b.values().iter().all(|&v| v == first))
+            {
                 values.resize(self.rows, first);
                 return arrow_array::PrimitiveArray::new(values.into(), None);
             }
         }
-        // SAFETY: `Runs::of` validated every `s < self.distinct == source.len()`,
+        // SAFETY: every `s < self.distinct == first_len + rest.len()`,
         // `values.capacity() >= self.rows`, and the sum of run lengths equals `self.rows`.
         unsafe {
             let base = values.as_mut_ptr();
             let mut pos = 0usize;
-            for &(s, n) in &self.runs {
-                let count = n as usize;
-                let val = *source.get_unchecked(s as usize);
-                if count == 1 {
-                    *base.add(pos) = val;
-                } else if count <= 4 {
-                    let dst = base.add(pos);
-                    for i in 0..count {
-                        *dst.add(i) = val;
+            if let Some(b) = rest {
+                let src_b = b.values();
+                for &(s, n) in &self.runs {
+                    let s = s as usize;
+                    let count = n as usize;
+                    let val = if s < first_len {
+                        *source.get_unchecked(s)
+                    } else {
+                        *src_b.get_unchecked(s - first_len)
+                    };
+                    if count == 1 {
+                        *base.add(pos) = val;
+                    } else if count <= 4 {
+                        let dst = base.add(pos);
+                        for i in 0..count {
+                            *dst.add(i) = val;
+                        }
+                    } else {
+                        std::slice::from_raw_parts_mut(base.add(pos), count).fill(val);
                     }
-                } else {
-                    std::slice::from_raw_parts_mut(base.add(pos), count).fill(val);
+                    pos += count;
                 }
-                pos += count;
+            } else {
+                for &(s, n) in &self.runs {
+                    let count = n as usize;
+                    let val = *source.get_unchecked(s as usize);
+                    if count == 1 {
+                        *base.add(pos) = val;
+                    } else if count <= 4 {
+                        let dst = base.add(pos);
+                        for i in 0..count {
+                            *dst.add(i) = val;
+                        }
+                    } else {
+                        std::slice::from_raw_parts_mut(base.add(pos), count).fill(val);
+                    }
+                    pos += count;
+                }
             }
             debug_assert_eq!(pos, self.rows);
             values.set_len(pos);
@@ -1706,19 +1931,22 @@ impl Runs {
     fn strings(
         &self,
         column: &arrow_array::StringArray,
+        rest: Option<&arrow_array::StringArray>,
         mut values: Vec<u8>,
         mut ends: Vec<i32>,
         dst_nulls: Option<Vec<u8>>,
         known_const_str: Option<&str>,
     ) -> arrow_array::StringArray {
-        assert_eq!(column.len(), self.distinct);
-        let offsets = column.value_offsets();
-        assert!(offsets.len() > self.distinct);
-        let source = column.values().as_slice();
+        let first_len = column.len();
+        assert_eq!(first_len + rest.map_or(0, |b| b.len()), self.distinct);
+        let off_a = column.value_offsets();
+        assert!(off_a.len() > first_len);
+        let src_a = column.values().as_slice();
+        let nulls_a = column.nulls();
         ends.push(0);
         // Fast path: a non-null constant string column (common for defaults like
         // "Not Applicable") fills values and offsets in one pass instead of per run.
-        // Reuses the constant check performed by `Runs::gather` to avoid scanning twice.
+        // Reuses the constant check performed by `Runs::gather_pair` to avoid scanning twice.
         if let Some(val) = known_const_str {
             debug_assert!(dst_nulls.is_none());
             let first = val.as_bytes();
@@ -1736,87 +1964,108 @@ impl Runs {
         }
         let total_bytes = values.capacity();
         assert!(ends.capacity() > self.rows);
+        let (off_b, src_b, nulls_b) = match rest {
+            Some(b) => {
+                assert!(b.value_offsets().len() > b.len());
+                (b.value_offsets(), b.values().as_slice(), b.nulls())
+            }
+            None => (off_a, src_a, nulls_a),
+        };
+        let has_rest = rest.is_some();
         // SAFETY: `Runs::space` reserved exact capacity for `values` (`bytes`),
         // `ends` (`self.rows + 1`), and `dst_nulls` (`self.rows.div_ceil(8)`).
-        // `Runs::of` validated every `s < self.distinct`, and we asserted
-        // `offsets.len() > self.distinct`.
+        // Every `s < self.distinct`, and we asserted offsets cover both slices.
         unsafe {
-            let v_base = values.as_mut_ptr();
-            let mut v_pos = 0usize;
-            let e_base = ends.as_mut_ptr();
-            *e_base = 0;
-            let mut e_pos = 1usize;
-            let nulls = if let Some(mut bits) = dst_nulls {
-                assert!(bits.len() >= self.rows.div_ceil(8));
-                let src_nulls = column
-                    .nulls()
-                    .expect("space for nulls only when there are some");
-                let bits_ptr = bits.as_mut_ptr();
-                let mut valid_count = 0usize;
-                for &(s, n) in &self.runs {
-                    let s = s as usize;
-                    let count = n as usize;
-                    debug_assert!(count > 0);
-                    if src_nulls.is_valid(s) {
-                        let bit = e_pos - 1;
-                        debug_assert!(bit + count <= self.rows);
-                        if count == 1 {
-                            debug_assert!((bit >> 3) < bits.len());
-                            *bits_ptr.add(bit >> 3) |= 1 << (bit & 7);
-                        } else {
-                            set_bits_unchecked(bits_ptr, bit, count);
-                        }
-                        valid_count += count;
-                    }
-                    let lo = *offsets.get_unchecked(s) as usize;
-                    let hi = *offsets.get_unchecked(s + 1) as usize;
-                    let vlen = hi - lo;
-                    debug_assert!(v_pos + vlen * count <= total_bytes);
-                    debug_assert!(e_pos + count <= self.rows + 1);
-                    write_string_run(
-                        source.as_ptr().add(lo),
-                        vlen,
-                        count,
-                        v_base,
-                        &mut v_pos,
-                        e_base,
-                        &mut e_pos,
-                    );
-                }
-                Some(arrow_buffer::NullBuffer::new_unchecked(
-                    arrow_buffer::BooleanBuffer::new(
-                        arrow_buffer::Buffer::from_vec(bits),
-                        0,
+            let nulls = match (dst_nulls, has_rest) {
+                (Some(mut bits), false) => {
+                    assert!(bits.len() >= self.rows.div_ceil(8));
+                    let valid_count = fill_string_runs::<true, false>(
+                        &self.runs,
+                        first_len,
+                        off_a,
+                        src_a,
+                        nulls_a,
+                        off_b,
+                        src_b,
+                        nulls_b,
                         self.rows,
-                    ),
-                    self.rows - valid_count,
-                ))
-            } else {
-                for &(s, n) in &self.runs {
-                    let s = s as usize;
-                    let count = n as usize;
-                    debug_assert!(count > 0);
-                    let lo = *offsets.get_unchecked(s) as usize;
-                    let hi = *offsets.get_unchecked(s + 1) as usize;
-                    let vlen = hi - lo;
-                    debug_assert!(v_pos + vlen * count <= total_bytes);
-                    debug_assert!(e_pos + count <= self.rows + 1);
-                    write_string_run(
-                        source.as_ptr().add(lo),
-                        vlen,
-                        count,
-                        v_base,
-                        &mut v_pos,
-                        e_base,
-                        &mut e_pos,
+                        total_bytes,
+                        &mut values,
+                        &mut ends,
+                        &mut bits,
                     );
+                    Some(arrow_buffer::NullBuffer::new_unchecked(
+                        arrow_buffer::BooleanBuffer::new(
+                            arrow_buffer::Buffer::from_vec(bits),
+                            0,
+                            self.rows,
+                        ),
+                        self.rows - valid_count,
+                    ))
                 }
-                None
+                (Some(mut bits), true) => {
+                    assert!(bits.len() >= self.rows.div_ceil(8));
+                    let valid_count = fill_string_runs::<true, true>(
+                        &self.runs,
+                        first_len,
+                        off_a,
+                        src_a,
+                        nulls_a,
+                        off_b,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        total_bytes,
+                        &mut values,
+                        &mut ends,
+                        &mut bits,
+                    );
+                    Some(arrow_buffer::NullBuffer::new_unchecked(
+                        arrow_buffer::BooleanBuffer::new(
+                            arrow_buffer::Buffer::from_vec(bits),
+                            0,
+                            self.rows,
+                        ),
+                        self.rows - valid_count,
+                    ))
+                }
+                (None, false) => {
+                    fill_string_runs::<false, false>(
+                        &self.runs,
+                        first_len,
+                        off_a,
+                        src_a,
+                        nulls_a,
+                        off_b,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        total_bytes,
+                        &mut values,
+                        &mut ends,
+                        &mut [],
+                    );
+                    None
+                }
+                (None, true) => {
+                    fill_string_runs::<false, true>(
+                        &self.runs,
+                        first_len,
+                        off_a,
+                        src_a,
+                        nulls_a,
+                        off_b,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        total_bytes,
+                        &mut values,
+                        &mut ends,
+                        &mut [],
+                    );
+                    None
+                }
             };
-            debug_assert!(v_pos <= total_bytes);
-            debug_assert_eq!(e_pos, self.rows + 1);
-            values.set_len(v_pos);
-            ends.set_len(e_pos);
             arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
                 values.into(),
@@ -1824,6 +2073,83 @@ impl Runs {
             )
         }
     }
+}
+
+/// Fill string run values, offsets, and optional validity bits from one slice
+/// (or two slices when `HAS_REST` is true) without concatenating them first.
+///
+/// # Safety
+/// Same invariants as `Runs::strings`: pre-reserved `values`/`ends`/`bits`,
+/// `off_a.len() > first_len`, `off_b.len() > rest_len` when `HAS_REST`, and
+/// every `s < first_len + rest_len`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
+    runs: &[(u32, u32)],
+    first_len: usize,
+    off_a: &[i32],
+    src_a: &[u8],
+    nulls_a: Option<&arrow_buffer::NullBuffer>,
+    off_b: &[i32],
+    src_b: &[u8],
+    nulls_b: Option<&arrow_buffer::NullBuffer>,
+    rows: usize,
+    total_bytes: usize,
+    values: &mut Vec<u8>,
+    ends: &mut Vec<i32>,
+    bits: &mut [u8],
+) -> usize {
+    let v_base = values.as_mut_ptr();
+    let mut v_pos = 0usize;
+    let e_base = ends.as_mut_ptr();
+    *e_base = 0;
+    let mut e_pos = 1usize;
+    let bits_ptr = bits.as_mut_ptr();
+    let mut valid_count = 0usize;
+    for &(s, n) in runs {
+        let s = s as usize;
+        let count = n as usize;
+        debug_assert!(count > 0);
+        let (src_ptr, vlen, valid) = if HAS_REST && s >= first_len {
+            let rs = s - first_len;
+            let lo = *off_b.get_unchecked(rs) as usize;
+            let hi = *off_b.get_unchecked(rs + 1) as usize;
+            let valid = if HAS_NULLS {
+                nulls_b.is_none_or(|m| m.is_valid(rs))
+            } else {
+                true
+            };
+            (src_b.as_ptr().add(lo), hi - lo, valid)
+        } else {
+            let lo = *off_a.get_unchecked(s) as usize;
+            let hi = *off_a.get_unchecked(s + 1) as usize;
+            let valid = if HAS_NULLS {
+                nulls_a.is_none_or(|m| m.is_valid(s))
+            } else {
+                true
+            };
+            (src_a.as_ptr().add(lo), hi - lo, valid)
+        };
+        if HAS_NULLS && valid {
+            let bit = e_pos - 1;
+            debug_assert!(bit + count <= rows);
+            if count == 1 {
+                debug_assert!((bit >> 3) < bits.len());
+                *bits_ptr.add(bit >> 3) |= 1 << (bit & 7);
+            } else {
+                set_bits_unchecked(bits_ptr, bit, count);
+            }
+            valid_count += count;
+        }
+        debug_assert!(v_pos + vlen * count <= total_bytes);
+        debug_assert!(e_pos + count <= rows + 1);
+        write_string_run(src_ptr, vlen, count, v_base, &mut v_pos, e_base, &mut e_pos);
+    }
+    debug_assert!(v_pos <= total_bytes);
+    debug_assert_eq!(e_pos, rows + 1);
+    values.set_len(v_pos);
+    ends.set_len(e_pos);
+    valid_count
 }
 
 /// Write a single run of `count` copies of `src[..vlen]` and its `count` end
@@ -4568,5 +4894,154 @@ mod tests {
                 .as_ref(),
             want_f64.as_slice()
         );
+    }
+
+    #[test]
+    fn repeats_group_par_matches_seq_oracle() {
+        if !loaded() {
+            return;
+        }
+        // Pool of clean repeating VINs, distinct VINs, and invalid VINs (None keys).
+        let base_vins: Vec<String> = (0..120)
+            .map(|i| match i % 6 {
+                0 => HONDA.to_string(),
+                1 => FORD.to_string(),
+                2 => format!("1HGCM82633A{:06}", i),
+                3 => format!("1FTFW1ET5DF{:06}", i),
+                4 => format!("INVALID_{i}"),
+                _ => String::new(),
+            })
+            .collect();
+        let assert_same = |vins: &[&str], years: Option<&[Option<i32>]>, label: &str| {
+            let seq = Repeats::group_seq(vins, years);
+            let par = Repeats::group_par(vins, years);
+            assert_eq!(par.first, seq.first, "{label}: first mismatch");
+            assert_eq!(par.firsts, seq.firsts, "{label}: firsts mismatch");
+            assert_eq!(par.slot, seq.slot, "{label}: slot mismatch");
+            assert!(
+                par.firsts.windows(2).all(|w| w[0] < w[1]),
+                "{label}: firsts must be strictly ascending"
+            );
+        };
+
+        // Cover empty, single, exact KEY_ROWS (4_096) boundaries, and multi-chunk mixes.
+        for &n in &[0usize, 1, 4_095, 4_096, 4_097, 8_192, 10_000] {
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ n as u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut vins: Vec<&str> = Vec::with_capacity(n);
+            let mut years: Vec<Option<i32>> = Vec::with_capacity(n);
+            let mut i = 0;
+            while i < n {
+                // Mix single rows with runs of 1..=9 so runs cross chunk boundaries.
+                let run = ((next() % 9) + 1).min((n - i) as u64) as usize;
+                let pick = (next() % base_vins.len() as u64) as usize;
+                let yr = match next() % 4 {
+                    0 => None,
+                    1 => Some(2003),
+                    2 => Some(2015),
+                    _ => Some(2020),
+                };
+                for _ in 0..run {
+                    vins.push(base_vins[pick].as_str());
+                    years.push(yr);
+                }
+                i += run;
+            }
+            assert_same(&vins, None, &format!("n={n} no-year"));
+            assert_same(&vins, Some(&years), &format!("n={n} with-year"));
+        }
+
+        // Cross-chunk identical key run straddling row 4_095..=4_097.
+        let mut cross = vec![HONDA; 9_000];
+        cross[4_095] = FORD;
+        cross[4_096] = FORD;
+        cross[4_097] = FORD;
+        cross[8_191] = "BAD";
+        cross[8_192] = "BAD";
+        assert_same(&cross, None, "cross-chunk run");
+    }
+
+    #[test]
+    fn runs_gather_pair_matches_concat_across_null_and_const_shapes() {
+        let first_cols: Vec<ArrayRef> = vec![
+            // 0: all-null first + non-null rest
+            arrow_array::new_null_array(&DataType::Utf8, 3),
+            // 1: non-null first + all-null rest
+            Arc::new(arrow_array::StringArray::from(vec![
+                Some("a"),
+                Some(""),
+                Some("long-first-value"),
+            ])),
+            // 2: both all-null
+            arrow_array::new_null_array(&DataType::Utf8, 3),
+            // 3: constant string matching both slices (owner)
+            Arc::new(arrow_array::StringArray::from(vec!["SAME"; 3])),
+            // 4: duplicate constant string matching both slices (follower)
+            Arc::new(arrow_array::StringArray::from(vec!["SAME"; 3])),
+            // 5: constant first, different constant rest
+            Arc::new(arrow_array::StringArray::from(vec!["ONE"; 3])),
+            // 6: mixed nulls in both slices
+            Arc::new(arrow_array::StringArray::from(vec![
+                Some("x"),
+                None,
+                Some("yyyyyyyyyyyyyyyyyyyy"),
+            ])),
+            // 7: i64 matching constant
+            Arc::new(arrow_array::Int64Array::from(vec![42, 42, 42])),
+            // 8: i64 null in rest only
+            Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3])),
+            // 9: f64 differing constant
+            Arc::new(arrow_array::Float64Array::from(vec![1.5, 1.5, 1.5])),
+            // 10: f64 all-null first, valid rest
+            arrow_array::new_null_array(&DataType::Float64, 3),
+            // 11: empty first + non-empty rest covered separately below
+            Arc::new(arrow_array::Int64Array::from(vec![Some(7), None, Some(9)])),
+        ];
+        let rest_cols: Vec<ArrayRef> = vec![
+            Arc::new(arrow_array::StringArray::from(vec![Some("r0"), Some("r1")])),
+            arrow_array::new_null_array(&DataType::Utf8, 2),
+            arrow_array::new_null_array(&DataType::Utf8, 2),
+            Arc::new(arrow_array::StringArray::from(vec!["SAME"; 2])),
+            Arc::new(arrow_array::StringArray::from(vec!["SAME"; 2])),
+            Arc::new(arrow_array::StringArray::from(vec!["TWO"; 2])),
+            Arc::new(arrow_array::StringArray::from(vec![None, Some("z")])),
+            Arc::new(arrow_array::Int64Array::from(vec![42, 42])),
+            Arc::new(arrow_array::Int64Array::from(vec![Some(9), None])),
+            Arc::new(arrow_array::Float64Array::from(vec![2.5, 2.5])),
+            Arc::new(arrow_array::Float64Array::from(vec![3.25, 4.75])),
+            arrow_array::new_null_array(&DataType::Int64, 2),
+        ];
+        let joined: Vec<ArrayRef> = first_cols
+            .iter()
+            .zip(&rest_cols)
+            .map(|(a, b)| concat(&[a.as_ref(), b.as_ref()]).expect("concat"))
+            .collect();
+        let runs = vec![(0, 1), (3, 3), (1, 2), (4, 1), (2, 4), (3, 1), (0, 2)];
+        let rows = runs.iter().map(|&(_, n)| n as usize).sum();
+        let runner = Runs {
+            runs,
+            rows,
+            distinct: 5,
+        };
+        for dictionary in [false, true] {
+            let got = runner.gather_pair(&first_cols, Some(&rest_cols), dictionary);
+            let want = runner.gather(&joined, dictionary);
+            assert_eq!(got.len(), want.len());
+            for (ci, (g, w)) in got.iter().zip(&want).enumerate() {
+                g.to_data().validate_full().expect("valid array");
+                assert_eq!(g.as_ref(), w.as_ref(), "dict={dictionary} col={ci}");
+            }
+            if !dictionary {
+                assert!(
+                    Arc::ptr_eq(&got[3], &got[4]),
+                    "matching constant across first+rest should share ArrayRef"
+                );
+            }
+        }
     }
 }
