@@ -4513,7 +4513,7 @@ fn decompress_snappy_fast(
                     let offset = (((tag >> 5) as usize) << 8) | (*ip as usize);
                     ip = ip.add(1);
                     let written = op.offset_from(dst_base) as usize;
-                    if offset == 0 || offset > written {
+                    if offset.wrapping_sub(1) >= written {
                         return Err(ParquetError::Io(
                             "malformed snappy copy1 offset/length".to_string(),
                         ));
@@ -4521,9 +4521,9 @@ fn decompress_snappy_fast(
                     if offset >= 16 {
                         op.cast::<u128>()
                             .write_unaligned(op.sub(offset).cast::<u128>().read_unaligned());
+                        let nt = *ip;
                         op = op.add(len);
                         // Fuse immediately-following short literal (< 16 B).
-                        let nt = *ip;
                         if (nt & 3) == 0 && (nt >> 2) < 16 {
                             let nlen = ((nt >> 2) as usize) + 1;
                             let lsrc = ip.add(1);
@@ -4573,34 +4573,23 @@ fn decompress_snappy_fast(
                     let offset = u16::from_le(ip.cast::<u16>().read_unaligned()) as usize;
                     ip = ip.add(2);
                     let written = op.offset_from(dst_base) as usize;
-                    if offset == 0 || offset > written {
+                    if offset.wrapping_sub(1) >= written {
                         return Err(ParquetError::Io(
                             "malformed snappy copy2 offset/length".to_string(),
                         ));
                     }
                     if offset >= len {
-                        if offset >= 16 && len <= 16 {
-                            op.cast::<u128>()
-                                .write_unaligned(op.sub(offset).cast::<u128>().read_unaligned());
-                            op = op.add(len);
-                            let nt = *ip;
-                            if (nt & 3) == 0 && (nt >> 2) < 16 {
-                                let nlen = ((nt >> 2) as usize) + 1;
-                                let lsrc = ip.add(1);
-                                op.cast::<u128>()
-                                    .write_unaligned(lsrc.cast::<u128>().read_unaligned());
-                                ip = lsrc.add(nlen);
-                                op = op.add(nlen);
-                            }
-                        } else if offset >= 16 && len <= 32 {
+                        if offset >= 16 && len <= 32 {
                             let csrc = op.sub(offset);
+                            let nt = *ip;
                             op.cast::<u128>()
                                 .write_unaligned(csrc.cast::<u128>().read_unaligned());
-                            op.add(len - 16).cast::<u128>().write_unaligned(
-                                csrc.add(len - 16).cast::<u128>().read_unaligned(),
-                            );
+                            if len > 16 {
+                                op.add(len - 16).cast::<u128>().write_unaligned(
+                                    csrc.add(len - 16).cast::<u128>().read_unaligned(),
+                                );
+                            }
                             op = op.add(len);
-                            let nt = *ip;
                             if (nt & 3) == 0 && (nt >> 2) < 16 {
                                 let nlen = ((nt >> 2) as usize) + 1;
                                 let lsrc = ip.add(1);
@@ -4692,7 +4681,7 @@ fn decompress_snappy_fast(
                     ip = ip.add(1);
                     let written = op.offset_from(dst_base) as usize;
                     let dst_rem = dst_end.offset_from(op) as usize;
-                    if offset == 0 || offset > written || len > dst_rem {
+                    if offset.wrapping_sub(1) >= written || len > dst_rem {
                         return Err(ParquetError::Io(
                             "malformed snappy copy1 offset/length".to_string(),
                         ));
@@ -4741,7 +4730,7 @@ fn decompress_snappy_fast(
                     ip = ip.add(2);
                     let written = op.offset_from(dst_base) as usize;
                     let dst_rem = dst_end.offset_from(op) as usize;
-                    if offset == 0 || offset > written || len > dst_rem {
+                    if offset.wrapping_sub(1) >= written || len > dst_rem {
                         return Err(ParquetError::Io(
                             "malformed snappy copy2 offset/length".to_string(),
                         ));
@@ -4771,7 +4760,7 @@ fn decompress_snappy_fast(
                     ip = ip.add(4);
                     let written = op.offset_from(dst_base) as usize;
                     let dst_rem = dst_end.offset_from(op) as usize;
-                    if offset == 0 || offset > written || len > dst_rem {
+                    if offset.wrapping_sub(1) >= written || len > dst_rem {
                         return Err(ParquetError::Io(
                             "malformed snappy copy4 offset/length".to_string(),
                         ));
