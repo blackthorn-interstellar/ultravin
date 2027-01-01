@@ -4763,6 +4763,176 @@ fn raw_prim8_to_array(vals: &[u64], def: &DefRuns, data_type: &DataType, len: us
     }
 }
 
+#[derive(Clone, Copy)]
+enum DirectDefaultVal {
+    Null,
+    Str(&'static str),
+    Prim8(u64),
+}
+
+struct DirectDefaultGroup {
+    valid_mask: u64,
+    unique_cols: bool,
+    by_bit: [u16; 64],
+    entries: Box<[(u64, u16, DirectDefaultVal)]>,
+}
+
+impl DirectDefaultGroup {
+    fn from_group(group: &'static crate::DefaultGroup, proj: &DirectProjection) -> Self {
+        let mut entries = Vec::new();
+        let mut by_bit = [u16::MAX; 64];
+        let mut valid_mask = 0u64;
+        let mut unique_cols = true;
+        let mut seen_cols = vec![false; proj.num_cols];
+        for (i, &(_, bit)) in group.keys.iter().enumerate() {
+            if bit == 0 {
+                continue;
+            }
+            let record = &group.records[i];
+            let Some((ci, dtype)) = proj.lookup(record.element_id) else {
+                continue;
+            };
+            if seen_cols[ci] {
+                unique_cols = false;
+            } else {
+                seen_cols[ci] = true;
+            }
+            let raw_val: &'static str = record.value.as_ref();
+            let val = if raw_val.is_empty() {
+                DirectDefaultVal::Null
+            } else {
+                match dtype {
+                    IdsDType::Str => DirectDefaultVal::Str(raw_val),
+                    IdsDType::Int => raw_val
+                        .parse::<i64>()
+                        .map_or(DirectDefaultVal::Null, |n| DirectDefaultVal::Prim8(n as u64)),
+                    IdsDType::Float => raw_val.parse::<f64>().map_or(DirectDefaultVal::Null, |n| {
+                        DirectDefaultVal::Prim8(n.to_bits())
+                    }),
+                }
+            };
+            let ei = entries.len() as u16;
+            entries.push((bit, ci as u16, val));
+            valid_mask |= bit;
+            if bit.is_power_of_two() {
+                let b = bit.trailing_zeros() as usize;
+                if by_bit[b] != u16::MAX {
+                    unique_cols = false;
+                } else {
+                    by_bit[b] = ei;
+                }
+            } else {
+                unique_cols = false;
+            }
+        }
+        Self {
+            valid_mask,
+            unique_cols,
+            by_bit,
+            entries: entries.into_boxed_slice(),
+        }
+    }
+}
+
+struct DirectDefaultCache {
+    last_ptr: usize,
+    last_idx: usize,
+    groups: Vec<(usize, DirectDefaultGroup)>,
+}
+
+impl Default for DirectDefaultCache {
+    fn default() -> Self {
+        Self {
+            last_ptr: 0,
+            last_idx: 0,
+            groups: Vec::new(),
+        }
+    }
+}
+
+impl DirectDefaultCache {
+    #[inline(always)]
+    fn get<'a>(
+        &'a mut self,
+        group: &'static crate::DefaultGroup,
+        proj: &DirectProjection,
+    ) -> &'a DirectDefaultGroup {
+        let ptr = std::ptr::from_ref(group) as usize;
+        if self.last_ptr != ptr {
+            self.load_slow(group, ptr, proj);
+        }
+        &self.groups[self.last_idx].1
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_slow(
+        &mut self,
+        group: &'static crate::DefaultGroup,
+        ptr: usize,
+        proj: &DirectProjection,
+    ) {
+        if let Some(pos) = self.groups.iter().position(|&(p, _)| p == ptr) {
+            self.last_ptr = ptr;
+            self.last_idx = pos;
+            return;
+        }
+        let pos = self.groups.len();
+        self.groups
+            .push((ptr, DirectDefaultGroup::from_group(group, proj)));
+        self.last_ptr = ptr;
+        self.last_idx = pos;
+    }
+}
+
+/// Compact `element_id -> (col_idx, dtype)` lookup table (4 B/entry, ~800 B total).
+struct DirectProjection {
+    col_dtype: Box<[u32]>,
+    num_cols: usize,
+}
+
+impl DirectProjection {
+    fn new(proj: &ResultProjection) -> Self {
+        let metas = proj.metas();
+        assert!(metas.len() < (1 << 30));
+        let max_id = metas
+            .iter()
+            .filter_map(|m| usize::try_from(m.id).ok())
+            .max()
+            .map_or(0, |m| m + 1);
+        let mut col_dtype = vec![u32::MAX; max_id];
+        for (ci, meta) in metas.iter().enumerate() {
+            if let Ok(id) = usize::try_from(meta.id) {
+                let tag = match meta.dtype {
+                    IdsDType::Str => 0u32,
+                    IdsDType::Int => 1u32,
+                    IdsDType::Float => 2u32,
+                };
+                col_dtype[id] = ((ci as u32) << 2) | tag;
+            }
+        }
+        Self {
+            col_dtype: col_dtype.into_boxed_slice(),
+            num_cols: metas.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn lookup(&self, element_id: i32) -> Option<(usize, IdsDType)> {
+        let id = usize::try_from(element_id).ok()?;
+        let packed = *self.col_dtype.get(id)?;
+        if packed == u32::MAX {
+            return None;
+        }
+        let dtype = match packed & 3 {
+            0 => IdsDType::Str,
+            1 => IdsDType::Int,
+            _ => IdsDType::Float,
+        };
+        Some(((packed >> 2) as usize, dtype))
+    }
+}
+
 /// Direct row-batch for `vehicles.parquet` bypassing Arrow builders and `RecordBatch`.
 struct DirectVehicleBatch {
     ids: Vec<u64>,
@@ -4794,7 +4964,8 @@ impl DirectVehicleBatch {
     #[inline]
     fn push_raw<'a>(
         &mut self,
-        proj: &ResultProjection,
+        proj: &DirectProjection,
+        default_cache: &mut DirectDefaultCache,
         db: &'a Db,
         id: u64,
         caller_year: Option<i32>,
@@ -4810,12 +4981,11 @@ impl DirectVehicleBatch {
             cy.push_i32_opt(row, caller_year);
         }
         self.model_years.push_i32_opt(row, raw.model_year);
-        let metas = proj.metas();
         let lookup = db.lookup_resolver();
         let (arena_start, arena_len) = lookup.arena_bounds();
         let hint = self.ids.capacity();
         for it in &mut raw.items {
-            let Some(ci) = proj.column_of(it.element_id) else {
+            let Some((ci, dtype)) = proj.lookup(it.element_id) else {
                 continue;
             };
             if self.col_len[ci] > row_u16 {
@@ -4823,7 +4993,6 @@ impl DirectVehicleBatch {
             }
             self.col_len[ci] = row_u16 + 1;
             let col = &mut self.cols[ci];
-            let dtype = metas[ci].dtype;
             if crate::simd::eq_bytes_3(&it.value, b"XXX") {
                 let value = crate::resolve::resolve_item_value(&lookup, it);
                 if value.is_empty() {
@@ -4853,24 +5022,44 @@ impl DirectVehicleBatch {
             }
         }
         if let Some((group, mask)) = defaults {
-            for (i, &(_, bit)) in group.keys.iter().enumerate() {
-                if mask & bit == 0 {
-                    continue;
-                }
-                let record = &group.records[i];
-                let Some(ci) = proj.column_of(record.element_id) else {
-                    continue;
-                };
-                if self.col_len[ci] > row_u16 {
-                    continue;
-                }
-                self.col_len[ci] = row_u16 + 1;
-                let col = &mut self.cols[ci];
-                if record.value.is_empty() {
-                    col.finish_rows(row + 1);
+            let dd = default_cache.get(group, proj);
+            let mut active = mask & dd.valid_mask;
+            if active != 0 {
+                if dd.unique_cols {
+                    while active != 0 {
+                        let b = active.trailing_zeros() as usize;
+                        active &= active - 1;
+                        let ei = dd.by_bit[b] as usize;
+                        let (_, ci_u16, val) = dd.entries[ei];
+                        let ci = ci_u16 as usize;
+                        if self.col_len[ci] > row_u16 {
+                            continue;
+                        }
+                        self.col_len[ci] = row_u16 + 1;
+                        let col = &mut self.cols[ci];
+                        match val {
+                            DirectDefaultVal::Null => col.finish_rows(row + 1),
+                            DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
+                            DirectDefaultVal::Prim8(k) => col.push_prim8(row, k),
+                        }
+                    }
                 } else {
-                    // `DefaultGroup` records are `'static` immutable strings.
-                    col.push_str_typed_imm(row, record.value.as_ref(), metas[ci].dtype, hint);
+                    for &(bit, ci_u16, val) in &*dd.entries {
+                        if active & bit == 0 {
+                            continue;
+                        }
+                        let ci = ci_u16 as usize;
+                        if self.col_len[ci] > row_u16 {
+                            continue;
+                        }
+                        self.col_len[ci] = row_u16 + 1;
+                        let col = &mut self.cols[ci];
+                        match val {
+                            DirectDefaultVal::Null => col.finish_rows(row + 1),
+                            DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
+                            DirectDefaultVal::Prim8(k) => col.push_prim8(row, k),
+                        }
+                    }
                 }
             }
         }
@@ -5500,6 +5689,7 @@ impl ParquetSink {
 /// and the rows being gathered.
 struct Vehicles<'a> {
     projection: &'a ResultProjection,
+    direct_proj: &'a DirectProjection,
     has_year: bool,
     pool: std::sync::Mutex<Vec<DirectVehicleBatch>>,
 }
@@ -5609,8 +5799,10 @@ fn compact(
         ParquetSink::with_props(vehicles_schema.clone(), &vehicles_dst, vehicles_props, None)?;
 
     let projection = ResultProjection::new(&metas);
+    let direct_proj = DirectProjection::new(&projection);
     let vehicle_rows = Vehicles {
         projection: &projection,
+        direct_proj: &direct_proj,
         has_year,
         pool: std::sync::Mutex::new(Vec::new()),
     };
@@ -5737,8 +5929,13 @@ fn compact_chunks(
             let failed = AtomicBool::new(false);
             crate::install_batch_work(|| {
                 indices.par_chunks(VEHICLE_DIRECT_CHUNK).for_each_init(
-                    crate::DecodeWorkspace::default,
-                    |workspace, chunk| {
+                    || {
+                        (
+                            crate::DecodeWorkspace::default(),
+                            DirectDefaultCache::default(),
+                        )
+                    },
+                    |(workspace, default_cache), chunk| {
                         if failed.load(Relaxed) {
                             return;
                         }
@@ -5759,7 +5956,8 @@ fn compact_chunks(
                                 workspace,
                             );
                             batch.push_raw(
-                                vehicles.projection,
+                                vehicles.direct_proj,
+                                default_cache,
                                 db,
                                 id,
                                 caller_year,
@@ -5813,8 +6011,13 @@ fn compact_chunks(
         let chunk_count = total.div_ceil(VEHICLE_BATCH_ROWS);
         crate::install_batch_work(|| {
             (0..chunk_count).into_par_iter().for_each_init(
-                crate::DecodeWorkspace::default,
-                |workspace, chunk_idx| {
+                || {
+                    (
+                        crate::DecodeWorkspace::default(),
+                        DirectDefaultCache::default(),
+                    )
+                },
+                |(workspace, default_cache), chunk_idx| {
                     if failed.load(Relaxed) {
                         return;
                     }
@@ -5840,7 +6043,15 @@ fn compact_chunks(
                         unsafe { ids_writer.write(index, id) };
                         if let Some(raw) = raw {
                             let r = rows.get_or_insert_with(|| vehicles.take());
-                            r.push_raw(vehicles.projection, db, id, caller_year, raw, workspace);
+                            r.push_raw(
+                                vehicles.direct_proj,
+                                default_cache,
+                                db,
+                                id,
+                                caller_year,
+                                raw,
+                                workspace,
+                            );
                             if r.rows >= VEHICLE_BATCH_ROWS {
                                 let batch = vehicles.finish(r);
                                 if feeds.vehicles.send(Ok(batch)).is_err() {
