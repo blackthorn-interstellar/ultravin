@@ -7406,23 +7406,62 @@ fn compact_chunks(
     let stopped = || ParquetError::Io("a compact output writer stopped".to_string());
     let db = Db::embedded();
     let table = crate::result_cache::IdTable::configured_entries_capped(16_384);
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    struct RawStr(*const str);
+    // SAFETY: only written to disjoint slots while `vins` is alive and immutable,
+    // and only dereferenced before `vins` is moved or dropped in the same iteration.
+    unsafe impl Send for RawStr {}
+    unsafe impl Sync for RawStr {}
+
+    let mut inputs_buf: Vec<RawStr> = Vec::new();
     for chunk in chunks {
         let CompactChunk { vins, years } = chunk?;
         let vin_arr = vins.as_string::<i32>();
-        let inputs: Vec<&str> = if vin_arr.null_count() == 0 {
+        let n = vin_arr.len();
+        inputs_buf.clear();
+        if vin_arr.null_count() == 0 {
             let bytes = vin_arr.values().as_slice();
             let offsets = vin_arr.value_offsets();
-            let mut out = Vec::with_capacity(vin_arr.len());
-            for pair in offsets.windows(2) {
-                // SAFETY: `StringArray` values between consecutive offsets are valid UTF-8.
-                out.push(unsafe {
-                    std::str::from_utf8_unchecked(&bytes[pair[0] as usize..pair[1] as usize])
+            assert_eq!(offsets.len(), n + 1);
+            inputs_buf.reserve(n);
+            let fill_chunk = |start: usize, dst: &mut [std::mem::MaybeUninit<RawStr>]| {
+                // SAFETY: `StringArray` guarantees `0 <= offsets[i] <= offsets[i + 1] <= bytes.len()`
+                // and every slice is valid UTF-8; `dst` starts at `start` with `start + dst.len() <= n`.
+                unsafe {
+                    let base = bytes.as_ptr();
+                    let offs = offsets.as_ptr();
+                    let mut lo = *offs.add(start) as usize;
+                    for (k, slot) in dst.iter_mut().enumerate() {
+                        let hi = *offs.add(start + k + 1) as usize;
+                        let s = std::slice::from_raw_parts(base.add(lo), hi - lo);
+                        slot.write(RawStr(std::str::from_utf8_unchecked(s)));
+                        lo = hi;
+                    }
+                }
+            };
+            let spare = &mut inputs_buf.spare_capacity_mut()[..n];
+            if n >= 65_536 {
+                use rayon::prelude::*;
+                crate::install_batch_work(|| {
+                    spare
+                        .par_chunks_mut(16_384)
+                        .enumerate()
+                        .for_each(|(ci, dst)| fill_chunk(ci * 16_384, dst));
                 });
+            } else {
+                fill_chunk(0, spare);
             }
-            out
+            // SAFETY: `spare[..n]` was completely initialized above.
+            unsafe { inputs_buf.set_len(n) };
         } else {
-            vin_arr.iter().map(|vin| vin.unwrap_or("")).collect()
-        };
+            inputs_buf.extend(vin_arr.iter().map(|vin| RawStr(vin.unwrap_or(""))));
+        }
+        // SAFETY: `RawStr` is `#[repr(transparent)]` over `*const str`, and every
+        // entry points into `vins` (or `""`), which stays alive and immutable
+        // until after the last use of `inputs` below.
+        let inputs: &[&str] =
+            unsafe { std::slice::from_raw_parts(inputs_buf.as_ptr().cast::<&str>(), n) };
         let years: Option<Vec<Option<i32>>> =
             years.map(|years| years.as_primitive::<Int32Type>().iter().collect());
         let years = years.as_deref();
@@ -7484,7 +7523,7 @@ fn compact_chunks(
                     },
                 );
             });
-            drop(inputs);
+            inputs_buf.clear();
             if failed.load(Relaxed) {
                 return Err(stopped());
             }
@@ -7579,7 +7618,7 @@ fn compact_chunks(
                 },
             );
         });
-        drop(inputs);
+        inputs_buf.clear();
         if failed.load(Relaxed) {
             return Err(stopped());
         }
