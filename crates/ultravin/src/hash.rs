@@ -379,7 +379,7 @@ mod element_collection_tests {
         assert_eq!(table.get(26), Some(70_001));
         table.insert(26, 12);
         assert_eq!(table.get(26), Some(12));
-        assert!(table.other.get(&26).is_none());
+        assert!(!table.other.contains_key(&26));
     }
 
     #[test]
