@@ -1789,27 +1789,25 @@ fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
         }
     };
 
-    let push_bp_group = |out: &mut Vec<u8>,
-                         hdr: &mut Option<usize>,
-                         groups: &mut usize,
-                         group: &[u16; 8]| {
-        if hdr.is_none() {
-            out.reserve(1 + MAX_GROUPS * bw);
-            *hdr = Some(out.len());
-            out.push(0);
-        }
-        // SAFETY: `hdr.is_some()` implies we reserved `1 + MAX_GROUPS * bw` bytes
-        // for this bit-packed run and `*groups < MAX_GROUPS`.
-        unsafe {
-            let len = out.len();
-            pack_group_8_ptr(out.as_mut_ptr().add(len), bw, group);
-            out.set_len(len + bw);
-        }
-        *groups += 1;
-        if *groups == MAX_GROUPS {
-            flush_bit_packed(out, hdr, groups);
-        }
-    };
+    let push_bp_group =
+        |out: &mut Vec<u8>, hdr: &mut Option<usize>, groups: &mut usize, group: &[u16; 8]| {
+            if hdr.is_none() {
+                out.reserve(1 + MAX_GROUPS * bw);
+                *hdr = Some(out.len());
+                out.push(0);
+            }
+            // SAFETY: `hdr.is_some()` implies we reserved `1 + MAX_GROUPS * bw` bytes
+            // for this bit-packed run and `*groups < MAX_GROUPS`.
+            unsafe {
+                let len = out.len();
+                pack_group_8_ptr(out.as_mut_ptr().add(len), bw, group);
+                out.set_len(len + bw);
+            }
+            *groups += 1;
+            if *groups == MAX_GROUPS {
+                flush_bit_packed(out, hdr, groups);
+            }
+        };
 
     let mut i = 0usize;
     let total = indices.len();
@@ -2964,7 +2962,7 @@ struct Utf8DictCold {
     /// Direct-mapped pointer cache `(src_ptr, (len << 16) | (entry_idx + 1))`
     /// for immutable strings (Db arena / `'static` defaults), skipping byte
     /// hashing and comparison on repeats. Allocated lazily with `slots`.
-    ptr_cache: Option<Box<[(usize, u32); 64]>>,
+    ptr_cache: Option<Box<[(usize, u32); 256]>>,
     non_null_hint: u32,
     max_dict_bytes: u32,
 }
@@ -3045,7 +3043,7 @@ impl DirectUtf8Dict {
         // before loading cold `dict_buf` bytes on low-locality rows.
         if immutable && vlen <= u16::MAX as usize {
             if let Some(cache) = self.cold.ptr_cache.as_deref() {
-                let slot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
+                let slot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) & 255;
                 let (cp, packed) = cache[slot];
                 if cp == src_ptr && (packed >> 16) as usize == vlen && packed != 0 {
                     let idx = ((packed & 0xFFFF) - 1) as u16;
@@ -3116,8 +3114,8 @@ impl DirectUtf8Dict {
             let cache = self
                 .cold
                 .ptr_cache
-                .get_or_insert_with(|| Box::new([(0, 0); 64]));
-            let pslot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
+                .get_or_insert_with(|| Box::new([(0, 0); 256]));
+            let pslot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) & 255;
             cache[pslot] = (src_ptr, (len << 16) | (u32::from(idx) + 1));
         } else {
             self.last_src_ptr = 0;
@@ -3132,9 +3130,9 @@ impl DirectUtf8Dict {
 
     #[cold]
     fn init_table(&mut self) {
-        self.cold.slots.resize(32, 0);
+        self.cold.slots.resize(64, 0);
         let h = fx_hash_bytes(self.entry_bytes(0));
-        self.cold.slots[(h as usize) & 31] = pack_dict_slot(h, 0);
+        self.cold.slots[(h as usize) & 63] = pack_dict_slot(h, 0);
     }
 
     #[cold]
@@ -3159,7 +3157,12 @@ impl DirectUtf8Dict {
         }
         let idx = self.cold.entries.len() as u16;
         let len_u32 = val.len() as u32;
-        self.cold.dict_buf.reserve(4 + val.len());
+        let need = 4 + val.len();
+        if self.cold.dict_buf.capacity() == 0 && self.cold.non_null_hint >= 1024 {
+            self.cold.dict_buf.reserve(need.max(256));
+        } else {
+            self.cold.dict_buf.reserve(need);
+        }
         let start = self.cold.dict_buf.len() + 4;
         self.cold.dict_buf.extend_from_slice(&len_u32.to_le_bytes());
         self.cold.dict_buf.extend_from_slice(val);
@@ -6258,7 +6261,6 @@ impl DirectVehicleBatch {
         }
     }
 
-    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn push_raw_xxx<'a>(
@@ -10427,7 +10429,7 @@ mod tests {
         assert!(dict.push(b"first"));
         assert!(dict.cold.slots.is_empty());
         assert!(dict.push(b"second"));
-        assert_eq!(dict.cold.slots.len(), 32);
+        assert_eq!(dict.cold.slots.len(), 64);
         assert_eq!(dict.indices, vec![0, 0, 1]);
 
         for &slot in &dict.cold.slots {
