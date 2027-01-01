@@ -4460,9 +4460,9 @@ fn decompress_snappy_fast(
                         let lit_len = code + 1;
                         op.cast::<u128>()
                             .write_unaligned(ip.cast::<u128>().read_unaligned());
-                        op.add(lit_len - 16).cast::<u128>().write_unaligned(
-                            ip.add(lit_len - 16).cast::<u128>().read_unaligned(),
-                        );
+                        op.add(lit_len - 16)
+                            .cast::<u128>()
+                            .write_unaligned(ip.add(lit_len - 16).cast::<u128>().read_unaligned());
                         ip = ip.add(lit_len);
                         op = op.add(lit_len);
                     } else if code < 60 {
@@ -7488,8 +7488,8 @@ fn compact_chunks(
         let years: Option<Vec<Option<i32>>> =
             years.map(|years| years.as_primitive::<Int32Type>().iter().collect());
         let years = years.as_deref();
-        let order = crate::install_batch_work(|| crate::locality_order(&inputs));
-        if inputs.len() >= 8_192 && crate::low_prefix_locality_ordered(&inputs, order.as_deref()) {
+        let order = crate::install_batch_work(|| crate::locality_order(inputs));
+        if inputs.len() >= 8_192 && crate::low_prefix_locality_ordered(inputs, order.as_deref()) {
             use rayon::prelude::*;
             use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
             const VEHICLE_DIRECT_CHUNK: usize = 8_192;
