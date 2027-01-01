@@ -1432,6 +1432,36 @@ pub(crate) fn encode_flat(db: &Db, result: &DecodeResult<'_>) -> String {
     String::from_utf8(out).expect("JSON strings and literals are UTF-8")
 }
 
+/// Byte length of `{"vin":"<17-byte-ascii-vin>"` for a clean cached VIN.
+pub(crate) const FLAT_VIN_PREFIX_LEN: usize = 26;
+
+/// Write `{"vin":"<17-byte-ascii-vin>"<tail>` (and optional trailing `delim`)
+/// directly into `out`.
+#[inline]
+pub(crate) fn append_flat_cached_row(out: &mut Vec<u8>, vin: &str, tail: &[u8], delim: Option<u8>) {
+    debug_assert_eq!(vin.len(), 17);
+    debug_assert!(crate::simd::is_clean_vin_ascii_17(
+        vin.as_bytes().try_into().expect("17 bytes")
+    ));
+    let extra = usize::from(delim.is_some());
+    let need = FLAT_VIN_PREFIX_LEN + tail.len() + extra;
+    out.reserve(need);
+    let old = out.len();
+    // SAFETY: `reserve(need)` guarantees `FLAT_VIN_PREFIX_LEN + tail.len() + extra`
+    // writable bytes at `out.as_mut_ptr().add(old)`.
+    unsafe {
+        let dst = out.as_mut_ptr().add(old);
+        std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), dst, 8);
+        crate::simd::copy_short_nonoverlapping(vin.as_ptr(), dst.add(8), 17);
+        *dst.add(25) = b'"';
+        copy_json_bytes(tail.as_ptr(), dst.add(FLAT_VIN_PREFIX_LEN), tail.len());
+        if let Some(d) = delim {
+            *dst.add(FLAT_VIN_PREFIX_LEN + tail.len()) = d;
+        }
+        out.set_len(old + need);
+    }
+}
+
 /// How every JSON object of a result begins, full or flat.
 const VIN_KEY: &[u8] = b"{\"vin\":";
 

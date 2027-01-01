@@ -1032,9 +1032,10 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> String {
-        if full && inputs.len() >= STREAM_MIN_ROWS {
+        if inputs.len() >= STREAM_MIN_ROWS {
             let order = install_batch_work(|| locality_order(inputs));
-            if low_prefix_locality_ordered(inputs, order.as_deref()) {
+            let low_locality = low_prefix_locality_ordered(inputs, order.as_deref());
+            if full && low_locality {
                 return json::encode_batch_full_two_pass(
                     self,
                     inputs,
@@ -1046,9 +1047,16 @@ impl Db {
                 )
                 .0;
             }
-            let batches =
-                self.batch_json_rows_with_order_at(inputs, years, now_micros, full, jsonl, order);
-            return json::join(batches, jsonl);
+            if !full && !low_locality {
+                let (batches, _) =
+                    self.batch_json_flat_cached_at(inputs, years, now_micros, jsonl, order, false);
+                return json::join(batches, jsonl);
+            }
+            if full || inputs.len() >= FLAT_STREAM_MIN_ROWS {
+                let batches = self
+                    .batch_json_rows_with_order_at(inputs, years, now_micros, full, jsonl, order);
+                return json::join(batches, jsonl);
+            }
         }
         let batches = self.batch_json_rows_at(inputs, years, now_micros, full, jsonl);
         json::join(batches, jsonl)
@@ -1065,9 +1073,10 @@ impl Db {
         full: bool,
         jsonl: bool,
     ) -> JsonEncoding {
-        if full && inputs.len() >= STREAM_MIN_ROWS {
+        if inputs.len() >= STREAM_MIN_ROWS {
             let order = install_batch_work(|| locality_order(inputs));
-            if low_prefix_locality_ordered(inputs, order.as_deref()) {
+            let low_locality = low_prefix_locality_ordered(inputs, order.as_deref());
+            if full && low_locality {
                 let (text, kind) = json::encode_batch_full_two_pass(
                     self,
                     inputs,
@@ -1079,12 +1088,253 @@ impl Db {
                 );
                 return json::into_json_encoding(text, kind);
             }
-            let batches =
-                self.batch_json_rows_with_order_at(inputs, years, now_micros, full, jsonl, order);
-            return json::join_for_python(batches, jsonl);
+            if !full && !low_locality {
+                let (batches, kind) =
+                    self.batch_json_flat_cached_at(inputs, years, now_micros, jsonl, order, true);
+                let text = json::join(batches, jsonl);
+                return json::into_json_encoding(text, kind);
+            }
+            if full || inputs.len() >= FLAT_STREAM_MIN_ROWS {
+                let batches = self
+                    .batch_json_rows_with_order_at(inputs, years, now_micros, full, jsonl, order);
+                return json::join_for_python(batches, jsonl);
+            }
         }
         let batches = self.batch_json_rows_at(inputs, years, now_micros, full, jsonl);
         json::join_for_python(batches, jsonl)
+    }
+
+    /// Encode a high-locality flat-JSON batch directly into chunk buffers using
+    /// a [`result_cache::FlatJsonTable`] of pre-encoded JSON tails, bypassing
+    /// `project_into`, `DecodedElement`, `Hit::fill`, and `native_stream`.
+    ///
+    /// Returns the chunk batches and, when `track_encoding` is `true`, the
+    /// exact maximum UTF-8 width (`0` = ASCII, `1` = Latin-1, `2` = wider UTF-8).
+    fn batch_json_flat_cached_at<S: AsRef<str> + Sync>(
+        &self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        jsonl: bool,
+        order: Option<Vec<u32>>,
+        track_encoding: bool,
+    ) -> (Vec<json::BatchRows>, u8) {
+        use rayon::prelude::*;
+
+        let total = inputs.len();
+        if total == 0 {
+            return (Vec::new(), 0);
+        }
+        let current_year = current_year_at(now_micros);
+        let chunk_size = DIRECT_FLAT_CACHED_CHUNK;
+        let est_row_bytes = 3_584usize;
+        let base_delim = if jsonl { b'\n' } else { b',' };
+        let table = result_cache::FlatJsonTable::new(result_cache::configured_entries().min(total));
+
+        let pairs: Vec<(json::BatchRows, u8)> = if let Some(ord) = order {
+            install_batch_work(|| {
+                ord.par_chunks(chunk_size)
+                    .map_init(
+                        || {
+                            (
+                                DecodeWorkspace::default(),
+                                result_cache::FlatJsonWorker::default(),
+                                String::new(),
+                            )
+                        },
+                        |(workspace, flat_worker, sanitized), chunk| {
+                            let mut buf = Vec::with_capacity(chunk.len() * est_row_bytes);
+                            let mut spans = Vec::with_capacity(chunk.len());
+                            let mut max_kind = 0u8;
+                            for &idx_u32 in chunk {
+                                let index = idx_u32 as usize;
+                                let span_start = buf.len();
+                                self.encode_flat_cached_row(
+                                    inputs[index].as_ref(),
+                                    year_at(years, index),
+                                    now_micros,
+                                    current_year,
+                                    None,
+                                    &table,
+                                    track_encoding,
+                                    &mut buf,
+                                    workspace,
+                                    flat_worker,
+                                    sanitized,
+                                    &mut max_kind,
+                                );
+                                spans.push((index, span_start..buf.len()));
+                            }
+                            (json::BatchRows::from_spans(buf, spans), max_kind)
+                        },
+                    )
+                    .collect()
+            })
+        } else {
+            install_batch_work(|| {
+                inputs
+                    .par_chunks(chunk_size)
+                    .enumerate()
+                    .map_init(
+                        || {
+                            (
+                                DecodeWorkspace::default(),
+                                result_cache::FlatJsonWorker::default(),
+                                String::new(),
+                            )
+                        },
+                        |(workspace, flat_worker, sanitized), (chunk_idx, chunk)| {
+                            let start_index = chunk_idx * chunk_size;
+                            let mut buf = Vec::with_capacity(chunk.len() * est_row_bytes);
+                            let mut max_kind = 0u8;
+                            for (offset, input) in chunk.iter().enumerate() {
+                                let index = start_index + offset;
+                                let end_byte = if !jsonl && index + 1 == total {
+                                    b']'
+                                } else {
+                                    base_delim
+                                };
+                                self.encode_flat_cached_row(
+                                    input.as_ref(),
+                                    year_at(years, index),
+                                    now_micros,
+                                    current_year,
+                                    Some(end_byte),
+                                    &table,
+                                    track_encoding,
+                                    &mut buf,
+                                    workspace,
+                                    flat_worker,
+                                    sanitized,
+                                    &mut max_kind,
+                                );
+                            }
+                            (
+                                json::BatchRows::from_contiguous_bytes(
+                                    start_index,
+                                    chunk.len(),
+                                    buf,
+                                ),
+                                max_kind,
+                            )
+                        },
+                    )
+                    .collect()
+            })
+        };
+
+        drop(table);
+        let mut max_kind = 0u8;
+        let mut batches = Vec::with_capacity(pairs.len());
+        for (batch, kind) in pairs {
+            batches.push(batch);
+            max_kind = max_kind.max(kind);
+        }
+        (batches, max_kind)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn encode_flat_cached_row<'db>(
+        &'db self,
+        input: &str,
+        caller_year: Option<i32>,
+        now_micros: i64,
+        current_year: i32,
+        delim: Option<u8>,
+        table: &result_cache::FlatJsonTable,
+        track_encoding: bool,
+        buf: &mut Vec<u8>,
+        workspace: &mut DecodeWorkspace<'db>,
+        flat_worker: &mut result_cache::FlatJsonWorker,
+        sanitized: &mut String,
+        max_kind: &mut u8,
+    ) {
+        let mut miss = None;
+        let mut probed_vin = input;
+        let mut hit_done = false;
+        if flat_worker.wants_probe(table) {
+            if input.len() == 17 {
+                match flat_worker.probe(table, self, input, caller_year) {
+                    result_cache::FlatProbe::Hit(hit) => {
+                        let tail_kind = hit.utf8_kind();
+                        json::append_flat_cached_row(buf, input, hit.tail(), delim);
+                        drop(hit);
+                        if track_encoding {
+                            *max_kind = (*max_kind).max(tail_kind);
+                        }
+                        hit_done = true;
+                    }
+                    result_cache::FlatProbe::Miss(idx, key) => {
+                        miss = Some((idx, key));
+                    }
+                    result_cache::FlatProbe::Skip => {}
+                }
+            }
+            if !hit_done && miss.is_none() {
+                let owned = std::mem::take(sanitized);
+                *sanitized = sanitize_into(input, owned);
+                if sanitized.as_str() != input {
+                    match flat_worker.probe(table, self, sanitized.as_str(), caller_year) {
+                        result_cache::FlatProbe::Hit(hit) => {
+                            let tail_kind = hit.utf8_kind();
+                            json::append_flat_cached_row(
+                                buf,
+                                sanitized.as_str(),
+                                hit.tail(),
+                                delim,
+                            );
+                            drop(hit);
+                            if track_encoding {
+                                *max_kind = (*max_kind).max(tail_kind);
+                            }
+                            hit_done = true;
+                        }
+                        result_cache::FlatProbe::Miss(idx, key) => {
+                            miss = Some((idx, key));
+                            probed_vin = sanitized.as_str();
+                        }
+                        result_cache::FlatProbe::Skip => {}
+                    }
+                }
+            }
+        }
+        if !hit_done {
+            let raw = decode_items_with_workspace(
+                self,
+                input,
+                now_micros,
+                current_year,
+                caller_year,
+                workspace,
+            );
+            let eligible =
+                miss.is_some() && raw.error_codes.as_slice() == [0] && raw.corrected_vin.is_empty();
+            let row_start = buf.len();
+            json::encode_raw_flat_into(self, raw, buf, workspace);
+            let row_end = buf.len();
+            if eligible {
+                let (idx, key) = miss.expect("checked is_some");
+                debug_assert_eq!(&buf[row_start..row_start + 8], b"{\"vin\":\"");
+                debug_assert_eq!(&buf[row_start + 8..row_start + 25], probed_vin.as_bytes());
+                debug_assert_eq!(buf[row_start + 25], b'"');
+                let tail = &buf[row_start + json::FLAT_VIN_PREFIX_LEN..row_end];
+                let tail_kind = if track_encoding {
+                    json::classify_utf8(tail)
+                } else {
+                    0
+                };
+                flat_worker.store(table, idx, key, tail, tail_kind);
+                if track_encoding {
+                    *max_kind = (*max_kind).max(tail_kind);
+                }
+            } else if track_encoding && *max_kind < 2 {
+                *max_kind = (*max_kind).max(json::classify_utf8(&buf[row_start..row_end]));
+            }
+            if let Some(d) = delim {
+                buf.push(d);
+            }
+        }
     }
 
     fn batch_json_rows_at<S: AsRef<str> + Sync>(
@@ -1443,6 +1693,7 @@ const STREAM_MIN_ROWS: usize = 8192;
 /// never-repeating VINs measured 1-20% slower than decoding directly.
 const FLAT_STREAM_MIN_ROWS: usize = 65_536;
 const DIRECT_FLAT_CHUNK: usize = 1_024;
+const DIRECT_FLAT_CACHED_CHUNK: usize = 512;
 const DIRECT_FULL_CHUNK: usize = 256;
 
 /// Sample adjacent 8-byte prefixes in locality order to detect low-repeat
@@ -5121,6 +5372,176 @@ mod tests {
                 assert!(lines.contains("\"Note\":["), "a multi-valued attribute");
             }
         }
+    }
+
+    #[test]
+    fn batch_json_flat_cached_matches_reference_byte_for_byte() {
+        let Some(db) = Db::try_embedded() else { return };
+        let now = 1_750_000_000_000_000;
+        let exc_vin = db
+            .vinexception_checkdigit_vins_17()
+            .into_iter()
+            .next()
+            .map(str::to_owned);
+        let mut mixed = vec![
+            "1HGCM82633A004352".to_owned(),     // clean seed
+            "1HGCM82633A004353".to_owned(),     // serial sibling (wrong check digit)
+            "  1hgcm82633a004352\t".to_owned(), // dirty clean VIN
+            "1FTFW1ET5DFC10312".to_owned(),     // another clean seed
+            "1FTFW1ET5DFC10313".to_owned(),     // bad check digit
+            "5YJ3E1EA7KF317000".to_owned(),     // EV seed
+            "INVALID".to_owned(),
+            "".to_owned(),
+            "1HGCM82633A00435é".to_owned(),  // Latin-1 non-ASCII
+            "1HGCM82633A00435Ł".to_owned(),  // > 0xFF UTF-8
+            "1HGCM82633A0043521".to_owned(), // too long
+            "1HGCM82633A00435".to_owned(),   // too short
+        ];
+        // Add real valid check-digit serial siblings of 1HGCM82633A004352.
+        for serial in 4352u32..4372 {
+            let mut b = *b"1HGCM82603A000000";
+            let s = format!("{serial:06}");
+            b[11..17].copy_from_slice(s.as_bytes());
+            if let Some(d) =
+                checkdigit::check_digit_with_flag(std::str::from_utf8(&b).unwrap(), false)
+                    .filter(|&d| d != '?')
+            {
+                b[8] = d as u8;
+                mixed.push(String::from_utf8(b.to_vec()).unwrap());
+            }
+        }
+        if let Some(exc) = exc_vin {
+            mixed.push(exc);
+        }
+        // Build a sorted run and a permuted run with repeats to hit L1/shared/last_owned.
+        let mut inputs: Vec<String> = Vec::with_capacity(mixed.len() * 64);
+        for v in &mixed {
+            for _ in 0..32 {
+                inputs.push(v.clone());
+            }
+        }
+        for _ in 0..32 {
+            inputs.extend(mixed.iter().cloned());
+        }
+        let years: Vec<Option<i32>> = (0..inputs.len())
+            .map(|i| match i % 5 {
+                0 => None,
+                1 => Some(2003),
+                2 => Some(2015),
+                _ => None,
+            })
+            .collect();
+        let ref_text_jsonl = {
+            let rows = batch_at(db, &inputs, Some(&years), now, |i, r| {
+                let mut buf = Vec::new();
+                let mut ws = DecodeWorkspace::default();
+                json::encode_raw_flat_into(db, r, &mut buf, &mut ws);
+                (i, buf)
+            });
+            json::join(vec![json::BatchRows::from_whole(rows)], true)
+        };
+        let ref_text_array = format!("[{}]", ref_text_jsonl.trim_end().replace('\n', ","));
+        let ref_kind = json::classify_utf8(ref_text_jsonl.as_bytes());
+
+        // Permuted order covering both order = None and order = Some(..).
+        let permuted: Vec<u32> = (0..inputs.len() as u32).rev().collect();
+        for jsonl in [false, true] {
+            let expected = if jsonl {
+                &ref_text_jsonl
+            } else {
+                &ref_text_array
+            };
+            for order in [None, Some(permuted.clone())] {
+                let (batches, got_kind) = db.batch_json_flat_cached_at(
+                    &inputs,
+                    Some(&years),
+                    now,
+                    jsonl,
+                    order.clone(),
+                    true,
+                );
+                assert_eq!(json::join(batches, jsonl), *expected, "jsonl={jsonl}");
+                assert_eq!(got_kind, ref_kind, "jsonl={jsonl} kind mismatch");
+
+                let (batches_no_kind, no_kind) =
+                    db.batch_json_flat_cached_at(&inputs, Some(&years), now, jsonl, order, false);
+                assert_eq!(json::join(batches_no_kind, jsonl), *expected);
+                assert_eq!(no_kind, 0);
+            }
+        }
+
+        // Verify exact JsonEncoding classification through batch_json_for_python_at
+        // at >= STREAM_MIN_ROWS (high-locality sorted path).
+        let ascii_only: Vec<String> = vec!["1HGCM82633A004352".into(); STREAM_MIN_ROWS];
+        let (hits_before, _, _) = result_cache_counters();
+        match db.batch_json_for_python_at(&ascii_only, None, now, false, true) {
+            JsonEncoding::Ascii(text) => {
+                let one = decode_json_flat_at("1HGCM82633A004352", None, now);
+                let expected = format!("{one}\n").repeat(STREAM_MIN_ROWS);
+                assert_eq!(text, expected);
+            }
+            JsonEncoding::Latin1(_) => panic!("expected Ascii, got Latin1"),
+            JsonEncoding::Utf8(_) => panic!("expected Ascii, got Utf8"),
+        }
+        let (hits_after, _, _) = result_cache_counters();
+        assert!(hits_after > hits_before, "expected FlatJsonTable hits");
+
+        let mut wide_inputs = ascii_only.clone();
+        wide_inputs[STREAM_MIN_ROWS - 1] = "1HGCM82633A00435Ł".into();
+        let expected_wide_last = decode_json_flat_at("1HGCM82633A00435Ł", None, now);
+        let expected_wide_kind = json::classify_utf8(expected_wide_last.as_bytes());
+        match (
+            expected_wide_kind,
+            db.batch_json_for_python_at(&wide_inputs, None, now, false, false),
+        ) {
+            (0, JsonEncoding::Ascii(text)) | (2, JsonEncoding::Utf8(text)) => {
+                assert!(text.ends_with(&format!("{expected_wide_last}]")));
+            }
+            (1, JsonEncoding::Latin1(bytes)) => {
+                let text = bytes.iter().map(|&b| b as char).collect::<String>();
+                assert!(text.ends_with(&format!("{expected_wide_last}]")));
+            }
+            (want, got) => {
+                let got_kind = match got {
+                    JsonEncoding::Ascii(_) => 0,
+                    JsonEncoding::Latin1(_) => 1,
+                    JsonEncoding::Utf8(_) => 2,
+                };
+                panic!("encoding mismatch: want {want}, got {got_kind}");
+            }
+        }
+
+        // Verify high-locality permuted input (>= STREAM_MIN_ROWS) matches reference.
+        let mut high_loc_permuted = Vec::with_capacity(STREAM_MIN_ROWS);
+        for i in 0..STREAM_MIN_ROWS {
+            let serial = 4352u32 + (i as u32 % 8);
+            let mut b = *b"1HGCM82603A000000";
+            let s = format!("{serial:06}");
+            b[11..17].copy_from_slice(s.as_bytes());
+            if let Some(d) =
+                checkdigit::check_digit_with_flag(std::str::from_utf8(&b).unwrap(), false)
+                    .filter(|&d| d != '?')
+            {
+                b[8] = d as u8;
+            }
+            high_loc_permuted.push(String::from_utf8(b.to_vec()).unwrap());
+        }
+        // Reverse order forces locality_order to return Some(..).
+        high_loc_permuted.reverse();
+        high_loc_permuted[3] = "  1hgcm82633a004352\t".into();
+        let expected_high_loc = {
+            let rows = batch_at(db, &high_loc_permuted, None, now, |i, r| {
+                let mut buf = Vec::new();
+                let mut ws = DecodeWorkspace::default();
+                json::encode_raw_flat_into(db, r, &mut buf, &mut ws);
+                (i, buf)
+            });
+            json::join(vec![json::BatchRows::from_whole(rows)], false)
+        };
+        assert_eq!(
+            db.batch_json_slice_at(&high_loc_permuted, None, now, false, false),
+            expected_high_loc
+        );
     }
 
     #[test]

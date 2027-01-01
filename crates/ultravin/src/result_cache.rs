@@ -178,34 +178,41 @@ impl ReaderSlot {
             in_use: AtomicBool::new(in_use),
         }
     }
+
+    #[inline(always)]
+    fn unpin(&self) {
+        self.epoch.store(INACTIVE, Release);
+    }
 }
 
-/// Append-only node in a table's reader list; freed only in `Table::drop`.
-struct EpochNode<'a> {
+/// Append-only node in a table's reader list; freed only in `EbrTable::drop`.
+struct EpochNode<E> {
     header: Arc<ReaderSlot>,
     /// Mutated exclusively by the single worker that holds `header.in_use`, or
-    /// by `Table::drop(&mut self)`.
-    retired: UnsafeCell<Vec<(u64, *mut Entry<'a>)>>,
-    next: AtomicPtr<EpochNode<'a>>,
+    /// by `EbrTable::drop(&mut self)`.
+    retired: UnsafeCell<Vec<(u64, *mut E)>>,
+    next: AtomicPtr<EpochNode<E>>,
 }
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Entry<'_>>();
+    assert_send_sync::<FlatJsonEntry>();
 };
 
-/// One stream's results, shared by its workers; disabled at capacity 0. It
-/// holds for one database and one clock, so it must not outlive the stream.
-pub(crate) struct Table<'a> {
-    /// Monotonic id avoiding pointer-reuse ABA in `Worker::sync_table`.
+/// One stream's entries, shared by its workers via 3-epoch EBR; disabled at
+/// capacity 0. It holds for one database and one clock, so it must not outlive
+/// the stream.
+pub(crate) struct EbrTable<E: Send + Sync> {
+    /// Monotonic id avoiding pointer-reuse ABA in worker `sync_table`.
     table_id: u64,
-    /// Power-of-two direct-mapped slots of `Arc::into_raw(Entry)` pointers;
+    /// Power-of-two direct-mapped slots of `Arc::into_raw(E)` pointers;
     /// `None` when disabled.
-    slots: Option<Box<[AtomicPtr<Entry<'a>>]>>,
+    slots: Option<Box<[AtomicPtr<E>]>>,
     /// Monotonic global epoch counter, cache-line isolated from slots.
     global_epoch: AlignedAtomicU64,
-    /// Append-only linked list of reader nodes, freed only in `Table::drop`.
-    readers: AtomicPtr<EpochNode<'a>>,
+    /// Append-only linked list of reader nodes, freed only in `EbrTable::drop`.
+    readers: AtomicPtr<EpochNode<E>>,
     /// First worker id to probe this table (`0` before any probe).
     first_worker: AtomicU64,
     /// Set once a second distinct worker touches this table; single-worker
@@ -213,14 +220,20 @@ pub(crate) struct Table<'a> {
     multi_worker: AtomicBool,
 }
 
-// SAFETY: `slots` stores `Arc::into_raw` pointers to immutable `Entry<'a>` values
-// (asserted `Send + Sync` above), reclaimed only after at least two full epochs
-// have passed since unlinking. `EpochNode::retired` is accessed exclusively by
-// the unique worker holding `header.in_use`, or by `Table::drop(&mut self)`.
-unsafe impl Send for Table<'_> {}
-unsafe impl Sync for Table<'_> {}
+/// One stream's decoded results, shared by its workers.
+pub(crate) type Table<'a> = EbrTable<Entry<'a>>;
 
-impl<'a> Table<'a> {
+/// One stream's pre-encoded flat JSON tails, shared by its workers.
+pub(crate) type FlatJsonTable = EbrTable<FlatJsonEntry>;
+
+// SAFETY: `slots` stores `Arc::into_raw` pointers to immutable `E: Send + Sync`
+// values, reclaimed only after at least two full epochs have passed since
+// unlinking. `EpochNode::retired` is accessed exclusively by the unique worker
+// holding `header.in_use`, or by `EbrTable::drop(&mut self)`.
+unsafe impl<E: Send + Sync> Send for EbrTable<E> {}
+unsafe impl<E: Send + Sync> Sync for EbrTable<E> {}
+
+impl<E: Send + Sync> EbrTable<E> {
     /// `entries` rounds up to a power of two; capacity `0` disables caching.
     pub(crate) fn new(entries: usize) -> Self {
         let slots = (entries != 0).then(|| {
@@ -257,10 +270,10 @@ impl<'a> Table<'a> {
     }
 
     /// Acquire an idle reader node (recycling across chunks) or append a new one.
-    fn acquire_reader(&self) -> (Arc<ReaderSlot>, *mut EpochNode<'a>) {
+    fn acquire_reader(&self) -> (Arc<ReaderSlot>, *mut EpochNode<E>) {
         let mut cur = self.readers.load(Acquire);
         while !cur.is_null() {
-            // SAFETY: nodes in `self.readers` are never freed until `Table::drop(&mut self)`.
+            // SAFETY: nodes in `self.readers` are never freed until `EbrTable::drop(&mut self)`.
             let node = unsafe { &*cur };
             if node
                 .header
@@ -311,7 +324,7 @@ impl<'a> Table<'a> {
 
     #[inline(always)]
     fn unpin(reader: &ReaderSlot) {
-        reader.epoch.store(INACTIVE, Release);
+        reader.unpin();
     }
 
     /// Attempt to advance `global_epoch` once; returns `true` if zero active
@@ -322,7 +335,7 @@ impl<'a> Table<'a> {
         let mut active = 0usize;
         let mut cur = self.readers.load(Acquire);
         while !cur.is_null() {
-            // SAFETY: nodes remain allocated until `Table::drop(&mut self)`.
+            // SAFETY: nodes remain allocated until `EbrTable::drop(&mut self)`.
             let node = unsafe { &*cur };
             let epoch = node.header.epoch.load(Acquire);
             if epoch != INACTIVE {
@@ -344,7 +357,7 @@ impl<'a> Table<'a> {
     /// drop every retired entry older than two epochs.
     #[cold]
     #[inline(never)]
-    fn try_reclaim(&self, retired: &mut Vec<(u64, *mut Entry<'a>)>) {
+    fn try_reclaim(&self, retired: &mut Vec<(u64, *mut E)>) {
         if self.try_advance_once() {
             let _ = self.try_advance_once();
         }
@@ -371,7 +384,7 @@ impl<'a> Table<'a> {
     /// worker via `header.in_use`. `old` must be a non-null pointer produced by
     /// `Arc::into_raw` and no longer reachable in `slots`.
     #[inline]
-    unsafe fn retire(&self, node: *mut EpochNode<'a>, old: *mut Entry<'a>) {
+    unsafe fn retire(&self, node: *mut EpochNode<E>, old: *mut E) {
         // Stamp after unlinking so no reader observing the new epoch and then
         // loading `old` can be reclaimed fewer than two full epochs later.
         fence(SeqCst);
@@ -384,7 +397,7 @@ impl<'a> Table<'a> {
     }
 }
 
-impl Drop for Table<'_> {
+impl<E: Send + Sync> Drop for EbrTable<E> {
     fn drop(&mut self) {
         use rayon::prelude::*;
         if let Some(slots) = self.slots.take() {
@@ -405,7 +418,7 @@ impl Drop for Table<'_> {
                         // SAFETY: `&mut self` guarantees exclusive access; each
                         // non-null slot holds one `Arc::into_raw` reference.
                         unsafe {
-                            drop(Arc::from_raw(addr as *mut Entry<'_>));
+                            drop(Arc::from_raw(addr as *mut E));
                         }
                     });
                 });
@@ -413,7 +426,7 @@ impl Drop for Table<'_> {
                 for addr in ptrs {
                     // SAFETY: same as above.
                     unsafe {
-                        drop(Arc::from_raw(addr as *mut Entry<'_>));
+                        drop(Arc::from_raw(addr as *mut E));
                     }
                 }
             }
@@ -421,7 +434,7 @@ impl Drop for Table<'_> {
         let mut cur = *self.readers.get_mut();
         while !cur.is_null() {
             // SAFETY: `&mut self` guarantees no worker holds a reference to
-            // `self.readers` or any `EpochNode<'_>`. Each node came from `Box::into_raw`.
+            // `self.readers` or any `EpochNode<E>`. Each node came from `Box::into_raw`.
             let mut node = unsafe { Box::from_raw(cur) };
             cur = *node.next.get_mut();
             for (_, ptr) in node.retired.get_mut().drain(..) {
@@ -435,15 +448,15 @@ impl Drop for Table<'_> {
 }
 
 /// Shared hit guard that unpins the worker's reader slot on drop.
-pub(crate) struct EpochHit<'t, 'a> {
-    entry: &'t Entry<'a>,
+pub(crate) struct EpochHit<'t, E> {
+    entry: &'t E,
     reader: &'t ReaderSlot,
 }
 
-impl Drop for EpochHit<'_, '_> {
+impl<E> Drop for EpochHit<'_, E> {
     #[inline(always)]
     fn drop(&mut self) {
-        Table::unpin(self.reader);
+        self.reader.unpin();
     }
 }
 
@@ -467,9 +480,52 @@ fn copy_short_str(dst: &mut String, src: &str) {
     }
 }
 
+/// A pre-encoded flat JSON tail for a clean VIN: everything starting right
+/// after `{"vin":"<17-byte-vin>"` (with no trailing delimiter), plus its UTF-8
+/// encoding width (`0` = ASCII, `1` = Latin-1, `2` = wider UTF-8).
+pub(crate) struct FlatJsonEntry {
+    key: Key,
+    id: u64,
+    utf8_kind: u8,
+    tail: Box<[u8]>,
+}
+
+/// A probe's answer for [`FlatJsonTable`]: either a borrowed shared entry or a
+/// worker-private L1 entry.
+pub(crate) enum FlatHit<'w> {
+    Shared(EpochHit<'w, FlatJsonEntry>),
+    Local(&'w FlatJsonEntry),
+}
+
+impl FlatHit<'_> {
+    #[inline]
+    fn entry(&self) -> &FlatJsonEntry {
+        match self {
+            Self::Shared(guard) => guard.entry,
+            Self::Local(entry) => entry,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tail(&self) -> &[u8] {
+        &self.entry().tail
+    }
+
+    #[inline]
+    pub(crate) fn utf8_kind(&self) -> u8 {
+        self.entry().utf8_kind
+    }
+}
+
+pub(crate) enum FlatProbe<'w> {
+    Skip,
+    Hit(FlatHit<'w>),
+    Miss(usize, Key),
+}
+
 /// A probe's answer: either a borrowed shared entry or a worker-private L1 entry.
 pub(crate) enum Hit<'w, 'a> {
-    Shared(EpochHit<'w, 'a>),
+    Shared(EpochHit<'w, Entry<'a>>),
     Local(&'w Entry<'a>),
 }
 
@@ -853,7 +909,7 @@ pub(crate) struct Worker<'a> {
     reader_header: Option<Arc<ReaderSlot>>,
     /// Pointer into the active [`Table`]'s `readers` list; valid only while
     /// `local_table_id == table.table_id` and `&Table` is borrowed.
-    reader_node: *mut EpochNode<'a>,
+    reader_node: *mut EpochNode<Entry<'a>>,
     /// Pointer identity of the [`IdTable`] that `last_id` and `local_ids` belong to.
     #[cfg(feature = "parquet")]
     local_table_ptr: usize,
@@ -1387,6 +1443,264 @@ impl<'a> Worker<'a> {
             }
         }
         spare
+    }
+}
+
+/// One worker's side of [`FlatJsonTable`]: admission, the WMI depth memo, a
+/// lazy 512-slot private L1 cache, and a 1-slot `last_owned` MRU.
+pub(crate) struct FlatJsonWorker {
+    keys: Keys,
+    recent_hits: u32,
+    recent_stores: u32,
+    seen: u64,
+    ids: std::ops::Range<u64>,
+    hits: u64,
+    probes: u64,
+    worker_id: u64,
+    local_table_id: u64,
+    reader_header: Option<Arc<ReaderSlot>>,
+    reader_node: *mut EpochNode<FlatJsonEntry>,
+    seen_shared: Vec<(u64, u8)>,
+    local: Vec<Option<FlatJsonEntry>>,
+    last_owned: Option<Arc<FlatJsonEntry>>,
+}
+
+// SAFETY: `reader_node` is only dereferenced while `local_table_id == table.table_id`
+// under a live `&FlatJsonTable`, and exclusively by the unique `FlatJsonWorker`
+// holding its `header.in_use` flag. `Drop` only touches `reader_header`.
+unsafe impl Send for FlatJsonWorker {}
+
+impl Default for FlatJsonWorker {
+    fn default() -> Self {
+        Self {
+            keys: Keys::default(),
+            recent_hits: 0,
+            recent_stores: 0,
+            seen: 0,
+            ids: std::ops::Range::default(),
+            hits: 0,
+            probes: 0,
+            worker_id: 0,
+            local_table_id: 0,
+            reader_header: None,
+            reader_node: std::ptr::null_mut(),
+            seen_shared: Vec::new(),
+            local: Vec::new(),
+            last_owned: None,
+        }
+    }
+}
+
+impl Drop for FlatJsonWorker {
+    fn drop(&mut self) {
+        self.release_reader();
+        if self.probes != 0 {
+            HITS.fetch_add(self.hits, Relaxed);
+            PROBES.fetch_add(self.probes, Relaxed);
+        }
+    }
+}
+
+impl FlatJsonWorker {
+    #[inline]
+    fn release_reader(&mut self) {
+        if let Some(header) = self.reader_header.take() {
+            header.epoch.store(INACTIVE, Release);
+            header.in_use.store(false, Release);
+        }
+        self.reader_node = std::ptr::null_mut();
+        self.local_table_id = 0;
+    }
+
+    #[inline(always)]
+    fn sync_table(&mut self, table: &FlatJsonTable) {
+        if self.local_table_id != table.table_id {
+            self.sync_table_slow(table);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_table_slow(&mut self, table: &FlatJsonTable) {
+        self.release_reader();
+        if self.worker_id == 0 {
+            self.worker_id = NEXT_WORKER_ID.fetch_add(1, Relaxed);
+        }
+        table.register_worker(self.worker_id);
+        let (header, node) = table.acquire_reader();
+        self.reader_header = Some(header);
+        self.reader_node = node;
+        self.local_table_id = table.table_id;
+        if !self.seen_shared.is_empty() {
+            self.seen_shared.fill((u64::MAX, 0));
+        }
+        if !self.local.is_empty() {
+            self.local.iter_mut().for_each(|slot| *slot = None);
+        }
+        self.last_owned = None;
+    }
+
+    fn new_id(&mut self) -> u64 {
+        if self.ids.is_empty() {
+            let start = NEXT_ID.fetch_add(ID_BLOCK, Relaxed);
+            self.ids = start..start + ID_BLOCK;
+        }
+        let id = self.ids.start;
+        self.ids.start += 1;
+        id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_local(&mut self, local_slot: usize, stored: &FlatJsonEntry) -> &FlatJsonEntry {
+        if self.local.is_empty() {
+            self.local = (0..LOCAL_ENTRIES).map(|_| None).collect();
+        }
+        self.local[local_slot] = Some(FlatJsonEntry {
+            key: stored.key,
+            id: stored.id,
+            utf8_kind: stored.utf8_kind,
+            tail: stored.tail.clone(),
+        });
+        self.local[local_slot].as_ref().expect("just inserted")
+    }
+
+    /// Mirrors [`Worker::wants_probe`]: skips lookups temporarily when recent
+    /// stores fail to pay off, probing every 64th VIN to detect repeat phases.
+    #[inline]
+    pub(crate) fn wants_probe(&mut self, table: &FlatJsonTable) -> bool {
+        if table.slots.is_none() {
+            return false;
+        }
+        self.seen += 1;
+        self.recent_stores <= 4 * self.recent_hits + 16 || self.seen.is_multiple_of(64)
+    }
+
+    /// Classify a sanitized VIN and look up its pre-encoded flat JSON tail.
+    #[inline]
+    pub(crate) fn probe<'w>(
+        &'w mut self,
+        table: &'w FlatJsonTable,
+        db: &Db,
+        vin: &str,
+        caller_year: Option<i32>,
+    ) -> FlatProbe<'w> {
+        let Some(slots) = table.slots.as_deref() else {
+            return FlatProbe::Skip;
+        };
+        let Some((key, has_exc)) = self.keys.compute_key(db, vin, caller_year) else {
+            return FlatProbe::Skip;
+        };
+        self.probes += 1;
+        if self.probes.is_multiple_of(1024) {
+            self.recent_hits /= 2;
+            self.recent_stores /= 2;
+        }
+        if has_exc && db.vinexception_checkdigit(vin) {
+            return FlatProbe::Skip;
+        }
+        self.sync_table(table);
+        if self.last_owned.as_deref().is_some_and(|e| e.key == key) {
+            self.hits += 1;
+            self.recent_hits += 1;
+            let entry = self.last_owned.as_deref().expect("checked last_owned hit");
+            return FlatProbe::Hit(FlatHit::Local(entry));
+        }
+        let multi = table.is_multi_worker();
+        let local_slot = key.index(LOCAL_ENTRIES - 1);
+        if multi {
+            let local_hit = self
+                .local
+                .get(local_slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| entry.key == key);
+            if local_hit {
+                self.hits += 1;
+                self.recent_hits += 1;
+                let entry = self.local[local_slot].as_ref().expect("checked local hit");
+                return FlatProbe::Hit(FlatHit::Local(entry));
+            }
+        }
+        let index = key.index(slots.len() - 1);
+        // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`,
+        // which stays borrowed for `'w`.
+        let reader: &'w ReaderSlot = unsafe { &(*self.reader_node).header };
+        table.pin(reader);
+        let ptr = slots[index].load(Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` came from `Arc::into_raw` and cannot be reclaimed while
+            // `reader` is pinned; `table` stays borrowed for `'w`.
+            let stored: &'w FlatJsonEntry = unsafe { &*ptr };
+            if stored.key == key {
+                self.hits += 1;
+                self.recent_hits += 1;
+                if multi {
+                    let pid = stored.id;
+                    if self.seen_shared.is_empty() {
+                        self.seen_shared = vec![(u64::MAX, 0); LOCAL_ENTRIES];
+                    }
+                    let seen = &mut self.seen_shared[local_slot];
+                    if seen.0 == pid {
+                        seen.1 = seen.1.saturating_add(1);
+                    } else {
+                        *seen = (pid, 1);
+                    }
+                    if seen.1 > PROMOTE_AFTER_HITS {
+                        let promoted = self.promote_local(local_slot, stored);
+                        FlatJsonTable::unpin(reader);
+                        return FlatProbe::Hit(FlatHit::Local(promoted));
+                    }
+                }
+                return FlatProbe::Hit(FlatHit::Shared(EpochHit {
+                    entry: stored,
+                    reader,
+                }));
+            }
+        }
+        FlatJsonTable::unpin(reader);
+        FlatProbe::Miss(index, key)
+    }
+
+    /// Publish a pre-encoded flat JSON tail for a verified clean decode.
+    pub(crate) fn store(
+        &mut self,
+        table: &FlatJsonTable,
+        index: usize,
+        key: Key,
+        tail: &[u8],
+        utf8_kind: u8,
+    ) {
+        let Some(slots) = table.slots.as_deref() else {
+            return;
+        };
+        self.sync_table(table);
+        let node = self.reader_node;
+        // SAFETY: `sync_table` guarantees `node` belongs to `table`.
+        let reader = unsafe { &(*node).header };
+        table.pin(reader);
+        let cur = slots[index].load(Acquire);
+        // SAFETY: `cur` is protected by the pinned reader epoch.
+        let dup = !cur.is_null() && unsafe { &*cur }.key == key;
+        FlatJsonTable::unpin(reader);
+        if dup {
+            return;
+        }
+        self.recent_stores += 1;
+        let entry = Arc::new(FlatJsonEntry {
+            key,
+            id: self.new_id(),
+            utf8_kind,
+            tail: tail.into(),
+        });
+        self.last_owned = Some(Arc::clone(&entry));
+        let old = slots[index].swap(Arc::into_raw(entry).cast_mut(), AcqRel);
+        if !old.is_null() {
+            // SAFETY: `node` belongs to `table` and is exclusively owned by this
+            // worker; `old` was just unlinked from `slots[index]`.
+            unsafe {
+                table.retire(node, old);
+            }
+        }
     }
 }
 
@@ -2016,5 +2330,86 @@ mod tests {
         ));
         drop(replacement);
         drop(orphan_worker);
+    }
+
+    #[test]
+    fn flat_json_table_promotes_local_and_evicts_safely_across_threads() {
+        let Some(db) = Db::try_embedded() else { return };
+        let disabled = FlatJsonTable::new(0);
+        let mut wd = FlatJsonWorker::default();
+        assert!(!wd.wants_probe(&disabled));
+        assert!(matches!(
+            wd.probe(&disabled, db, "1HGCM82633A004352", None),
+            FlatProbe::Skip
+        ));
+
+        let table = FlatJsonTable::new(2);
+        let vin = "1HGCM82633A004352";
+        let tail = br#","wmi":"1HG","attributes":{}}"#;
+        let mut w1 = FlatJsonWorker::default();
+        let FlatProbe::Miss(idx, key) = w1.probe(&table, db, vin, None) else {
+            panic!("empty table misses");
+        };
+        w1.store(&table, idx, key, tail, 1);
+        // Storing worker hits `last_owned` locally.
+        match w1.probe(&table, db, vin, None) {
+            FlatProbe::Hit(hit @ FlatHit::Local(_)) => {
+                assert_eq!(hit.tail(), tail);
+                assert_eq!(hit.utf8_kind(), 1);
+            }
+            _ => panic!("expected local hit from last_owned"),
+        }
+
+        // Second worker transitions table to multi-worker and promotes after PROMOTE_AFTER_HITS.
+        let mut w2 = FlatJsonWorker::default();
+        for _ in 0..PROMOTE_AFTER_HITS {
+            assert!(matches!(
+                w2.probe(&table, db, vin, None),
+                FlatProbe::Hit(FlatHit::Shared(_))
+            ));
+        }
+        match w2.probe(&table, db, vin, None) {
+            FlatProbe::Hit(hit @ FlatHit::Local(_)) => {
+                assert_eq!(hit.tail(), tail);
+                assert_eq!(hit.utf8_kind(), 1);
+            }
+            _ => panic!("expected promoted local hit"),
+        }
+
+        // Tiny table under concurrent overwrites never tears tail or utf8_kind.
+        let tiny = FlatJsonTable::new(4);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for tid in 0..4u8 {
+                let tiny = &tiny;
+                handles.push(scope.spawn(move || {
+                    let mut w = FlatJsonWorker::default();
+                    for i in 0..10_000u64 {
+                        let k = Key([b'1' as u64 | (u64::from(tid) << 8), i % 8, 1]);
+                        let s = (i % 8) as usize;
+                        let payload = vec![b'a' + (s as u8); 32 + s * 4];
+                        w.store(tiny, k.index(3), k, &payload, (s % 3) as u8);
+                        if let Some(slots) = tiny.slots.as_deref() {
+                            // SAFETY: `sync_table` ran in `store`.
+                            let reader = unsafe { &(*w.reader_node).header };
+                            tiny.pin(reader);
+                            let ptr = slots[k.index(3)].load(Acquire);
+                            if !ptr.is_null() {
+                                // SAFETY: `ptr` is protected by the pinned epoch.
+                                let entry = unsafe { &*ptr };
+                                let expected_s = (entry.key.0[1] % 8) as usize;
+                                assert_eq!(entry.utf8_kind, (expected_s % 3) as u8);
+                                assert_eq!(entry.tail.len(), 32 + expected_s * 4);
+                                assert!(entry.tail.iter().all(|&c| c == b'a' + (expected_s as u8)));
+                            }
+                            FlatJsonTable::unpin(reader);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("worker thread");
+            }
+        });
     }
 }
