@@ -637,7 +637,7 @@ impl RawStringColumn {
         Some(unsafe { std::str::from_utf8_unchecked(first) })
     }
 
-    #[cfg(any(test, feature = "parquet"))]
+    #[cfg(test)]
     fn finish(&mut self) -> arrow_array::StringArray {
         let len = std::mem::take(&mut self.len);
         let values = std::mem::take(&mut self.values);
@@ -720,7 +720,7 @@ impl ArrowColumn {
         }
     }
 
-    #[cfg(feature = "parquet")]
+    #[cfg(all(test, feature = "parquet"))]
     fn finish(&mut self) -> ArrayRef {
         match self {
             Self::Empty { dtype, rows, .. } => {
@@ -888,8 +888,10 @@ mod results {
     use super::*;
     #[cfg(test)]
     use crate::DecodeResult;
+    #[cfg(test)]
     use arrow_array::builder::Int32Builder;
 
+    #[cfg(test)]
     impl ArrowColumn {
         fn len(&self) -> usize {
             match self {
@@ -936,6 +938,7 @@ mod results {
         }
 
         /// Empty columns with room for `rows` rows.
+        #[cfg(test)]
         pub(crate) fn columns(&self, rows: usize) -> ResultColumns {
             ResultColumns {
                 year: Int32Builder::with_capacity(rows),
@@ -946,6 +949,18 @@ mod results {
                     .collect(),
                 rows: 0,
             }
+        }
+
+        #[inline]
+        pub(crate) fn metas(&self) -> &[IdMeta] {
+            &self.metas
+        }
+
+        #[inline]
+        pub(crate) fn column_of(&self, element_id: i32) -> Option<usize> {
+            usize::try_from(element_id)
+                .ok()
+                .and_then(|id| self.column_of.get(id).copied().flatten())
         }
 
         /// Append `result` as a row of `out`. An element's first occurrence
@@ -975,6 +990,7 @@ mod results {
 
         /// Append a decoded [`crate::RawResult`] directly without constructing
         /// [`DecodedElement`]s or running `project_into`, then recycle its buffers.
+        #[cfg(test)]
         pub(crate) fn push_raw<'a>(
             &self,
             db: &'a Db,
@@ -1046,12 +1062,14 @@ mod results {
     }
 
     /// Rows of [`ResultProjection`] columns being built.
+    #[cfg(test)]
     pub(crate) struct ResultColumns {
         year: Int32Builder,
         columns: Vec<ArrowColumn>,
         rows: usize,
     }
 
+    #[cfg(test)]
     impl ResultColumns {
         /// The decoded model year, then one array per projected column; the
         /// builder is empty again after.
@@ -1085,7 +1103,7 @@ mod results {
     }
 }
 #[cfg(feature = "parquet")]
-pub(crate) use results::{ResultColumns, ResultProjection};
+pub(crate) use results::ResultProjection;
 
 /// The decoded model year and one array per projected column, a row per VIN.
 type Decoded = (Vec<Option<i32>>, Vec<ArrayRef>);
