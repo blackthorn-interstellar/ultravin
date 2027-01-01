@@ -1019,6 +1019,7 @@ pub(crate) fn encode_raw_flat_into<'a>(
         None => (&[][..], &[][..], 0),
     };
     let templates = db.json_elements();
+    let lookup = db.lookup_resolver();
     let mut items = raw.items;
     if out.is_empty() {
         out.reserve((placed_count + mask.count_ones() as usize) * 48 + 256);
@@ -1086,8 +1087,8 @@ pub(crate) fn encode_raw_flat_into<'a>(
                 let first = {
                     let it = &mut items[index];
                     if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-                        crate::resolve::felement_attribute_value(
-                            db,
+                        crate::resolve::felement_attribute_value_with_lookup(
+                            &lookup,
                             id,
                             std::mem::take(&mut it.attribute_id),
                         )
@@ -1107,8 +1108,8 @@ pub(crate) fn encode_raw_flat_into<'a>(
                         if u32::from(dup_rank) == rank {
                             let dit = &mut items[usize::from(dup_idx)];
                             let dval = if crate::simd::eq_bytes_3(&dit.value, b"XXX") {
-                                crate::resolve::felement_attribute_value(
-                                    db,
+                                crate::resolve::felement_attribute_value_with_lookup(
+                                    &lookup,
                                     id,
                                     std::mem::take(&mut dit.attribute_id),
                                 )
@@ -1288,6 +1289,7 @@ fn encode_raw_full_with_defaults_into_sink<'a, S: JsonSink>(
         None => (&[][..], &[][..], 0),
     };
     let templates = db.json_elements();
+    let lookup = db.lookup_resolver();
     let items = raw.items;
     let mut ec_buf = [0i32; 16];
     cursor.write_header_cursor(
@@ -1304,13 +1306,17 @@ fn encode_raw_full_with_defaults_into_sink<'a, S: JsonSink>(
     let mut next = 0usize;
     #[inline(always)]
     fn write_item_cursor<S: JsonSink>(
-        db: &Db,
+        lookup: &crate::db::LookupResolver<'_>,
         cursor: &mut S,
         template: &ElementJson,
         it: &crate::decode::DecodingItem<'_>,
     ) {
         let val = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-            crate::resolve::felement_attribute_value(db, it.element_id, it.attribute_id.clone())
+            crate::resolve::felement_attribute_value_with_lookup(
+                lookup,
+                it.element_id,
+                it.attribute_id.clone(),
+            )
         } else {
             crate::scrub_value(std::borrow::Cow::Borrowed(it.value.as_ref()))
         };
@@ -1393,12 +1399,17 @@ fn encode_raw_full_with_defaults_into_sink<'a, S: JsonSink>(
                     cursor.push_byte(b',');
                 }
                 first_elem = false;
-                write_item_cursor(db, cursor, template, it);
+                write_item_cursor(&lookup, cursor, template, it);
                 if dup_len != 0 {
                     for &(dup_rank, dup_idx) in &dups[..dup_len] {
                         if u32::from(dup_rank) == rank {
                             cursor.push_byte(b',');
-                            write_item_cursor(db, cursor, template, &items[usize::from(dup_idx)]);
+                            write_item_cursor(
+                                &lookup,
+                                cursor,
+                                template,
+                                &items[usize::from(dup_idx)],
+                            );
                         }
                     }
                 }
@@ -1470,6 +1481,7 @@ fn count_raw_full_with_lens<'a>(
         }
     }
 
+    let lookup = db.lookup_resolver();
     for it in &raw.items {
         let Some(lens) = usize::try_from(it.element_id)
             .ok()
@@ -1503,7 +1515,11 @@ fn count_raw_full_with_lens<'a>(
             continue;
         }
         let val = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-            crate::resolve::felement_attribute_value(db, it.element_id, it.attribute_id.clone())
+            crate::resolve::felement_attribute_value_with_lookup(
+                &lookup,
+                it.element_id,
+                it.attribute_id.clone(),
+            )
         } else {
             crate::scrub_value(std::borrow::Cow::Borrowed(it.value.as_ref()))
         };
