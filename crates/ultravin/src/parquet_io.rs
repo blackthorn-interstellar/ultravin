@@ -1360,8 +1360,8 @@ fn by_column_balanced<X: Send, R: Send>(
 }
 
 /// Encode column `i` of every batch with `writers[i]` on `encoders`, the
-/// columns in parallel, and return the finished chunks in order. Every column
-/// is flat, one parquet leaf each.
+/// columns balanced across workers, and return the finished chunks in order.
+/// Every column is flat, one parquet leaf each.
 fn encode_columns(
     writers: Vec<ArrowColumnWriter>,
     batches: &[RecordBatch],
@@ -1369,24 +1369,61 @@ fn encode_columns(
 ) -> Result<Vec<ArrowColumnChunk>, ParquetError> {
     use rayon::prelude::*;
     let schema = batches[0].schema();
-    assert_eq!(writers.len(), schema.fields().len(), "one leaf per column");
+    let num_cols = writers.len();
+    assert_eq!(num_cols, schema.fields().len(), "one leaf per column");
+    let mut active: Vec<(usize, ArrowColumnWriter)> = Vec::with_capacity(num_cols);
+    let mut nulls: Vec<(usize, ArrowColumnWriter)> = Vec::new();
+    for (i, writer) in writers.into_iter().enumerate() {
+        let all_null = batches
+            .iter()
+            .all(|b| b.column(i).null_count() == b.num_rows());
+        if all_null {
+            nulls.push((i, writer));
+        } else {
+            active.push((i, writer));
+        }
+    }
+    let stripe = |items: Vec<(usize, ArrowColumnWriter)>, buckets: usize| {
+        if buckets <= 1 || items.len() <= buckets {
+            return items;
+        }
+        let mut out: Vec<Vec<(usize, ArrowColumnWriter)>> = (0..buckets)
+            .map(|_| Vec::with_capacity(items.len().div_ceil(buckets)))
+            .collect();
+        for (rank, item) in items.into_iter().enumerate() {
+            let row = rank / buckets;
+            let col = rank % buckets;
+            let b = if row.is_multiple_of(2) {
+                col
+            } else {
+                buckets - 1 - col
+            };
+            out[b].push(item);
+        }
+        out.into_iter().flatten().collect()
+    };
+    let buckets = encoders.current_num_threads().max(1);
+    let mut work = stripe(active, buckets);
+    work.extend(stripe(nulls, buckets));
     let encode = |(i, mut writer): (usize, ArrowColumnWriter)| {
         for batch in batches {
             for leaf in compute_leaves(schema.field(i), batch.column(i))? {
                 writer.write(&leaf)?;
             }
         }
-        writer.close()
+        writer.close().map(|chunk| (i, chunk))
     };
-    encoders
-        .install(|| {
-            writers
-                .into_par_iter()
-                .enumerate()
-                .map(encode)
-                .collect::<Result<_, _>>()
-        })
-        .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))
+    let encoded: Vec<(usize, ArrowColumnChunk)> = encoders
+        .install(|| work.into_par_iter().map(encode).collect::<Result<_, _>>())
+        .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))?;
+    let mut ordered: Vec<Option<ArrowColumnChunk>> = (0..num_cols).map(|_| None).collect();
+    for (i, chunk) in encoded {
+        ordered[i] = Some(chunk);
+    }
+    Ok(ordered
+        .into_iter()
+        .map(|chunk| chunk.expect("every column encoded"))
+        .collect())
 }
 
 /// The VIN file a compact decode writes: one row per input VIN, in input
@@ -1404,7 +1441,7 @@ pub const VEHICLE_ID: &str = "vehicle_id";
 const COMPACT_CHUNK_ROWS: usize = 1 << 19;
 /// Vehicle rows gathered into one batch before they are handed on: a stream
 /// batch adds a few, and building columns costs per column.
-const VEHICLE_BATCH_ROWS: usize = 2_048;
+const VEHICLE_BATCH_ROWS: usize = 8_192;
 /// Rows per row group of [`COMPACT_VEHICLES`], buffered whole while its
 /// columns encode in parallel.
 const VEHICLE_ROW_GROUP: usize = 32_768;
@@ -1785,13 +1822,29 @@ fn compact(
         .set_column_dictionary_enabled(ColumnPath::from(vin_field.name().as_str()), false)
         .build();
     let vins_sink = ParquetSink::with_props(vins_schema.clone(), &vins_dst, vins_props, None)?;
-    let vehicles_props = props(VEHICLE_ROW_GROUP).build();
+    // The wide layout is `[vin, year?, decoded_model_year, ..projected]`.
+    let has_year = wide.fields().len() == metas.len() + 3;
+    // Skip dictionaries on unique vehicle_id and high-cardinality Vehicle Descriptor (196).
+    let mut vehicles_props =
+        props(VEHICLE_ROW_GROUP).set_column_dictionary_enabled(ColumnPath::from(VEHICLE_ID), false);
+    for (meta, field) in
+        metas.iter().zip(
+            vehicles_schema
+                .fields()
+                .iter()
+                .skip(if has_year { 3 } else { 2 }),
+        )
+    {
+        if meta.id == 196 {
+            vehicles_props = vehicles_props
+                .set_column_dictionary_enabled(ColumnPath::from(field.name().as_str()), false);
+        }
+    }
+    let vehicles_props = vehicles_props.build();
     let vehicles_sink =
         ParquetSink::with_props(vehicles_schema.clone(), &vehicles_dst, vehicles_props, None)?;
 
     let projection = ResultProjection::new(&metas);
-    // The wide layout is `[vin, year?, decoded_model_year, ..projected]`.
-    let has_year = wide.fields().len() == metas.len() + 3;
     let vehicle_rows = Vehicles {
         projection: &projection,
         schema: vehicles_schema,
