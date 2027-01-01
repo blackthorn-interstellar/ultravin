@@ -179,6 +179,12 @@ impl Default for ElementIndex {
 impl ElementIndex {
     const OVERFLOW: u16 = u16::MAX;
 
+    #[cold]
+    #[inline(never)]
+    fn get_overflow(&self, id: &i32) -> Option<usize> {
+        self.other.get(id).copied()
+    }
+
     #[inline]
     pub(crate) fn get(&self, id: &i32) -> Option<usize> {
         let idx = *id as usize;
@@ -190,12 +196,12 @@ impl ElementIndex {
             // was initialized by `insert`.
             let slot = unsafe { self.slots[idx].assume_init() };
             if slot == Self::OVERFLOW {
-                self.other.get(id).copied()
+                self.get_overflow(id)
             } else {
                 Some(usize::from(slot))
             }
         } else {
-            self.other.get(id).copied()
+            self.get_overflow(id)
         }
     }
 

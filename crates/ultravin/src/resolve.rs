@@ -39,9 +39,19 @@ pub fn felement_attribute_value<'a>(
     element_id: i32,
     attribute_id: Cow<'a, str>,
 ) -> Cow<'a, str> {
+    let lookup = db.lookup_resolver();
+    felement_attribute_value_with_lookup(&lookup, element_id, attribute_id)
+}
+
+#[inline(always)]
+pub(crate) fn felement_attribute_value_with_lookup<'a>(
+    lookup: &crate::db::LookupResolver<'a>,
+    element_id: i32,
+    attribute_id: Cow<'a, str>,
+) -> Cow<'a, str> {
     match element_lookup_tag(element_id) {
         Some(tag) => parse_id(&attribute_id)
-            .and_then(|id| db.lookup_scrubbed(tag, id))
+            .and_then(|id| lookup.scrubbed(tag, id))
             .unwrap_or_default(),
         None => crate::scrub_value(attribute_id),
     }

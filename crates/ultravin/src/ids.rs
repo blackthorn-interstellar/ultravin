@@ -312,10 +312,12 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
             .map_init(
                 crate::DecodeWorkspace::default,
                 |workspace, (chunk_index, vins)| {
+                    let lookup = db.lookup_resolver();
                     let mut columns: Vec<_> = metas
                         .iter()
                         .map(|m| make_column(m.dtype, vins.len()))
                         .collect();
+                    assert_eq!(columns.len(), metas.len());
                     let mut model_year = Vec::with_capacity(vins.len());
                     let mut clean = Vec::with_capacity(vins.len());
                     for (row, vin) in vins.iter().enumerate() {
@@ -342,9 +344,9 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                                 continue;
                             }
                             let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-                                // `felement_attribute_value` already scrubs.
-                                crate::resolve::felement_attribute_value(
-                                    db,
+                                // `felement_attribute_value_with_lookup` already scrubs.
+                                crate::resolve::felement_attribute_value_with_lookup(
+                                    &lookup,
                                     it.element_id,
                                     std::mem::take(&mut it.attribute_id),
                                 )
@@ -354,7 +356,10 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                             if value.is_empty() {
                                 continue;
                             }
-                            columns[ci].push_value(row, value);
+                            debug_assert!(ci < columns.len());
+                            // SAFETY: `index` only stores `ci` values from `0..metas.len()`,
+                            // and we asserted `columns.len() == metas.len()`.
+                            unsafe { columns.get_unchecked_mut(ci) }.push_value(row, value);
                         }
                         if let Some((group, mask)) = defaults {
                             for (i, &(_, bit)) in group.keys.iter().enumerate() {
@@ -368,8 +373,12 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                                 if !seen.insert(record.element_id) || record.value.is_empty() {
                                     continue;
                                 }
+                                debug_assert!(ci < columns.len());
                                 // Default records are pre-resolved and pre-scrubbed.
-                                columns[ci].push_str(row, record.value.as_ref());
+                                // SAFETY: `index` only stores `ci` values from `0..metas.len()`,
+                                // and we asserted `columns.len() == metas.len()`.
+                                unsafe { columns.get_unchecked_mut(ci) }
+                                    .push_str(row, record.value.as_ref());
                             }
                         }
                         workspace.put_items(r.items);

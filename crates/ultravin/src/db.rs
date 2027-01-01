@@ -1862,6 +1862,7 @@ impl Db {
 
     /// [`Db::lookup`] with tabs and line breaks replaced by spaces, as every
     /// output shape shows a value. Dense tables record which names need it.
+    #[cfg(test)]
     pub(crate) fn lookup_scrubbed(&self, tag: u16, id: i32) -> Option<Cow<'_, str>> {
         self.lookup_resolver().scrubbed(tag, id)
     }
