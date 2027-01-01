@@ -3570,11 +3570,16 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
     let v_base = values.as_mut_ptr();
     let o_base = offsets.as_mut_ptr();
     let b_base = bits.as_mut_ptr();
-    let mut v_pos = 0usize;
+    let mut off_pos = 0usize;
+    let mut write_pos = 0usize;
     let mut valid_count = 0usize;
     let (chunks16, rem) = inv.as_chunks::<16>();
     let mut orig_idx = 0usize;
-    for chunk16 in chunks16 {
+    let mut resolved = [[MaybeUninit::<(*const u8, usize)>::uninit(); 16]; 2];
+    let mut have_prev = false;
+    let mut prev_slot = 0usize;
+    for (ci_idx, chunk16) in chunks16.iter().enumerate() {
+        let cur_slot = ci_idx & 1;
         let mut meta = [MaybeUninit::<(*const u8, *const i32)>::uninit(); 16];
         for (&pos, mslot) in chunk16.iter().zip(meta.iter_mut()) {
             let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
@@ -3586,9 +3591,8 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
             prefetch_read(offs_ptr.cast::<u8>());
             mslot.write((view.vals, offs_ptr));
         }
-        let mut resolved = [MaybeUninit::<(*const u8, usize)>::uninit(); 16];
         let mut valid_word = 0u16;
-        for (k, (mslot, slot)) in meta.iter().zip(resolved.iter_mut()).enumerate() {
+        for (k, (mslot, slot)) in meta.iter().zip(resolved[cur_slot].iter_mut()).enumerate() {
             let (vals, offs_ptr) = mslot.assume_init();
             let lo = *offs_ptr as usize;
             let hi = *offs_ptr.add(1) as usize;
@@ -3597,25 +3601,42 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
             prefetch_read(src_ptr);
             valid_word |= ((vlen != 0) as u16) << k;
             slot.write((src_ptr, vlen));
+            off_pos += vlen;
+            debug_assert!(orig_idx + 1 + k <= total_rows);
+            *o_base.add(orig_idx + 1 + k) = off_pos as i32;
         }
         let b_idx = orig_idx >> 3;
         debug_assert!(b_idx + 2 <= bits.len());
         std::ptr::write_unaligned(b_base.add(b_idx).cast::<u16>(), valid_word.to_le());
         valid_count += valid_word.count_ones() as usize;
-        for (k, slot) in resolved.iter().enumerate() {
-            let (src_ptr, vlen) = slot.assume_init();
-            if vlen != 0 {
-                debug_assert!(v_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
-                crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(v_pos), vlen);
-                v_pos += vlen;
+        // Drain the previous chunk while `cur_slot`'s payload prefetches stay in flight.
+        if have_prev {
+            for slot in &resolved[prev_slot] {
+                let (src_ptr, vlen) = slot.assume_init();
+                if vlen != 0 {
+                    debug_assert!(write_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                    crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(write_pos), vlen);
+                    write_pos += vlen;
+                }
             }
-            debug_assert!(orig_idx + 1 + k <= total_rows);
-            *o_base.add(orig_idx + 1 + k) = v_pos as i32;
         }
+        prev_slot = cur_slot;
+        have_prev = true;
         orig_idx += 16;
     }
+    if have_prev {
+        for slot in &resolved[prev_slot] {
+            let (src_ptr, vlen) = slot.assume_init();
+            if vlen != 0 {
+                debug_assert!(write_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(write_pos), vlen);
+                write_pos += vlen;
+            }
+        }
+    }
+    debug_assert_eq!(write_pos, off_pos);
     if !rem.is_empty() {
-        let mut resolved = [MaybeUninit::<(*const u8, usize)>::uninit(); 15];
+        let mut rem_resolved = [MaybeUninit::<(*const u8, usize)>::uninit(); 15];
         let mut valid_word = 0u16;
         for (k, &pos) in rem.iter().enumerate() {
             let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
@@ -3625,7 +3646,10 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
                 prefetch_read(src_ptr);
             }
             valid_word |= (valid as u16) << k;
-            resolved[k].write((src_ptr, vlen));
+            rem_resolved[k].write((src_ptr, vlen));
+            off_pos += vlen;
+            debug_assert!(orig_idx + 1 + k <= total_rows);
+            *o_base.add(orig_idx + 1 + k) = off_pos as i32;
         }
         let b_idx = orig_idx >> 3;
         if rem.len() > 8 {
@@ -3636,20 +3660,19 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
             *b_base.add(b_idx) = valid_word as u8;
         }
         valid_count += valid_word.count_ones() as usize;
-        for (k, slot) in resolved[..rem.len()].iter().enumerate() {
+        for slot in &rem_resolved[..rem.len()] {
             let (src_ptr, vlen) = slot.assume_init();
             if vlen != 0 {
-                debug_assert!(v_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
-                crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(v_pos), vlen);
-                v_pos += vlen;
+                debug_assert!(write_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(write_pos), vlen);
+                write_pos += vlen;
             }
-            debug_assert!(orig_idx + 1 + k <= total_rows);
-            *o_base.add(orig_idx + 1 + k) = v_pos as i32;
         }
     }
-    debug_assert!(v_pos <= total_bytes);
+    debug_assert_eq!(write_pos, off_pos);
+    debug_assert!(write_pos <= total_bytes);
     debug_assert!(valid_count <= total_rows);
-    values.set_len(v_pos);
+    values.set_len(write_pos);
     offsets.set_len(total_rows + 1);
     valid_count
 }
