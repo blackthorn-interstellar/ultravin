@@ -6243,6 +6243,7 @@ impl DirectVehicleBatch {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn push_raw_defaults_slow(
         col_len_ptr: *mut u16,
         cols_ptr: *mut VehicleCol,
