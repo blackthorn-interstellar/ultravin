@@ -4803,9 +4803,9 @@ impl DirectDefaultGroup {
             } else {
                 match dtype {
                     IdsDType::Str => DirectDefaultVal::Str(raw_val),
-                    IdsDType::Int => raw_val
-                        .parse::<i64>()
-                        .map_or(DirectDefaultVal::Null, |n| DirectDefaultVal::Prim8(n as u64)),
+                    IdsDType::Int => raw_val.parse::<i64>().map_or(DirectDefaultVal::Null, |n| {
+                        DirectDefaultVal::Prim8(n as u64)
+                    }),
                     IdsDType::Float => raw_val.parse::<f64>().map_or(DirectDefaultVal::Null, |n| {
                         DirectDefaultVal::Prim8(n.to_bits())
                     }),
@@ -4834,20 +4834,11 @@ impl DirectDefaultGroup {
     }
 }
 
+#[derive(Default)]
 struct DirectDefaultCache {
     last_ptr: usize,
     last_idx: usize,
     groups: Vec<(usize, DirectDefaultGroup)>,
-}
-
-impl Default for DirectDefaultCache {
-    fn default() -> Self {
-        Self {
-            last_ptr: 0,
-            last_idx: 0,
-            groups: Vec::new(),
-        }
-    }
 }
 
 impl DirectDefaultCache {
@@ -4963,6 +4954,7 @@ impl DirectVehicleBatch {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn push_raw<'a>(
         &mut self,
