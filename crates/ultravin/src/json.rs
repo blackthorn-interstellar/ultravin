@@ -29,6 +29,41 @@ const DECIMAL_PAIRS: &[u8; 200] = b"\
 6061626364656667686970717273747576777879\
 8081828384858687888990919293949596979899";
 
+/// Copy `1..=20` non-overlapping bytes using at most two unaligned loads/stores.
+///
+/// # Safety
+/// `src` must be readable for `len` bytes, `dst` must be writable for `len` bytes,
+/// `1 <= len <= 20`, and the regions must not overlap.
+#[inline(always)]
+unsafe fn copy_le20_nonoverlapping(src: *const u8, dst: *mut u8, len: usize) {
+    debug_assert!((1..=20).contains(&len));
+    if len >= 16 {
+        dst.cast::<u128>()
+            .write_unaligned(src.cast::<u128>().read_unaligned());
+        dst.add(len - 4)
+            .cast::<u32>()
+            .write_unaligned(src.add(len - 4).cast::<u32>().read_unaligned());
+    } else if len >= 8 {
+        dst.cast::<u64>()
+            .write_unaligned(src.cast::<u64>().read_unaligned());
+        dst.add(len - 8)
+            .cast::<u64>()
+            .write_unaligned(src.add(len - 8).cast::<u64>().read_unaligned());
+    } else if len >= 4 {
+        dst.cast::<u32>()
+            .write_unaligned(src.cast::<u32>().read_unaligned());
+        dst.add(len - 4)
+            .cast::<u32>()
+            .write_unaligned(src.add(len - 4).cast::<u32>().read_unaligned());
+    } else if len >= 2 {
+        dst.cast::<u16>()
+            .write_unaligned(src.cast::<u16>().read_unaligned());
+        *dst.add(len - 1) = *src.add(len - 1);
+    } else {
+        *dst = *src;
+    }
+}
+
 /// Format `n >= 10` as ASCII decimal into the tail of `buf`, returning the
 /// starting index (`0..=18`).
 #[inline]
@@ -415,6 +450,22 @@ trait JsonSink {
     fn push_u64(&mut self, n: u64) {
         if n < 10 {
             self.push_byte(b'0' + n as u8);
+        } else if n < 100 {
+            let d = (n as usize) * 2;
+            self.push_bytes(&DECIMAL_PAIRS[d..d + 2]);
+        } else if n < 1000 {
+            let hi = (n / 100) as u8;
+            let lo = ((n % 100) as usize) * 2;
+            self.push_bytes(&[b'0' + hi, DECIMAL_PAIRS[lo], DECIMAL_PAIRS[lo + 1]]);
+        } else if n < 10_000 {
+            let hi = ((n / 100) as usize) * 2;
+            let lo = ((n % 100) as usize) * 2;
+            self.push_bytes(&[
+                DECIMAL_PAIRS[hi],
+                DECIMAL_PAIRS[hi + 1],
+                DECIMAL_PAIRS[lo],
+                DECIMAL_PAIRS[lo + 1],
+            ]);
         } else {
             self.push_u64_multi(n);
         }
@@ -687,9 +738,76 @@ impl JsonSink for FixedCursor {
         );
         // SAFETY: Pass 1 reserved exact byte length; `format_u64_multi` initialized `buf[i..20]`.
         unsafe {
-            crate::simd::copy_short_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
+            copy_le20_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
             self.cur = self.cur.add(len);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn write_header_cursor(
+        &mut self,
+        vin: &str,
+        wmi: &str,
+        descriptor: &str,
+        model_year: Option<i32>,
+        error_codes: &[i32],
+        check_digit_valid: bool,
+        corrected_vin: &str,
+    ) {
+        let vb = vin.as_bytes();
+        if vb.len() == 17
+            && wmi.as_bytes() == &vb[..3]
+            && descriptor.as_bytes() == &vb[3..8]
+            && corrected_vin.is_empty()
+            && !crate::simd::needs_json_escape(vb)
+        {
+            #[cfg(debug_assertions)]
+            assert!(
+                self.end as usize - self.cur as usize >= 73,
+                "FixedCursor overflow"
+            );
+            // SAFETY: Pass 1 reserved exact byte length; `vb` has length 17 and needs no escaping.
+            unsafe {
+                let p = self.cur;
+                std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), p, 8);
+                std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(8), 16);
+                *p.add(24) = vb[16];
+                std::ptr::copy_nonoverlapping(b"\",\"wmi\":\"".as_ptr(), p.add(25), 9);
+                std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(34), 3);
+                std::ptr::copy_nonoverlapping(b"\",\"descriptor\":\"".as_ptr(), p.add(37), 16);
+                std::ptr::copy_nonoverlapping(vb.as_ptr().add(3), p.add(53), 5);
+                std::ptr::copy_nonoverlapping(b"\",\"model_year\":".as_ptr(), p.add(58), 15);
+                self.cur = p.add(73);
+            }
+            self.push_opt_i32(model_year);
+            if error_codes == [0] {
+                self.push_bytes(b",\"error_codes\":[0]");
+            } else {
+                self.push_bytes(b",\"error_codes\":");
+                self.push_i32_slice(error_codes);
+            }
+            if check_digit_valid {
+                self.push_bytes(b",\"check_digit_valid\":true,\"corrected_vin\":\"\"");
+            } else {
+                self.push_bytes(b",\"check_digit_valid\":false,\"corrected_vin\":\"\"");
+            }
+            return;
+        }
+        self.push_bytes(VIN_KEY);
+        self.push_string(vin);
+        self.push_bytes(b",\"wmi\":");
+        self.push_string(wmi);
+        self.push_bytes(b",\"descriptor\":");
+        self.push_string(descriptor);
+        self.push_bytes(b",\"model_year\":");
+        self.push_opt_i32(model_year);
+        self.push_bytes(b",\"error_codes\":");
+        self.push_i32_slice(error_codes);
+        self.push_bytes(b",\"check_digit_valid\":");
+        self.push_bool(check_digit_valid);
+        self.push_bytes(b",\"corrected_vin\":");
+        self.push_string(corrected_vin);
     }
 }
 
@@ -809,7 +927,7 @@ impl JsonSink for JsonCursor<'_> {
         // SAFETY: `ensure(20)` guarantees >= 20 >= `len` writable bytes at `self.cur`,
         // `format_u64_multi` initialized `buf[i..20]`, and `buf` does not alias `self.out`.
         unsafe {
-            crate::simd::copy_short_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
+            copy_le20_nonoverlapping(buf.as_ptr().add(i).cast::<u8>(), self.cur, len);
             self.cur = self.cur.add(len);
         }
     }
@@ -3504,5 +3622,89 @@ mod tests {
         let joined = join(vec![batch_a, batch_b], false);
         let expected = format!("[{r0},{r1},{r2},{r3}]");
         assert_eq!(joined, expected);
+    }
+
+    #[test]
+    fn fixed_cursor_header_and_u64_fast_paths_match_reference() {
+        // Verify `push_u64` across 0..=10_005, powers of 10, and u64::MAX.
+        let mut buf = vec![0u8; 64];
+        for n in (0..=10_005u64).chain([99_999, 1_000_000, 123_456_789_012, u64::MAX]) {
+            let mut count = CountSink { len: 0 };
+            count.push_u64(n);
+            // SAFETY: 64 bytes easily holds any u64 decimal representation.
+            let mut fixed = unsafe { FixedCursor::new(buf.as_mut_ptr(), buf.len()) };
+            fixed.push_u64(n);
+            let mut vec_out = Vec::new();
+            let mut cursor = JsonCursor::new(&mut vec_out);
+            cursor.push_u64(n);
+            drop(cursor);
+            let expected = n.to_string();
+            assert_eq!(count.len, expected.len());
+            assert_eq!(
+                std::str::from_utf8(&buf[..fixed.written()]).expect("ascii"),
+                expected
+            );
+            assert_eq!(std::str::from_utf8(&vec_out).expect("ascii"), expected);
+        }
+
+        // Verify `FixedCursor::write_header_cursor` matches `JsonCursor` byte-for-byte.
+        let cases = [
+            (
+                "1HGCM82633A004352",
+                "1HG",
+                "CM826",
+                Some(2003),
+                &[0][..],
+                true,
+                "",
+            ),
+            (
+                "1HGCM82633A004352",
+                "1HG",
+                "CM826",
+                None,
+                &[1, 4][..],
+                false,
+                "",
+            ),
+            (
+                "1HGCM82633A004352",
+                "1HG",
+                "CM826",
+                Some(-5),
+                &[][..],
+                false,
+                "1HGCM82633A004352",
+            ),
+            (
+                "1HGCM\"2633A004352",
+                "1HG",
+                "CM\"26",
+                Some(2026),
+                &[0][..],
+                true,
+                "",
+            ),
+            ("1HGCM826", "1HG", "CM826", Some(1999), &[0][..], true, ""),
+        ];
+        let mut hbuf = vec![0u8; 512];
+        for (vin, wmi, desc, year, errs, valid, corr) in cases {
+            let mut expected = Vec::new();
+            let mut jc = JsonCursor::new(&mut expected);
+            jc.write_header_cursor(vin, wmi, desc, year, errs, valid, corr);
+            drop(jc);
+
+            let mut count = CountSink { len: 0 };
+            count.write_header_cursor(vin, wmi, desc, year, errs, valid, corr);
+            assert_eq!(count.len, expected.len());
+
+            // SAFETY: 512 bytes holds every test header.
+            let mut fc = unsafe { FixedCursor::new(hbuf.as_mut_ptr(), hbuf.len()) };
+            fc.write_header_cursor(vin, wmi, desc, year, errs, valid, corr);
+            assert_eq!(
+                std::str::from_utf8(&hbuf[..fc.written()]).expect("utf8"),
+                std::str::from_utf8(&expected).expect("utf8")
+            );
+        }
     }
 }
