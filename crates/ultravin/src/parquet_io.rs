@@ -6180,6 +6180,7 @@ enum DirectDefaultVal {
 
 struct DirectDefaultGroup {
     valid_mask: u64,
+    non_null_mask: u64,
     unique_cols: bool,
     by_bit: [u16; 64],
     entries: Box<[(u64, u16, DirectDefaultVal)]>,
@@ -6190,6 +6191,7 @@ impl DirectDefaultGroup {
         let mut entries = Vec::new();
         let mut by_bit = [u16::MAX; 64];
         let mut valid_mask = 0u64;
+        let mut non_null_mask = 0u64;
         let mut unique_cols = true;
         let mut seen_cols = vec![false; proj.num_cols];
         for (i, &(_, bit)) in group.keys.iter().enumerate() {
@@ -6222,6 +6224,9 @@ impl DirectDefaultGroup {
             let ei = entries.len() as u16;
             entries.push((bit, ci as u16, val));
             valid_mask |= bit;
+            if !matches!(val, DirectDefaultVal::Null) {
+                non_null_mask |= bit;
+            }
             if bit.is_power_of_two() {
                 let b = bit.trailing_zeros() as usize;
                 if by_bit[b] != u16::MAX {
@@ -6235,6 +6240,7 @@ impl DirectDefaultGroup {
         }
         Self {
             valid_mask,
+            non_null_mask,
             unique_cols,
             by_bit,
             entries: entries.into_boxed_slice(),
@@ -6542,9 +6548,9 @@ impl DirectVehicleBatch {
         }
         if let Some((group, mask)) = defaults {
             let dd = default_cache.get(group, proj);
-            let active = mask & dd.valid_mask;
-            if active != 0 {
-                if dd.unique_cols {
+            if dd.unique_cols {
+                let active = mask & dd.non_null_mask;
+                if active != 0 {
                     Self::push_raw_defaults_fast(
                         col_len_ptr,
                         cols_ptr,
@@ -6556,7 +6562,10 @@ impl DirectVehicleBatch {
                         next_row_u16,
                         hint,
                     );
-                } else {
+                }
+            } else {
+                let active = mask & dd.valid_mask;
+                if active != 0 {
                     Self::push_raw_defaults_slow(
                         col_len_ptr,
                         cols_ptr,
