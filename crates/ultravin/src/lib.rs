@@ -3870,7 +3870,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
     let dmy = dmy.filter(|y| (1980..=v_limit).contains(y));
     if let Some(dmy) = dmy {
         do3and4 = false;
-        passes.extend(run_pass(
+        run_pass_into(
             db,
             &vin,
             &var_wmi,
@@ -3886,7 +3886,8 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             caller_year,
             &context,
             workspace,
-        ));
+            &mut passes,
+        );
     }
 
     // Pass 2: caller year, only when in [1980, v_limit] and not already a candidate.
@@ -3897,7 +3898,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                 // no-op. Kept explicit to mirror spvindecode.sql line-for-line.
             } else {
                 model_year_source = std::borrow::Cow::Owned(yc.to_string());
-                let p = run_pass(
+                let pushed = run_pass_into(
                     db,
                     &vin,
                     &var_wmi,
@@ -3913,10 +3914,11 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                     caller_year,
                     &context,
                     workspace,
-                )
-                .expect("the first pass is never pruned");
+                    &mut passes,
+                );
+                assert!(pushed, "the first pass is never pruned");
+                let p = passes.last().expect("pushed above");
                 do3and4 = p.err.codes.contains(&8) && plan.rmy.is_some();
-                passes.push(p);
             }
         }
     }
@@ -3935,7 +3937,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
         } else {
             None
         };
-        passes.extend(run_pass(
+        run_pass_into(
             db,
             &vin,
             &var_wmi,
@@ -3951,7 +3953,8 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             caller_year,
             &context,
             workspace,
-        ));
+            &mut passes,
+        );
         // Pass 4: omy (only when inconclusive).
         if let Some(omy) = plan.omy {
             let e12 = caller_year.is_some() && caller_year != Some(omy);
@@ -3966,7 +3969,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             } else {
                 None
             };
-            passes.extend(run_pass(
+            run_pass_into(
                 db,
                 &vin,
                 &var_wmi,
@@ -3982,7 +3985,8 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                 caller_year,
                 &context,
                 workspace,
-            ));
+                &mut passes,
+            );
         }
     }
 
@@ -4034,9 +4038,11 @@ fn best_error_value(passes: &[Pass]) -> i32 {
         .unwrap_or(i32::MIN)
 }
 
-/// Run one `spvindecode_core` pass and append its corrections.
+/// Run one `spvindecode_core` pass, append its corrections, and write the
+/// resulting [`Pass`] directly into `passes` (avoiding a 184-byte `Option<Pass>`
+/// stack return copy). Returns `true` if a pass was pushed.
 #[allow(clippy::too_many_arguments)]
-fn run_pass<'a>(
+fn run_pass_into<'a>(
     db: &'a Db,
     vin: &str,
     var_wmi: &str,
@@ -4052,18 +4058,19 @@ fn run_pass<'a>(
     caller_year: Option<i32>,
     context: &VinPassContext<'a>,
     workspace: &mut DecodeWorkspace<'a>,
-) -> Option<Pass<'a>> {
+    passes: &mut Vec<Pass<'a>>,
+) -> bool {
     if error12 && error_floor > tables::errorcode_weight(12) {
-        return None;
+        return false;
     }
     // No WMI means error 7; no PatternId-bearing item means error 8. All
     // additional code weights are non-positive, so this bounds either score.
     let ceiling = tables::errorcode_weight(7).max(tables::errorcode_weight(8));
     if error_floor > ceiling && !db.may_have_pattern_rows_for(context.public_wmi, model_year) {
-        return None;
+        return false;
     }
     if error_floor > -100 && errors::has_charset_error(db, vin, var_wmi, model_year) {
-        return None;
+        return false;
     }
     let items = workspace.take_items();
     let core = decode::decode_core_into_with_scratch(
@@ -4083,7 +4090,7 @@ fn run_pass<'a>(
             .any(|it| it.pattern_id != tables::NULL_I32)
     {
         workspace.put_items(core.items);
-        return None;
+        return false;
     }
     let mut pre_score: Option<(i32, i32, Option<i32>, u64)> = None;
     if let Some((best_id, best_score)) = best_so_far {
@@ -4102,7 +4109,7 @@ fn run_pass<'a>(
             let optimistic = (max_possible_err, ew, pat, my);
             if cmp_score(id, optimistic, best_id, best_score) != std::cmp::Ordering::Greater {
                 workspace.put_items(core.items);
-                return None;
+                return false;
             }
             pre_score = Some((ew, pat, my, dmask));
         }
@@ -4141,17 +4148,25 @@ fn run_pass<'a>(
         _ => (None, None),
     };
 
-    Some(Pass {
-        id,
-        model_year,
-        items,
-        defaults,
-        err,
-        err_value,
-        corrections_appended,
-        cached_score,
-        cached_default_mask,
-    })
+    passes.reserve(1);
+    let len = passes.len();
+    // SAFETY: `reserve(1)` ensures `passes.as_mut_ptr().add(len)` is valid and
+    // aligned for a `Pass<'a>` write. All fallible/allocating work completed
+    // above, so writing fields in place cannot unwind mid-initialization.
+    unsafe {
+        let out = passes.as_mut_ptr().add(len);
+        std::ptr::addr_of_mut!((*out).id).write(id);
+        std::ptr::addr_of_mut!((*out).model_year).write(model_year);
+        std::ptr::addr_of_mut!((*out).items).write(items);
+        std::ptr::addr_of_mut!((*out).defaults).write(defaults);
+        std::ptr::addr_of_mut!((*out).err).write(err);
+        std::ptr::addr_of_mut!((*out).err_value).write(err_value);
+        std::ptr::addr_of_mut!((*out).corrections_appended).write(corrections_appended);
+        std::ptr::addr_of_mut!((*out).cached_score).write(cached_score);
+        std::ptr::addr_of_mut!((*out).cached_default_mask).write(cached_default_mask);
+        passes.set_len(len + 1);
+    }
+    true
 }
 
 fn cmp_score(ida: i32, sa: Score, idb: i32, sb: Score) -> std::cmp::Ordering {
@@ -5496,7 +5511,8 @@ mod tests {
         let mut workspace = DecodeWorkspace::default();
         let context = VinPassContext::new(db, "", "", 1_788_739_200_000_000);
         let mut run = |floor| {
-            run_pass(
+            let mut passes = Vec::new();
+            run_pass_into(
                 db,
                 "",
                 "",
@@ -5512,15 +5528,16 @@ mod tests {
                 None,
                 &context,
                 &mut workspace,
+                &mut passes,
             )
         };
-        assert!(run(i32::MIN).is_some());
+        assert!(run(i32::MIN));
         let ceiling = tables::errorcode_weight(7).max(tables::errorcode_weight(8));
         assert!(
-            run(ceiling).is_some(),
+            run(ceiling),
             "ties still require the remaining score components"
         );
-        assert!(run(ceiling + 1).is_none());
+        assert!(!run(ceiling + 1));
     }
 
     #[test]
