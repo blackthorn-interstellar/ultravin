@@ -275,6 +275,15 @@ pub struct CoreResult<'a> {
 const MAX_RETAINED_MATCHED_PATTERNS: usize = 256;
 const MAX_RETAINED_SCHEMA_PRIORITIES: usize = 128;
 const MAX_RETAINED_CONV_ROWS: usize = 64;
+const MAX_RETAINED_SPEC_TBL1: usize = 64;
+
+struct SpecTbl1 {
+    schema_id: i32,
+    sp_id: i32,
+    element_id: i32,
+    attribute_id: u32,
+    changed_on: i64,
+}
 
 #[derive(Copy, Clone)]
 struct ConvRow {
@@ -346,6 +355,7 @@ pub(crate) struct DecodeScratch {
     matched_patterns: Vec<(i32, u32)>,
     schema_yearfrom: SchemaYears,
     conv_rows: Vec<ConvRow>,
+    spec_tbl1: Vec<SpecTbl1>,
 }
 
 impl DecodeScratch {
@@ -353,6 +363,7 @@ impl DecodeScratch {
         self.matched_patterns.clear();
         self.schema_yearfrom.clear();
         self.conv_rows.clear();
+        self.spec_tbl1.clear();
     }
 
     fn bound_retained_capacity(&mut self) {
@@ -364,6 +375,9 @@ impl DecodeScratch {
         }
         if self.conv_rows.capacity() > MAX_RETAINED_CONV_ROWS {
             self.conv_rows = Vec::new();
+        }
+        if self.spec_tbl1.capacity() > MAX_RETAINED_SPEC_TBL1 {
+            self.spec_tbl1 = Vec::new();
         }
     }
 
@@ -1051,6 +1065,7 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         model_year,
         dedup.elem39_idx,
         dedup.elem28_idx,
+        &mut scratch.spec_tbl1,
     );
 
     // --- DefaultValue (priority 10).
@@ -1758,7 +1773,16 @@ fn append_vehicle_specs<'a>(
             }
         }
     }
-    append_vehicle_specs_with_keys(db, items, makeids, model_year, elem39_idx, elem28_idx)
+    let mut tbl1 = Vec::new();
+    append_vehicle_specs_with_keys(
+        db,
+        items,
+        makeids,
+        model_year,
+        elem39_idx,
+        elem28_idx,
+        &mut tbl1,
+    )
 }
 
 #[inline(never)]
@@ -1769,6 +1793,7 @@ fn append_vehicle_specs_with_keys<'a>(
     model_year: Option<i32>,
     elem39_idx: Option<usize>,
     elem28_idx: Option<usize>,
+    tbl1: &mut Vec<SpecTbl1>,
 ) -> Option<i32> {
     let veh_type = elem39_idx.and_then(|i| items[i].attribute_id.parse::<i32>().ok());
     let vt = veh_type?;
@@ -1781,20 +1806,14 @@ fn append_vehicle_specs_with_keys<'a>(
 
     // Fused STEP 1 + STEP 2 + STEP 3: match compiled schemas directly without
     // allocating a candidate vector or repeating archive binary searches.
-    struct Tbl1 {
-        schema_id: i32,
-        sp_id: i32,
-        element_id: i32,
-        attribute_id: u32,
-        changed_on: i64,
-    }
     let schemas = db.vspecschemas();
+    let spec_index = db.spec_model_index();
     let mut idx_storage = MaybeUninit::<ItemElementIndex>::uninit();
     let mut idx_ready = false;
     let mut decoded_nonexempt: Option<ElementSet> = None;
-    let mut tbl1: Vec<Tbl1> = Vec::new();
+    tbl1.clear();
     for &makeid in makeids {
-        for &pos_u32 in db.vspecschema_indices_for_make_model(makeid, model_id, vt) {
+        for &pos_u32 in spec_index.indices_for(makeid, model_id, vt) {
             let pos = pos_u32 as usize;
             let s = &schemas[pos];
             debug_assert_eq!(s.vehicletypeid.to_native(), vt);
@@ -1826,7 +1845,7 @@ fn append_vehicle_specs_with_keys<'a>(
                     if nonexempt.contains(&nk.element_id) {
                         continue;
                     }
-                    tbl1.push(Tbl1 {
+                    tbl1.push(SpecTbl1 {
                         schema_id,
                         sp_id: sp.sp_id,
                         element_id: nk.element_id,

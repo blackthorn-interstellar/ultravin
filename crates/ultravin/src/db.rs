@@ -463,12 +463,21 @@ struct ConversionCacheEntry {
     source: Box<str>,
 }
 
-struct SpecModelIndex {
+pub(crate) struct SpecModelIndex {
     bloom: [u64; 256],
     map: IntMap<(i32, i32, i32), Box<[u32]>>,
 }
 
 impl SpecModelIndex {
+    #[inline]
+    pub(crate) fn indices_for(&self, makeid: i32, modelid: i32, veh_type: i32) -> &[u32] {
+        let key = (makeid, modelid, veh_type);
+        if !self.bloom_may_contain(Self::hash_key(key)) {
+            return &[];
+        }
+        self.map.get(&key).map_or(&[], Box::as_ref)
+    }
+
     #[inline]
     fn hash_key(key: (i32, i32, i32)) -> u64 {
         use std::hash::Hasher;
@@ -1693,13 +1702,8 @@ impl Db {
             .collect()
     }
 
-    pub(crate) fn vspecschema_indices_for_make_model(
-        &self,
-        makeid: i32,
-        modelid: i32,
-        veh_type: i32,
-    ) -> &[u32] {
-        let index = self.spec_model_index.get_or_init(|| {
+    pub(crate) fn spec_model_index(&self) -> &SpecModelIndex {
+        self.spec_model_index.get_or_init(|| {
             let mut map: IntMap<(i32, i32, i32), Vec<u32>> = IntMap::default();
             for (i, schema) in self.vspecschemas().iter().enumerate() {
                 if schema.tobeqced {
@@ -1727,12 +1731,18 @@ impl Db {
                 })
                 .collect();
             SpecModelIndex { bloom, map }
-        });
-        let key = (makeid, modelid, veh_type);
-        if !index.bloom_may_contain(SpecModelIndex::hash_key(key)) {
-            return &[];
-        }
-        index.map.get(&key).map_or(&[], Box::as_ref)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vspecschema_indices_for_make_model(
+        &self,
+        makeid: i32,
+        modelid: i32,
+        veh_type: i32,
+    ) -> &[u32] {
+        self.spec_model_index()
+            .indices_for(makeid, modelid, veh_type)
     }
 
     pub(crate) fn compiled_vspec_schema(&self, pos: usize) -> &CompiledVSpecSchema {
