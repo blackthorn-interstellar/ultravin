@@ -1173,27 +1173,31 @@ impl ParquetSink {
                 .install(|| {
                     tasks
                         .into_par_iter()
-                        .map(|(slice_idx, col_idx, mut writer)| {
-                            let slice = &slices[slice_idx];
-                            let field = schema.field(col_idx);
-                            if direct_eligible[col_idx] {
-                                let descr = parquet_schema.column(col_idx);
-                                if let Some(chunk) = encode_plain_direct(
-                                    slice.column(col_idx),
-                                    field,
-                                    &descr,
-                                    props,
-                                )? {
-                                    return Ok((slice_idx, col_idx, chunk));
+                        .map_init(
+                            SnappyScratch::default,
+                            |scratch, (slice_idx, col_idx, mut writer)| {
+                                let slice = &slices[slice_idx];
+                                let field = schema.field(col_idx);
+                                if direct_eligible[col_idx] {
+                                    let descr = parquet_schema.column(col_idx);
+                                    if let Some(chunk) = encode_plain_direct_with_scratch(
+                                        slice.column(col_idx),
+                                        field,
+                                        &descr,
+                                        props,
+                                        scratch,
+                                    )? {
+                                        return Ok((slice_idx, col_idx, chunk));
+                                    }
                                 }
-                            }
-                            for leaf in compute_leaves(field, slice.column(col_idx))? {
-                                writer.write(&leaf)?;
-                            }
-                            writer
-                                .close()
-                                .map(|chunk| (slice_idx, col_idx, EncodedChunk::Arrow(chunk)))
-                        })
+                                for leaf in compute_leaves(field, slice.column(col_idx))? {
+                                    writer.write(&leaf)?;
+                                }
+                                writer
+                                    .close()
+                                    .map(|chunk| (slice_idx, col_idx, EncodedChunk::Arrow(chunk)))
+                            },
+                        )
                         .collect::<Result<_, _>>()
                 })
                 .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))?;
@@ -1858,20 +1862,30 @@ fn can_encode_plain_direct(field: &Field, descr: &ColumnDescPtr, props: &WriterP
         )
 }
 
+#[derive(Default)]
+struct SnappyScratch {
+    encoder: Option<snap::raw::Encoder>,
+    buf: Vec<u8>,
+}
+
 fn compress_page_slice(
     buf: &[u8],
     compression: Compression,
-    encoder: &mut Option<snap::raw::Encoder>,
+    scratch: &mut SnappyScratch,
 ) -> WriteResult<(Vec<u8>, usize)> {
     let uncompressed_size = buf.len();
     match compression {
         Compression::UNCOMPRESSED => Ok((buf.to_vec(), uncompressed_size)),
         Compression::SNAPPY => {
-            let enc = encoder.get_or_insert_with(snap::raw::Encoder::new);
-            let out = enc
-                .compress_vec(buf)
+            let need = snap::raw::max_compress_len(buf.len());
+            if scratch.buf.len() < need {
+                scratch.buf.resize(need, 0);
+            }
+            let enc = scratch.encoder.get_or_insert_with(snap::raw::Encoder::new);
+            let n = enc
+                .compress(buf, &mut scratch.buf)
                 .map_err(|e| parquet::errors::ParquetError::General(format!("snappy: {e}")))?;
-            Ok((out, uncompressed_size))
+            Ok((scratch.buf[..n].to_vec(), uncompressed_size))
         }
         other => Err(parquet::errors::ParquetError::General(format!(
             "unsupported direct compression codec: {other}"
@@ -1882,13 +1896,13 @@ fn compress_page_slice(
 fn compress_page_buf(
     buf: Vec<u8>,
     compression: Compression,
-    encoder: &mut Option<snap::raw::Encoder>,
+    scratch: &mut SnappyScratch,
 ) -> WriteResult<(Vec<u8>, usize)> {
     if compression == Compression::UNCOMPRESSED {
         let uncompressed_size = buf.len();
         return Ok((buf, uncompressed_size));
     }
-    compress_page_slice(&buf, compression, encoder)
+    compress_page_slice(&buf, compression, scratch)
 }
 
 fn finish_plain_page(
@@ -1963,6 +1977,7 @@ fn finish_dict_page(
     total_rows: usize,
     descr: &ColumnDescPtr,
     props: &WriterProperties,
+    scratch: &mut SnappyScratch,
 ) -> WriteResult<EncodedChunk> {
     let mut page_buf = def_encoder.finish();
 
@@ -1979,11 +1994,8 @@ fn finish_dict_page(
     }
 
     let compression = props.compression(descr.path());
-    let mut snappy = None;
-    let (dict_bytes, dict_uncompressed_size) =
-        compress_page_buf(dict_buf, compression, &mut snappy)?;
-    let (data_bytes, data_uncompressed_size) =
-        compress_page_buf(page_buf, compression, &mut snappy)?;
+    let (dict_bytes, dict_uncompressed_size) = compress_page_buf(dict_buf, compression, scratch)?;
+    let (data_bytes, data_uncompressed_size) = compress_page_buf(page_buf, compression, scratch)?;
 
     let mut tracked = TrackedWrite::new(Vec::with_capacity(
         dict_bytes
@@ -2119,18 +2131,31 @@ fn finish_def_levels(
 /// statistics). Returns `Ok(None)` when the column is empty, ineligible, or
 /// exceeds [`DIRECT_PLAIN_MAX_BYTES`] so the caller falls back to
 /// [`ArrowColumnWriter`].
+#[cfg(test)]
 fn encode_plain_direct(
     col: &ArrayRef,
     field: &Field,
     descr: &ColumnDescPtr,
     props: &WriterProperties,
 ) -> WriteResult<Option<EncodedChunk>> {
-    encode_plain_direct_cols(&[col], field, descr, props)
+    let mut scratch = SnappyScratch::default();
+    encode_plain_direct_with_scratch(col, field, descr, props, &mut scratch)
+}
+
+fn encode_plain_direct_with_scratch(
+    col: &ArrayRef,
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+    scratch: &mut SnappyScratch,
+) -> WriteResult<Option<EncodedChunk>> {
+    encode_plain_direct_cols(&[col], field, descr, props, scratch)
 }
 
 /// Multi-batch version of [`encode_plain_direct`] for `encode_columns`,
 /// encoding all batches of column `col_idx` into a single DataPage v1 without
 /// per-row reserve checks or thread-local scratch buffers.
+#[cfg(test)]
 fn encode_plain_direct_batches(
     batches: &[RecordBatch],
     col_idx: usize,
@@ -2138,14 +2163,32 @@ fn encode_plain_direct_batches(
     descr: &ColumnDescPtr,
     props: &WriterProperties,
 ) -> WriteResult<Option<EncodedChunk>> {
+    let mut scratch = SnappyScratch::default();
+    encode_plain_direct_batches_with_scratch(batches, col_idx, field, descr, props, &mut scratch)
+}
+
+fn encode_plain_direct_batches_with_scratch(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+    scratch: &mut SnappyScratch,
+) -> WriteResult<Option<EncodedChunk>> {
     if batches.is_empty() {
         return Ok(None);
     }
     if batches.len() == 1 {
-        return encode_plain_direct_cols(&[batches[0].column(col_idx)], field, descr, props);
+        return encode_plain_direct_cols(
+            &[batches[0].column(col_idx)],
+            field,
+            descr,
+            props,
+            scratch,
+        );
     }
     let cols: Vec<&ArrayRef> = batches.iter().map(|b| b.column(col_idx)).collect();
-    encode_plain_direct_cols(&cols, field, descr, props)
+    encode_plain_direct_cols(&cols, field, descr, props, scratch)
 }
 
 fn encode_plain_direct_cols(
@@ -2153,6 +2196,7 @@ fn encode_plain_direct_cols(
     field: &Field,
     descr: &ColumnDescPtr,
     props: &WriterProperties,
+    scratch: &mut SnappyScratch,
 ) -> WriteResult<Option<EncodedChunk>> {
     let max_def_level = descr.max_def_level();
     let mut total_rows = 0usize;
@@ -2182,7 +2226,6 @@ fn encode_plain_direct_cols(
         return Ok(None);
     }
     let compression = props.compression(descr.path());
-    let mut snappy = None;
 
     let (data_bytes, uncompressed_size) = match field.data_type() {
         DataType::Utf8 => {
@@ -2288,7 +2331,7 @@ fn encode_plain_direct_cols(
                 debug_assert_eq!(dst, page_buf.as_mut_ptr().add(total_page_len));
                 page_buf.set_len(total_page_len);
             }
-            compress_page_buf(page_buf, compression, &mut snappy)?
+            compress_page_buf(page_buf, compression, scratch)?
         }
         DataType::UInt64 => {
             let non_null = total_rows - total_nulls;
@@ -2306,7 +2349,7 @@ fn encode_plain_direct_cols(
                     .expect("non_empty_cols == 1")
                     .as_primitive::<arrow_array::types::UInt64Type>();
                 let raw = &arr.values().inner().as_slice()[..plain_len];
-                compress_page_slice(raw, compression, &mut snappy)?
+                compress_page_slice(raw, compression, scratch)?
             } else {
                 let mut page_buf =
                     finish_def_levels(cols, max_def_level, total_rows, total_nulls, plain_len);
@@ -2336,7 +2379,7 @@ fn encode_plain_direct_cols(
                         }
                     }
                 }
-                compress_page_buf(page_buf, compression, &mut snappy)?
+                compress_page_buf(page_buf, compression, scratch)?
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -2371,7 +2414,7 @@ fn encode_plain_direct_cols(
                         }
                     }
                 }
-                compress_page_buf(page_buf, compression, &mut snappy)?
+                compress_page_buf(page_buf, compression, scratch)?
             }
         }
         _ => return Ok(None),
@@ -2598,11 +2641,23 @@ impl DirectUtf8Dict {
 /// def levels, no statistics). Returns `Ok(None)` when the column is empty,
 /// ineligible, or exceeds the dictionary entry/byte caps so the caller falls
 /// back to [`ArrowColumnWriter`].
+#[cfg(test)]
 fn encode_utf8_dict_direct(
     batches: &[RecordBatch],
     col_idx: usize,
     descr: &ColumnDescPtr,
     props: &WriterProperties,
+) -> WriteResult<Option<EncodedChunk>> {
+    let mut scratch = SnappyScratch::default();
+    encode_utf8_dict_direct_with_scratch(batches, col_idx, descr, props, &mut scratch)
+}
+
+fn encode_utf8_dict_direct_with_scratch(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+    scratch: &mut SnappyScratch,
 ) -> WriteResult<Option<EncodedChunk>> {
     if batches.is_empty() {
         return Ok(None);
@@ -2679,6 +2734,7 @@ fn encode_utf8_dict_direct(
         total_rows,
         descr,
         props,
+        scratch,
     )
     .map(Some)
 }
@@ -2937,12 +2993,25 @@ where
 /// single DataPage v1 (`RLE_DICTIONARY`, `RLE` def levels, no statistics).
 /// Returns `Ok(None)` when the column is empty, ineligible, or exceeds the
 /// dictionary entry/byte caps so the caller falls back to [`ArrowColumnWriter`].
+#[cfg(test)]
 fn encode_prim_dict_direct(
     batches: &[RecordBatch],
     col_idx: usize,
     field: &Field,
     descr: &ColumnDescPtr,
     props: &WriterProperties,
+) -> WriteResult<Option<EncodedChunk>> {
+    let mut scratch = SnappyScratch::default();
+    encode_prim_dict_direct_with_scratch(batches, col_idx, field, descr, props, &mut scratch)
+}
+
+fn encode_prim_dict_direct_with_scratch(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+    scratch: &mut SnappyScratch,
 ) -> WriteResult<Option<EncodedChunk>> {
     if batches.is_empty() {
         return Ok(None);
@@ -3023,6 +3092,7 @@ fn encode_prim_dict_direct(
         total_rows,
         descr,
         props,
+        scratch,
     )
     .map(Some)
 }
@@ -3064,19 +3134,25 @@ fn encode_columns(
     active.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let active_work: Vec<(usize, ArrowColumnWriter)> =
         active.into_iter().map(|(_, i, w)| (i, w)).collect();
-    let encode = |(i, mut writer): (usize, ArrowColumnWriter)| {
+    let encode = |scratch: &mut SnappyScratch, (i, mut writer): (usize, ArrowColumnWriter)| {
         let descr = parquet_schema.column(i);
         let field = schema.field(i);
         if can_encode_utf8_dict_direct(field, &descr, props) {
-            if let Some(chunk) = encode_utf8_dict_direct(batches, i, &descr, props)? {
+            if let Some(chunk) =
+                encode_utf8_dict_direct_with_scratch(batches, i, &descr, props, scratch)?
+            {
                 return Ok((i, chunk));
             }
         } else if can_encode_prim_dict_direct(field, &descr, props) {
-            if let Some(chunk) = encode_prim_dict_direct(batches, i, field, &descr, props)? {
+            if let Some(chunk) =
+                encode_prim_dict_direct_with_scratch(batches, i, field, &descr, props, scratch)?
+            {
                 return Ok((i, chunk));
             }
         } else if can_encode_plain_direct(field, &descr, props) {
-            if let Some(chunk) = encode_plain_direct_batches(batches, i, field, &descr, props)? {
+            if let Some(chunk) =
+                encode_plain_direct_batches_with_scratch(batches, i, field, &descr, props, scratch)?
+            {
                 return Ok((i, chunk));
             }
         }
@@ -3094,14 +3170,18 @@ fn encode_columns(
                 active_work
                     .into_par_iter()
                     .with_max_len(1)
-                    .map(encode)
+                    .map_init(SnappyScratch::default, encode)
                     .collect(),
                 Ok(Vec::new()),
             )
         } else if active_work.is_empty() {
             (
                 Ok(Vec::new()),
-                nulls.into_par_iter().with_min_len(16).map(encode).collect(),
+                nulls
+                    .into_par_iter()
+                    .with_min_len(16)
+                    .map_init(SnappyScratch::default, encode)
+                    .collect(),
             )
         } else {
             rayon::join(
@@ -3109,10 +3189,16 @@ fn encode_columns(
                     active_work
                         .into_par_iter()
                         .with_max_len(1)
-                        .map(encode)
+                        .map_init(SnappyScratch::default, encode)
                         .collect()
                 },
-                || nulls.into_par_iter().with_min_len(16).map(encode).collect(),
+                || {
+                    nulls
+                        .into_par_iter()
+                        .with_min_len(16)
+                        .map_init(SnappyScratch::default, encode)
+                        .collect()
+                },
             )
         }
     });
