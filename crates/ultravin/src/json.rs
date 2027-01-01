@@ -2779,7 +2779,9 @@ pub(crate) unsafe fn copy_large_json_bytes(src: *const u8, dst: *mut u8, len: us
         return;
     }
     let body = len - 64;
-    let mut off = 0usize;
+    let mut s = src;
+    let mut d = dst;
+    let d_end = dst.add(body);
     if len >= 80 {
         let misalign = (dst as usize) & 15;
         if misalign != 0 {
@@ -2792,14 +2794,17 @@ pub(crate) unsafe fn copy_large_json_bytes(src: *const u8, dst: *mut u8, len: us
             {
                 std::ptr::copy_nonoverlapping(src, dst, 16);
             }
-            off = 16 - misalign;
+            let skip = 16 - misalign;
+            s = src.add(skip);
+            d = dst.add(skip);
         }
     }
-    while off < body {
-        copy_64_bytes(src.add(off), dst.add(off));
-        off += 64;
+    while d < d_end {
+        copy_64_bytes(s, d);
+        s = s.add(64);
+        d = d.add(64);
     }
-    copy_64_bytes(src.add(body), dst.add(body));
+    copy_64_bytes(src.add(body), d_end);
 }
 
 /// Issue a non-faulting L1 read prefetch hint for `ptr`.
