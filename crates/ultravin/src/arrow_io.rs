@@ -1386,15 +1386,54 @@ impl Repeats {
         now_micros: i64,
         dictionary: bool,
     ) -> Result<Decoded, ArrowError> {
+        const PICK_PAR_THRESHOLD: usize = 16_384;
+        const RUNS_PAR_CHUNK: usize = 32_768;
         let n = self.first.len();
-        let pick = |rows: &[u32]| {
-            let vins: Vec<&str> = rows.iter().map(|&r| vins[r as usize]).collect();
-            let years: Option<Vec<Option<i32>>> = years.map(|_| {
-                rows.iter()
-                    .map(|&r| crate::year_at(years, r as usize))
-                    .collect()
-            });
-            (vins, years)
+        let pick = |rows: &[u32]| -> (Vec<&str>, Option<Vec<Option<i32>>>) {
+            if rows.len() >= PICK_PAR_THRESHOLD {
+                use rayon::prelude::*;
+                let mut out_vins: Vec<&str> = vec![""; rows.len()];
+                let out_years = if let Some(ys) = years {
+                    let mut buf: Vec<Option<i32>> = vec![None; rows.len()];
+                    crate::install_batch_work(|| {
+                        out_vins
+                            .par_chunks_mut(PICK_PAR_THRESHOLD)
+                            .zip(buf.par_chunks_mut(PICK_PAR_THRESHOLD))
+                            .zip(rows.par_chunks(PICK_PAR_THRESHOLD))
+                            .for_each(|((dv, dy), rs)| {
+                                for ((dst_v, dst_y), &r) in
+                                    dv.iter_mut().zip(dy.iter_mut()).zip(rs.iter())
+                                {
+                                    let r = r as usize;
+                                    *dst_v = vins[r];
+                                    *dst_y = ys.get(r).copied().flatten();
+                                }
+                            });
+                    });
+                    Some(buf)
+                } else {
+                    crate::install_batch_work(|| {
+                        out_vins
+                            .par_chunks_mut(PICK_PAR_THRESHOLD)
+                            .zip(rows.par_chunks(PICK_PAR_THRESHOLD))
+                            .for_each(|(dv, rs)| {
+                                for (dst_v, &r) in dv.iter_mut().zip(rs.iter()) {
+                                    *dst_v = vins[r as usize];
+                                }
+                            });
+                    });
+                    None
+                };
+                (out_vins, out_years)
+            } else {
+                let out_vins: Vec<&str> = rows.iter().map(|&r| vins[r as usize]).collect();
+                let out_years = years.map(|ys| {
+                    rows.iter()
+                        .map(|&r| ys.get(r as usize).copied().flatten())
+                        .collect()
+                });
+                (out_vins, out_years)
+            }
         };
         let (first_vins, first_years) = pick(&self.firsts);
         let ((mut model_year, columns), clean) = decode_rows(
@@ -1404,12 +1443,16 @@ impl Repeats {
             now_micros,
             false,
         )?;
-        let rest: Vec<u32> = (0..n as u32)
-            .filter(|&row| {
-                let first = self.first[row as usize];
-                first != row && !clean[self.slot[first as usize] as usize]
-            })
-            .collect();
+        let rest: Vec<u32> = if clean.iter().any(|&c| !c) {
+            (0..n as u32)
+                .filter(|&row| {
+                    let first = self.first[row as usize];
+                    first != row && !clean[self.slot[first as usize] as usize]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut rest_columns: Option<Vec<ArrayRef>> = None;
         if !rest.is_empty() {
             let (rest_vins, rest_years) = pick(&rest);
@@ -1427,34 +1470,13 @@ impl Repeats {
             .and_then(|rc| rc.first())
             .map_or(0, |c| c.len());
         let distinct = first_len + rest_len;
-        let mut out_model_year = Vec::with_capacity(n);
-        let mut runs: Vec<(u32, u32)> = Vec::with_capacity(distinct.min(n));
-        let mut cur = u32::MAX;
-        let mut run_len = 0u32;
-        for row in 0..n {
-            let mut s = self.slot[row];
-            if s == u32::MAX {
-                let first = self.first[row];
-                s = self.slot[first as usize];
-            }
-            assert!(
-                (s as usize) < distinct,
-                "run index {s} out of bounds for {distinct} distinct rows"
-            );
-            out_model_year.push(model_year[s as usize]);
-            if s == cur {
-                run_len += 1;
-            } else {
-                if run_len != 0 {
-                    runs.push((cur, run_len));
-                }
-                cur = s;
-                run_len = 1;
-            }
-        }
-        if run_len != 0 {
-            runs.push((cur, run_len));
-        }
+        let (out_model_year, runs) = build_model_year_and_runs_chunked(
+            &self.slot,
+            &self.first,
+            &model_year,
+            distinct,
+            RUNS_PAR_CHUNK,
+        );
         Ok((
             out_model_year,
             Runs {
@@ -1465,6 +1487,99 @@ impl Repeats {
             .gather_pair(&columns, rest_columns.as_deref(), dictionary),
         ))
     }
+}
+
+fn build_runs_chunk(
+    slot: &[u32],
+    slot_chunk: &[u32],
+    first_chunk: &[u32],
+    model_year: &[Option<i32>],
+    distinct: usize,
+    out_year: &mut [Option<i32>],
+) -> Vec<(u32, u32)> {
+    assert_eq!(slot_chunk.len(), first_chunk.len());
+    assert_eq!(slot_chunk.len(), out_year.len());
+    let mut local_runs: Vec<(u32, u32)> = Vec::new();
+    let mut cur = u32::MAX;
+    let mut cur_year: Option<i32> = None;
+    let mut run_len = 0u32;
+    for i in 0..slot_chunk.len() {
+        let mut s = slot_chunk[i];
+        if s == u32::MAX {
+            s = slot[first_chunk[i] as usize];
+        }
+        if run_len != 0 && s == cur {
+            run_len += 1;
+        } else {
+            assert!(
+                (s as usize) < distinct,
+                "run index {s} out of bounds for {distinct} distinct rows"
+            );
+            if run_len != 0 {
+                local_runs.push((cur, run_len));
+            }
+            cur = s;
+            cur_year = model_year[s as usize];
+            run_len = 1;
+        }
+        out_year[i] = cur_year;
+    }
+    if run_len != 0 {
+        local_runs.push((cur, run_len));
+    }
+    local_runs
+}
+
+fn build_model_year_and_runs_chunked(
+    slot: &[u32],
+    first: &[u32],
+    model_year: &[Option<i32>],
+    distinct: usize,
+    chunk_size: usize,
+) -> (Vec<Option<i32>>, Vec<(u32, u32)>) {
+    let n = first.len();
+    assert_eq!(slot.len(), n);
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if n < chunk_size {
+        let mut out_model_year = vec![None; n];
+        let runs = build_runs_chunk(slot, slot, first, model_year, distinct, &mut out_model_year);
+        return (out_model_year, runs);
+    }
+    use rayon::prelude::*;
+    let mut out_model_year = vec![None; n];
+    let chunks: Vec<Vec<(u32, u32)>> = crate::install_batch_work(|| {
+        out_model_year
+            .par_chunks_mut(chunk_size)
+            .zip(slot.par_chunks(chunk_size))
+            .zip(first.par_chunks(chunk_size))
+            .map(|((out_chunk, slot_chunk), first_chunk)| {
+                build_runs_chunk(
+                    slot,
+                    slot_chunk,
+                    first_chunk,
+                    model_year,
+                    distinct,
+                    out_chunk,
+                )
+            })
+            .collect()
+    });
+    let cap: usize = chunks.iter().map(Vec::len).sum();
+    let mut runs: Vec<(u32, u32)> = Vec::with_capacity(cap);
+    for chunk_runs in chunks {
+        let mut iter = chunk_runs.into_iter();
+        if let Some(first_run) = iter.next() {
+            if let Some(last) = runs.last_mut().filter(|last| last.0 == first_run.0) {
+                last.1 += first_run.1;
+            } else {
+                runs.push(first_run);
+            }
+            runs.extend(iter);
+        }
+    }
+    (out_model_year, runs)
 }
 
 /// A batch's rows as runs of rows copying one decoded row: neighbours in
@@ -1521,10 +1636,19 @@ impl Runs {
         let mut const_f64_owners: [(u64, usize); 16] = [(0, 0); 16];
         let mut const_f64_len = 0usize;
         let mut const_followers: Vec<(usize, usize)> = Vec::new();
+        struct PendingCol<'a> {
+            ci: usize,
+            has_nulls: bool,
+            utf8_bytes: u64,
+            known_const_str: Option<&'a str>,
+            known_const_bits: Option<u64>,
+        }
         let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
-        let mut active: Vec<(usize, Space, Option<&str>)> = Vec::with_capacity(columns.len());
+        let mut pending: Vec<PendingCol<'_>> = Vec::with_capacity(columns.len());
+        let mut need_utf8_count = 0usize;
         for (ci, column) in columns.iter().enumerate() {
             let rest = rest_columns.map(|rc| &rc[ci]);
+            let total_nulls = column.null_count() + rest.map_or(0, |b| b.null_count());
             if column.null_count() == column.len() && rest.is_none_or(|b| b.null_count() == b.len())
             {
                 let templates = null_templates.get_or_insert_with(|| NullTemplates::new(self.rows));
@@ -1537,6 +1661,7 @@ impl Runs {
                 continue;
             }
             let mut known_const_str = None;
+            let mut known_const_bits = None;
             if !dictionary {
                 match column.data_type() {
                     DataType::Utf8 => {
@@ -1582,6 +1707,7 @@ impl Runs {
                                 const_i64_owners[const_i64_len] = (bits, ci);
                                 const_i64_len += 1;
                             }
+                            known_const_bits = Some(bits);
                         }
                     }
                     DataType::Float64 => {
@@ -1606,27 +1732,87 @@ impl Runs {
                                 const_f64_owners[const_f64_len] = (bits, ci);
                                 const_f64_len += 1;
                             }
+                            known_const_bits = Some(bits);
                         }
                     }
                     _ => {}
                 }
             }
-            active.push((
+            let utf8_bytes = if let Some(val) = known_const_str {
+                val.len()
+                    .checked_mul(self.rows)
+                    .expect("a decoded text column holds over 2 GiB in one batch")
+                    as u64
+            } else {
+                if !dictionary && column.data_type() == &DataType::Utf8 {
+                    need_utf8_count += 1;
+                }
+                0
+            };
+            pending.push(PendingCol {
                 ci,
-                self.space(column, rest, first_len, &counts, dictionary),
+                has_nulls: total_nulls > 0,
+                utf8_bytes,
                 known_const_str,
+                known_const_bits,
+            });
+        }
+        if need_utf8_count > 1 {
+            crate::install_batch_work(|| {
+                pending.par_iter_mut().for_each(|p| {
+                    if !dictionary
+                        && columns[p.ci].data_type() == &DataType::Utf8
+                        && p.known_const_str.is_none()
+                    {
+                        let mut bytes = utf8_count_bytes(
+                            columns[p.ci].as_string::<i32>(),
+                            &counts[..first_len],
+                        );
+                        if let Some(rc) = rest_columns {
+                            bytes +=
+                                utf8_count_bytes(rc[p.ci].as_string::<i32>(), &counts[first_len..]);
+                        }
+                        p.utf8_bytes = bytes;
+                    }
+                });
+            });
+        } else if need_utf8_count == 1 {
+            for p in &mut pending {
+                if !dictionary
+                    && columns[p.ci].data_type() == &DataType::Utf8
+                    && p.known_const_str.is_none()
+                {
+                    let mut bytes =
+                        utf8_count_bytes(columns[p.ci].as_string::<i32>(), &counts[..first_len]);
+                    if let Some(rc) = rest_columns {
+                        bytes +=
+                            utf8_count_bytes(rc[p.ci].as_string::<i32>(), &counts[first_len..]);
+                    }
+                    p.utf8_bytes = bytes;
+                    break;
+                }
+            }
+        }
+        type ActiveCol<'a> = (usize, Space, Option<&'a str>, Option<u64>);
+        let mut active: Vec<ActiveCol<'_>> = Vec::with_capacity(pending.len());
+        for p in pending {
+            active.push((
+                p.ci,
+                self.space(&columns[p.ci], p.has_nulls, p.utf8_bytes, dictionary),
+                p.known_const_str,
+                p.known_const_bits,
             ));
         }
         if !active.is_empty() {
             // Sort descending by work bytes and snake-stripe into contiguous
             // buckets so Rayon's binary split balances heavy string columns
             // evenly across workers instead of packing them into the left half.
-            active.sort_unstable_by_key(|(_, space, _)| std::cmp::Reverse(space.work_bytes()));
+            active.sort_unstable_by_key(|(_, space, _, _)| std::cmp::Reverse(space.work_bytes()));
             let buckets = crate::install_batch_work(rayon::current_num_threads)
                 .clamp(1, 16)
                 .min(active.len());
             if buckets > 1 {
-                let mut striped: Vec<Vec<(usize, Space, Option<&str>)>> = (0..buckets)
+                let mut striped: Vec<Vec<ActiveCol<'_>>> = (0..buckets)
                     .map(|_| Vec::with_capacity(active.len().div_ceil(buckets)))
                     .collect();
                 for (rank, item) in active.into_iter().enumerate() {
@@ -1644,9 +1830,12 @@ impl Runs {
             let filled: Vec<(usize, ArrayRef)> = crate::install_batch_work(|| {
                 active
                     .into_par_iter()
-                    .map(|(ci, space, known_const_str)| {
+                    .map(|(ci, space, known_const_str, known_const_bits)| {
                         let rest = rest_columns.map(|rc| &rc[ci]);
-                        (ci, self.fill(&columns[ci], rest, space, known_const_str))
+                        (
+                            ci,
+                            self.fill(&columns[ci], rest, space, known_const_str, known_const_bits),
+                        )
                     })
                     .collect()
             });
@@ -1666,35 +1855,17 @@ impl Runs {
     fn space(
         &self,
         column: &ArrayRef,
-        rest: Option<&ArrayRef>,
-        first_len: usize,
-        counts: &[u32],
+        has_nulls: bool,
+        utf8_bytes: u64,
         dictionary: bool,
     ) -> Space {
-        let has_nulls = column.null_count() + rest.map_or(0, |b| b.null_count()) > 0;
         let nulls = has_nulls.then(|| vec![0u8; self.rows.div_ceil(8)]);
         let values = match column.data_type() {
             DataType::Utf8 if dictionary => Values::Dict(Vec::with_capacity(self.rows)),
             DataType::Utf8 => {
-                let mut bytes: u64 = column
-                    .as_string::<i32>()
-                    .value_offsets()
-                    .windows(2)
-                    .zip(&counts[..first_len])
-                    .map(|(w, &c)| u64::from((w[1] - w[0]) as u32) * u64::from(c))
-                    .sum();
-                if let Some(b) = rest {
-                    bytes += b
-                        .as_string::<i32>()
-                        .value_offsets()
-                        .windows(2)
-                        .zip(&counts[first_len..])
-                        .map(|(w, &c)| u64::from((w[1] - w[0]) as u32) * u64::from(c))
-                        .sum::<u64>();
-                }
                 // As a `StringBuilder` would, refuse what `i32` offsets cannot hold.
                 let bytes = usize::try_from(
-                    i32::try_from(bytes)
+                    i32::try_from(utf8_bytes)
                         .expect("a decoded text column holds over 2 GiB in one batch"),
                 )
                 .expect("non-negative i32 fits in usize");
@@ -1713,82 +1884,78 @@ impl Runs {
         rest: Option<&ArrayRef>,
         space: Space,
         known_const_str: Option<&str>,
+        known_const_bits: Option<u64>,
     ) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
         let first_len = column.len();
         assert_eq!(first_len + rest.map_or(0, |b| b.len()), self.distinct);
         match space.values {
-            Values::Str(values, ends) => {
-                return Arc::new(self.strings(
-                    column.as_string::<i32>(),
-                    rest.map(|b| b.as_string::<i32>()),
-                    values,
-                    ends,
-                    space.nulls,
-                    known_const_str,
-                ));
-            }
-            Values::Dict(keys) => {
-                return Arc::new(self.dict_strings(
-                    column.as_string::<i32>(),
-                    rest.map(|b| b.as_string::<i32>()),
-                    keys,
-                    space.nulls,
-                ));
-            }
-            _ => {}
-        }
-        let nulls = space.nulls.map(|mut bits| {
-            let nulls_a = column.nulls();
-            let nulls_b = rest.and_then(|b| b.nulls());
-            assert!(bits.len() >= self.rows.div_ceil(8));
-            let bits_ptr = bits.as_mut_ptr();
-            let mut bit = 0usize;
-            let mut valid_count = 0usize;
-            for &(s, n) in &self.runs {
-                let s = s as usize;
-                let count = n as usize;
-                let is_valid = if s < first_len {
-                    nulls_a.is_none_or(|m| m.is_valid(s))
-                } else {
-                    nulls_b.is_none_or(|m| m.is_valid(s - first_len))
+            Values::Str(values, ends) => Arc::new(self.strings(
+                column.as_string::<i32>(),
+                rest.map(|b| b.as_string::<i32>()),
+                values,
+                ends,
+                space.nulls,
+                known_const_str,
+            )),
+            Values::Dict(keys) => Arc::new(self.dict_strings(
+                column.as_string::<i32>(),
+                rest.map(|b| b.as_string::<i32>()),
+                keys,
+                space.nulls,
+            )),
+            Values::Int(values) => {
+                let a = column.as_primitive::<Int64Type>();
+                let b = rest.map(|r| r.as_primitive::<Int64Type>());
+                // SAFETY: `i64` and `u64` share size, alignment, and full bit validity.
+                let src_a = unsafe {
+                    std::slice::from_raw_parts(a.values().as_ptr().cast::<u64>(), a.len())
                 };
-                if is_valid {
-                    // SAFETY: `bits` has at least `self.rows.div_ceil(8)` bytes
-                    // and `bit + count <= self.rows`.
-                    unsafe { set_bits_unchecked(bits_ptr, bit, count) };
-                    valid_count += count;
-                }
-                bit += count;
+                let rest_u64 = b.map(|r| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(r.values().as_ptr().cast::<u64>(), r.len())
+                    };
+                    (s, r.nulls())
+                });
+                let (buf, nulls) = self.primitives_u64(
+                    src_a,
+                    a.nulls(),
+                    rest_u64,
+                    values,
+                    space.nulls,
+                    known_const_bits,
+                );
+                Arc::new(arrow_array::Int64Array::new(
+                    arrow_buffer::ScalarBuffer::<i64>::new(buf, 0, self.rows),
+                    nulls,
+                ))
             }
-            debug_assert_eq!(bit, self.rows);
-            // SAFETY: every valid bit written above is counted in `valid_count`,
-            // and `bits` started zeroed.
-            unsafe {
-                arrow_buffer::NullBuffer::new_unchecked(
-                    arrow_buffer::BooleanBuffer::new(
-                        arrow_buffer::Buffer::from_vec(bits),
-                        0,
-                        self.rows,
-                    ),
-                    self.rows - valid_count,
-                )
+            Values::Float(values) => {
+                let a = column.as_primitive::<Float64Type>();
+                let b = rest.map(|r| r.as_primitive::<Float64Type>());
+                // SAFETY: `f64` and `u64` share size and alignment; every bit pattern is valid in `u64`.
+                let src_a = unsafe {
+                    std::slice::from_raw_parts(a.values().as_ptr().cast::<u64>(), a.len())
+                };
+                let rest_u64 = b.map(|r| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(r.values().as_ptr().cast::<u64>(), r.len())
+                    };
+                    (s, r.nulls())
+                });
+                let (buf, nulls) = self.primitives_u64(
+                    src_a,
+                    a.nulls(),
+                    rest_u64,
+                    values,
+                    space.nulls,
+                    known_const_bits,
+                );
+                Arc::new(arrow_array::Float64Array::new(
+                    arrow_buffer::ScalarBuffer::<f64>::new(buf, 0, self.rows),
+                    nulls,
+                ))
             }
-        });
-        match space.values {
-            Values::Str(..) | Values::Dict(..) => unreachable!("handled above"),
-            Values::Int(values) => Arc::new(self.primitives(
-                column.as_primitive::<Int64Type>(),
-                rest.map(|b| b.as_primitive::<Int64Type>()),
-                values,
-                nulls,
-            )),
-            Values::Float(values) => Arc::new(self.primitives(
-                column.as_primitive::<Float64Type>(),
-                rest.map(|b| b.as_primitive::<Float64Type>()),
-                values,
-                nulls,
-            )),
         }
     }
 
@@ -1913,77 +2080,106 @@ impl Runs {
     }
 
     #[inline(never)]
-    fn primitives<T: arrow_array::ArrowPrimitiveType>(
+    fn primitives_u64(
         &self,
-        column: &arrow_array::PrimitiveArray<T>,
-        rest: Option<&arrow_array::PrimitiveArray<T>>,
-        mut values: Vec<T::Native>,
-        nulls: Option<arrow_buffer::NullBuffer>,
-    ) -> arrow_array::PrimitiveArray<T>
-    where
-        T::Native: PartialEq,
-    {
-        let first_len = column.len();
-        assert_eq!(first_len + rest.map_or(0, |b| b.len()), self.distinct);
+        src_a: &[u64],
+        nulls_a: Option<&arrow_buffer::NullBuffer>,
+        rest: Option<(&[u64], Option<&arrow_buffer::NullBuffer>)>,
+        mut values: Vec<u64>,
+        dst_nulls: Option<Vec<u8>>,
+        known_const_bits: Option<u64>,
+    ) -> (arrow_buffer::Buffer, Option<arrow_buffer::NullBuffer>) {
+        let first_len = src_a.len();
+        let rest_len = rest.map_or(0, |(b, _)| b.len());
+        assert_eq!(first_len + rest_len, self.distinct);
         assert!(values.capacity() >= self.rows);
-        let source = column.values();
-        if nulls.is_none() && !source.is_empty() {
-            let first = source[0];
-            if source[1..].iter().all(|&v| v == first)
-                && rest.is_none_or(|b| b.values().iter().all(|&v| v == first))
-            {
-                values.resize(self.rows, first);
-                return arrow_array::PrimitiveArray::new(values.into(), None);
-            }
+        if let Some(bits) = known_const_bits {
+            debug_assert!(dst_nulls.is_none());
+            values.resize(self.rows, bits);
+            return (arrow_buffer::Buffer::from_vec(values), None);
         }
-        // SAFETY: every `s < self.distinct == first_len + rest.len()`,
-        // `values.capacity() >= self.rows`, and the sum of run lengths equals `self.rows`.
-        unsafe {
-            let base = values.as_mut_ptr();
-            let mut pos = 0usize;
-            if let Some(b) = rest {
-                let src_b = b.values();
-                for &(s, n) in &self.runs {
-                    let s = s as usize;
-                    let count = n as usize;
-                    let val = if s < first_len {
-                        *source.get_unchecked(s)
-                    } else {
-                        *src_b.get_unchecked(s - first_len)
-                    };
-                    if count == 1 {
-                        *base.add(pos) = val;
-                    } else if count <= 4 {
-                        let dst = base.add(pos);
-                        for i in 0..count {
-                            *dst.add(i) = val;
-                        }
-                    } else {
-                        std::slice::from_raw_parts_mut(base.add(pos), count).fill(val);
-                    }
-                    pos += count;
+        let (src_b, nulls_b) = rest.unwrap_or((src_a, nulls_a));
+        let has_rest = rest.is_some();
+        // SAFETY: `Runs::space` reserved `self.rows` slots in `values` and
+        // `self.rows.div_ceil(8)` bytes in `dst_nulls`. Every `s < self.distinct`,
+        // and run lengths sum to `self.rows`.
+        let nulls = unsafe {
+            match (dst_nulls, has_rest) {
+                (Some(mut bits), false) => {
+                    assert!(bits.len() >= self.rows.div_ceil(8));
+                    let valid_count = fill_u64_runs::<true, false>(
+                        &self.runs,
+                        first_len,
+                        src_a,
+                        nulls_a,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        &mut values,
+                        &mut bits,
+                    );
+                    Some(arrow_buffer::NullBuffer::new_unchecked(
+                        arrow_buffer::BooleanBuffer::new(
+                            arrow_buffer::Buffer::from_vec(bits),
+                            0,
+                            self.rows,
+                        ),
+                        self.rows - valid_count,
+                    ))
                 }
-            } else {
-                for &(s, n) in &self.runs {
-                    let count = n as usize;
-                    let val = *source.get_unchecked(s as usize);
-                    if count == 1 {
-                        *base.add(pos) = val;
-                    } else if count <= 4 {
-                        let dst = base.add(pos);
-                        for i in 0..count {
-                            *dst.add(i) = val;
-                        }
-                    } else {
-                        std::slice::from_raw_parts_mut(base.add(pos), count).fill(val);
-                    }
-                    pos += count;
+                (Some(mut bits), true) => {
+                    assert!(bits.len() >= self.rows.div_ceil(8));
+                    let valid_count = fill_u64_runs::<true, true>(
+                        &self.runs,
+                        first_len,
+                        src_a,
+                        nulls_a,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        &mut values,
+                        &mut bits,
+                    );
+                    Some(arrow_buffer::NullBuffer::new_unchecked(
+                        arrow_buffer::BooleanBuffer::new(
+                            arrow_buffer::Buffer::from_vec(bits),
+                            0,
+                            self.rows,
+                        ),
+                        self.rows - valid_count,
+                    ))
+                }
+                (None, false) => {
+                    fill_u64_runs::<false, false>(
+                        &self.runs,
+                        first_len,
+                        src_a,
+                        nulls_a,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        &mut values,
+                        &mut [],
+                    );
+                    None
+                }
+                (None, true) => {
+                    fill_u64_runs::<false, true>(
+                        &self.runs,
+                        first_len,
+                        src_a,
+                        nulls_a,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        &mut values,
+                        &mut [],
+                    );
+                    None
                 }
             }
-            debug_assert_eq!(pos, self.rows);
-            values.set_len(pos);
-        }
-        arrow_array::PrimitiveArray::new(values.into(), nulls)
+        };
+        (arrow_buffer::Buffer::from_vec(values), nulls)
     }
 
     #[inline(never)]
@@ -2132,6 +2328,154 @@ impl Runs {
             )
         }
     }
+}
+
+fn utf8_count_bytes(column: &arrow_array::StringArray, counts: &[u32]) -> u64 {
+    let offs = column.value_offsets();
+    let len = counts.len();
+    assert!(offs.len() > len);
+    let mut bytes = 0u64;
+    for i in 0..len {
+        bytes += u64::from((offs[i + 1] - offs[i]) as u32) * u64::from(counts[i]);
+    }
+    bytes
+}
+
+/// Write `count` copies of `val` into `dst`.
+///
+/// # Safety
+/// `count > 0` and `dst` must be writable for at least `count` `u64` elements.
+#[inline(always)]
+unsafe fn fill_run_u64(mut dst: *mut u64, val: u64, count: usize) {
+    debug_assert!(count > 0);
+    if count <= 4 {
+        *dst = val;
+        if count >= 2 {
+            *dst.add(1) = val;
+        }
+        if count >= 3 {
+            *dst.add(2) = val;
+        }
+        if count == 4 {
+            *dst.add(3) = val;
+        }
+    } else if count <= 8 {
+        *dst = val;
+        *dst.add(1) = val;
+        *dst.add(2) = val;
+        *dst.add(3) = val;
+        let tail = dst.add(count - 4);
+        *tail = val;
+        *tail.add(1) = val;
+        *tail.add(2) = val;
+        *tail.add(3) = val;
+    } else {
+        let end = dst.add(count);
+        let unroll_end = dst.add(count & !3);
+        while dst < unroll_end {
+            *dst = val;
+            *dst.add(1) = val;
+            *dst.add(2) = val;
+            *dst.add(3) = val;
+            dst = dst.add(4);
+        }
+        while dst < end {
+            *dst = val;
+            dst = dst.add(1);
+        }
+    }
+}
+
+/// Fill 64-bit primitive run values and optional validity bits from one slice
+/// (or two slices when `HAS_REST` is true) in a single pass.
+///
+/// # Safety
+/// `values.capacity() >= rows`, `bits.len() >= rows.div_ceil(8)` when
+/// `HAS_NULLS`, `src_a.len() >= first_len`, `src_b.len() >= rest_len` when
+/// `HAS_REST`, and every `s < first_len + rest_len` with run lengths summing
+/// to `rows`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn fill_u64_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
+    runs: &[(u32, u32)],
+    first_len: usize,
+    src_a: &[u64],
+    nulls_a: Option<&arrow_buffer::NullBuffer>,
+    src_b: &[u64],
+    nulls_b: Option<&arrow_buffer::NullBuffer>,
+    rows: usize,
+    values: &mut Vec<u64>,
+    bits: &mut [u8],
+) -> usize {
+    let v_base = values.as_mut_ptr();
+    let mut pos = 0usize;
+    let bits_ptr = bits.as_mut_ptr();
+    let mut valid_count = 0usize;
+    let mut pending_byte = 0u8;
+    let mut pending_idx = 0usize;
+    for &(s, n) in runs {
+        let s = s as usize;
+        let count = n as usize;
+        debug_assert!(count > 0);
+        let (val, valid) = if HAS_REST && s >= first_len {
+            let rs = s - first_len;
+            let valid = if HAS_NULLS {
+                nulls_b.is_none_or(|m| m.is_valid(rs))
+            } else {
+                true
+            };
+            (*src_b.get_unchecked(rs), valid)
+        } else {
+            let valid = if HAS_NULLS {
+                nulls_a.is_none_or(|m| m.is_valid(s))
+            } else {
+                true
+            };
+            (*src_a.get_unchecked(s), valid)
+        };
+        if HAS_NULLS && valid {
+            debug_assert!(pos + count <= rows);
+            let byte_idx = pos >> 3;
+            let bit_off = pos & 7;
+            if byte_idx != pending_idx {
+                if pending_byte != 0 {
+                    debug_assert!(pending_idx < bits.len());
+                    *bits_ptr.add(pending_idx) = pending_byte;
+                }
+                pending_idx = byte_idx;
+                pending_byte = 0;
+            }
+            if bit_off + count <= 8 {
+                let mask = (((1u16 << count) - 1) as u8) << bit_off;
+                pending_byte |= mask;
+            } else {
+                let take = 8 - bit_off;
+                pending_byte |= (((1u16 << take) - 1) as u8) << bit_off;
+                debug_assert!(pending_idx < bits.len());
+                *bits_ptr.add(pending_idx) = pending_byte;
+                let rem = count - take;
+                let next_bit = pos + take;
+                let tail = rem & 7;
+                let aligned = rem - tail;
+                if aligned != 0 {
+                    set_bits_unchecked(bits_ptr, next_bit, aligned);
+                }
+                pending_idx = (next_bit + aligned) >> 3;
+                pending_byte = ((1u16 << tail) - 1) as u8;
+            }
+            valid_count += count;
+        }
+        debug_assert!(pos + count <= rows);
+        fill_run_u64(v_base.add(pos), val, count);
+        pos += count;
+    }
+    if HAS_NULLS && pending_byte != 0 {
+        debug_assert!(pending_idx < bits.len());
+        *bits_ptr.add(pending_idx) = pending_byte;
+    }
+    debug_assert_eq!(pos, rows);
+    values.set_len(pos);
+    valid_count
 }
 
 /// Fill string run values, offsets, and optional validity bits from one slice
@@ -2585,8 +2929,8 @@ enum Values {
     /// Value bytes and offsets.
     Str(Vec<u8>, Vec<i32>),
     Dict(Vec<i32>),
-    Int(Vec<i64>),
-    Float(Vec<f64>),
+    Int(Vec<u64>),
+    Float(Vec<u64>),
 }
 
 /// Encode chunk `StringArray`s directly into one deduplicated
@@ -5830,5 +6174,373 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn repeats_build_model_year_and_runs_par_matches_seq() {
+        let oracle = |slot: &[u32],
+                      first: &[u32],
+                      model_year: &[Option<i32>],
+                      distinct: usize|
+         -> (Vec<Option<i32>>, Vec<(u32, u32)>) {
+            let mut out_model_year = Vec::with_capacity(first.len());
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            let mut cur = u32::MAX;
+            let mut run_len = 0u32;
+            for row in 0..first.len() {
+                let mut s = slot[row];
+                if s == u32::MAX {
+                    s = slot[first[row] as usize];
+                }
+                assert!((s as usize) < distinct);
+                out_model_year.push(model_year[s as usize]);
+                if s == cur {
+                    run_len += 1;
+                } else {
+                    if run_len != 0 {
+                        runs.push((cur, run_len));
+                    }
+                    cur = s;
+                    run_len = 1;
+                }
+            }
+            if run_len != 0 {
+                runs.push((cur, run_len));
+            }
+            (out_model_year, runs)
+        };
+
+        let model_year: Vec<Option<i32>> = (0..64)
+            .map(|i| if i % 4 == 0 { None } else { Some(1995 + i) })
+            .collect();
+        let distinct = model_year.len();
+
+        // Empty input.
+        assert_eq!(
+            build_model_year_and_runs_chunked(&[], &[], &model_year, distinct, 8),
+            (Vec::new(), Vec::new())
+        );
+
+        // Single run spanning multiple chunks (tests merging across 3+ adjacent chunks).
+        let n_span = 100usize;
+        let first_span = vec![0u32; n_span];
+        let mut slot_span = vec![u32::MAX; n_span];
+        slot_span[0] = 7;
+        for &chunk_size in &[1usize, 7, 16, 32, 33, 100, 101] {
+            let got = build_model_year_and_runs_chunked(
+                &slot_span,
+                &first_span,
+                &model_year,
+                distinct,
+                chunk_size,
+            );
+            let want = oracle(&slot_span, &first_span, &model_year, distinct);
+            assert_eq!(got, want, "span chunk_size={chunk_size}");
+            assert_eq!(got.1, vec![(7, n_span as u32)]);
+        }
+
+        // Mixed runs straddling chunk edges, including repeat rows at chunk start
+        // pointing back to first-rows in earlier chunks.
+        let mut slot_mix = Vec::new();
+        let mut first_mix = Vec::new();
+        let mut first_of_slot = vec![u32::MAX; distinct];
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let n_mix = 257usize;
+        while first_mix.len() < n_mix {
+            let s = (next() % distinct as u64) as u32;
+            let run = ((next() % 11) + 1).min((n_mix - first_mix.len()) as u64) as usize;
+            for _ in 0..run {
+                let row = first_mix.len() as u32;
+                if first_of_slot[s as usize] == u32::MAX {
+                    first_of_slot[s as usize] = row;
+                    first_mix.push(row);
+                    slot_mix.push(s);
+                } else {
+                    first_mix.push(first_of_slot[s as usize]);
+                    slot_mix.push(u32::MAX);
+                }
+            }
+        }
+        let want_mix = oracle(&slot_mix, &first_mix, &model_year, distinct);
+        for &chunk_size in &[1usize, 8, 15, 16, 17, 64, 256, 257, 258] {
+            let got = build_model_year_and_runs_chunked(
+                &slot_mix,
+                &first_mix,
+                &model_year,
+                distinct,
+                chunk_size,
+            );
+            assert_eq!(got, want_mix, "mix chunk_size={chunk_size}");
+            assert!(
+                got.1.windows(2).all(|w| w[0].0 != w[1].0),
+                "adjacent runs not merged for chunk_size={chunk_size}"
+            );
+        }
+
+        // Production chunk boundary (RUNS_PAR_CHUNK = 32_768) with 2 full chunks + tail.
+        let n_big = 32_768 * 2 + 5;
+        let mut first_big = vec![0u32; n_big];
+        let mut slot_big = vec![u32::MAX; n_big];
+        slot_big[0] = 3;
+        first_big[32_767] = 32_767;
+        slot_big[32_767] = 5;
+        first_big[32_768] = 32_767; // repeat straddling boundary 1
+        first_big[32_769] = 32_767;
+        first_big[32_770] = 0; // repeat referencing chunk 0
+        first_big[65_535] = 0;
+        first_big[65_536] = 0; // repeat straddling boundary 2
+        let got_big =
+            build_model_year_and_runs_chunked(&slot_big, &first_big, &model_year, distinct, 32_768);
+        let want_big = oracle(&slot_big, &first_big, &model_year, distinct);
+        assert_eq!(got_big, want_big, "big production chunk boundary");
+        assert!(got_big.1.windows(2).all(|w| w[0].0 != w[1].0));
+
+        // End-to-end Repeats::decode exercising parallel pick (>= 16_384) and rest early-out.
+        if loaded() {
+            let db = Db::try_embedded().expect("embedded db");
+            let metas = resolve_columns(db, &[ColumnSpec::Id(MAKE)]).expect("make");
+            let mut vins = vec![HONDA; 16_385];
+            let years: Vec<Option<i32>> = (0..vins.len())
+                .map(|i| Some(2000 + (i % 5) as i32))
+                .collect();
+            let (my, cols) = Repeats::group_par(&vins, Some(&years))
+                .decode(&vins, Some(&years), &metas, NOW, false)
+                .expect("decode all clean");
+            assert_eq!(my.len(), vins.len());
+            assert_eq!(cols[0].len(), vins.len());
+            vins[16_384] = "INVALID";
+            let (my2, cols2) = Repeats::group_par(&vins, None)
+                .decode(&vins, None, &metas, NOW, false)
+                .expect("decode with rest");
+            assert_eq!(my2.len(), vins.len());
+            assert_eq!(cols2[0].len(), vins.len());
+            assert_eq!(my2[16_384], None);
+        }
+    }
+
+    #[test]
+    fn fill_u64_runs_matches_i64_and_f64_across_bits_and_counts() {
+        let nan1 = f64::from_bits(0x7ff8_0000_0000_1234);
+        let nan2 = f64::from_bits(0x7ff8_0000_dead_beef);
+        let i64_vals: Vec<Option<i64>> = vec![
+            Some(0),
+            Some(-1),
+            Some(i64::MIN),
+            Some(i64::MAX),
+            Some(0x0123_4567_89ab_cdef),
+            None,
+        ];
+        let f64_vals: Vec<Option<f64>> = vec![
+            Some(0.0),
+            Some(-0.0),
+            Some(nan1),
+            Some(nan2),
+            Some(f64::NEG_INFINITY),
+            None,
+        ];
+        let i64_dense: Vec<i64> = vec![10, -20, i64::MIN, i64::MAX, 42, 99];
+        let f64_dense: Vec<f64> = vec![0.0, -0.0, nan1, nan2, f64::INFINITY, -3.25];
+
+        let i64_first_null: ArrayRef =
+            Arc::new(arrow_array::Int64Array::from(i64_vals[..4].to_vec()));
+        let i64_rest_null: ArrayRef =
+            Arc::new(arrow_array::Int64Array::from(i64_vals[4..].to_vec()));
+        let i64_all_null: ArrayRef = Arc::new(arrow_array::Int64Array::from(i64_vals.clone()));
+        let i64_first_dense: ArrayRef =
+            Arc::new(arrow_array::Int64Array::from(i64_dense[..4].to_vec()));
+        let i64_rest_dense: ArrayRef =
+            Arc::new(arrow_array::Int64Array::from(i64_dense[4..].to_vec()));
+        let i64_all_dense: ArrayRef = Arc::new(arrow_array::Int64Array::from(i64_dense.clone()));
+
+        let f64_first_null: ArrayRef =
+            Arc::new(arrow_array::Float64Array::from(f64_vals[..4].to_vec()));
+        let f64_rest_null: ArrayRef =
+            Arc::new(arrow_array::Float64Array::from(f64_vals[4..].to_vec()));
+        let f64_all_null: ArrayRef = Arc::new(arrow_array::Float64Array::from(f64_vals.clone()));
+        let f64_first_dense: ArrayRef =
+            Arc::new(arrow_array::Float64Array::from(f64_dense[..4].to_vec()));
+        let f64_rest_dense: ArrayRef =
+            Arc::new(arrow_array::Float64Array::from(f64_dense[4..].to_vec()));
+        let f64_all_dense: ArrayRef = Arc::new(arrow_array::Float64Array::from(f64_dense.clone()));
+
+        for start_pad in 0..8u32 {
+            for run_len in 1..=32u32 {
+                let mut runs_null = Vec::new();
+                let mut runs_dense = Vec::new();
+                let mut want_i64_null: Vec<Option<i64>> = Vec::new();
+                let mut want_f64_null: Vec<Option<f64>> = Vec::new();
+                let mut want_i64_dense: Vec<i64> = Vec::new();
+                let mut want_f64_dense: Vec<f64> = Vec::new();
+
+                if start_pad > 0 {
+                    runs_null.push((5, start_pad));
+                    runs_dense.push((5, start_pad));
+                    want_i64_null.extend(std::iter::repeat_n(None, start_pad as usize));
+                    want_f64_null.extend(std::iter::repeat_n(None, start_pad as usize));
+                    want_i64_dense.extend(std::iter::repeat_n(i64_dense[5], start_pad as usize));
+                    want_f64_dense.extend(std::iter::repeat_n(f64_dense[5], start_pad as usize));
+                }
+                for step in 0..5u32 {
+                    runs_null.push((step, run_len));
+                    runs_dense.push((step, run_len));
+                    want_i64_null.extend(std::iter::repeat_n(
+                        i64_vals[step as usize],
+                        run_len as usize,
+                    ));
+                    want_f64_null.extend(std::iter::repeat_n(
+                        f64_vals[step as usize],
+                        run_len as usize,
+                    ));
+                    want_i64_dense.extend(std::iter::repeat_n(
+                        i64_dense[step as usize],
+                        run_len as usize,
+                    ));
+                    want_f64_dense.extend(std::iter::repeat_n(
+                        f64_dense[step as usize],
+                        run_len as usize,
+                    ));
+                    let gap = (step % 3) + 1;
+                    runs_null.push((5, gap));
+                    runs_dense.push((5, gap));
+                    want_i64_null.extend(std::iter::repeat_n(None, gap as usize));
+                    want_f64_null.extend(std::iter::repeat_n(None, gap as usize));
+                    want_i64_dense.extend(std::iter::repeat_n(i64_dense[5], gap as usize));
+                    want_f64_dense.extend(std::iter::repeat_n(f64_dense[5], gap as usize));
+                }
+                // Trailing valid run across byte boundary.
+                runs_null.push((1, 1));
+                runs_null.push((2, run_len));
+                runs_dense.push((1, 1));
+                runs_dense.push((2, run_len));
+                want_i64_null.push(i64_vals[1]);
+                want_i64_null.extend(std::iter::repeat_n(i64_vals[2], run_len as usize));
+                want_f64_null.push(f64_vals[1]);
+                want_f64_null.extend(std::iter::repeat_n(f64_vals[2], run_len as usize));
+                want_i64_dense.push(i64_dense[1]);
+                want_i64_dense.extend(std::iter::repeat_n(i64_dense[2], run_len as usize));
+                want_f64_dense.push(f64_dense[1]);
+                want_f64_dense.extend(std::iter::repeat_n(f64_dense[2], run_len as usize));
+
+                let rows = want_i64_null.len();
+                let r_null = Runs {
+                    runs: runs_null,
+                    rows,
+                    distinct: 6,
+                };
+                let r_dense = Runs {
+                    runs: runs_dense,
+                    rows,
+                    distinct: 6,
+                };
+                let want_i64_arr = arrow_array::Int64Array::from(want_i64_null);
+                let want_f64_arr = arrow_array::Float64Array::from(want_f64_null);
+
+                for out in [
+                    r_null.gather(
+                        &[Arc::clone(&i64_all_null), Arc::clone(&f64_all_null)],
+                        false,
+                    ),
+                    r_null.gather_pair(
+                        &[Arc::clone(&i64_first_null), Arc::clone(&f64_first_null)],
+                        Some(&[Arc::clone(&i64_rest_null), Arc::clone(&f64_rest_null)]),
+                        false,
+                    ),
+                ] {
+                    let gi = out[0].as_primitive::<arrow_array::types::Int64Type>();
+                    let gf = out[1].as_primitive::<arrow_array::types::Float64Type>();
+                    gi.to_data().validate_full().expect("valid i64");
+                    gf.to_data().validate_full().expect("valid f64");
+                    assert_eq!(gi.null_count(), want_i64_arr.null_count());
+                    assert_eq!(gf.null_count(), want_f64_arr.null_count());
+                    assert_eq!(
+                        gi.nulls().unwrap().buffer().as_slice(),
+                        want_i64_arr.nulls().unwrap().buffer().as_slice(),
+                        "i64 nulls start_pad={start_pad} run_len={run_len}"
+                    );
+                    assert_eq!(
+                        gf.nulls().unwrap().buffer().as_slice(),
+                        want_f64_arr.nulls().unwrap().buffer().as_slice(),
+                        "f64 nulls start_pad={start_pad} run_len={run_len}"
+                    );
+                    for i in 0..rows {
+                        if want_i64_arr.is_valid(i) {
+                            assert_eq!(gi.value(i), want_i64_arr.value(i));
+                        }
+                        if want_f64_arr.is_valid(i) {
+                            assert_eq!(
+                                gf.value(i).to_bits(),
+                                want_f64_arr.value(i).to_bits(),
+                                "f64 bits mismatch at row={i} start_pad={start_pad} run_len={run_len}"
+                            );
+                        }
+                    }
+                }
+
+                for out in [
+                    r_dense.gather(
+                        &[Arc::clone(&i64_all_dense), Arc::clone(&f64_all_dense)],
+                        false,
+                    ),
+                    r_dense.gather_pair(
+                        &[Arc::clone(&i64_first_dense), Arc::clone(&f64_first_dense)],
+                        Some(&[Arc::clone(&i64_rest_dense), Arc::clone(&f64_rest_dense)]),
+                        false,
+                    ),
+                ] {
+                    let gi = out[0].as_primitive::<arrow_array::types::Int64Type>();
+                    let gf = out[1].as_primitive::<arrow_array::types::Float64Type>();
+                    assert!(gi.nulls().is_none());
+                    assert!(gf.nulls().is_none());
+                    assert_eq!(gi.values().as_ref(), want_i64_dense.as_slice());
+                    for (i, &want) in want_f64_dense.iter().enumerate() {
+                        assert_eq!(
+                            gf.value(i).to_bits(),
+                            want.to_bits(),
+                            "dense f64 bits mismatch at row={i} start_pad={start_pad} run_len={run_len}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Constant bit-exact fast path: -0.0 stays -0.0, [-0.0, +0.0] is NOT collapsed,
+        // and identical NaN payload bits are preserved.
+        let const_runner = Runs {
+            runs: vec![(0, 3), (1, 2)],
+            rows: 5,
+            distinct: 2,
+        };
+        let out_const = const_runner.gather(
+            &[
+                Arc::new(arrow_array::Float64Array::from(vec![-0.0_f64, -0.0_f64])),
+                Arc::new(arrow_array::Float64Array::from(vec![-0.0_f64, 0.0_f64])),
+                Arc::new(arrow_array::Float64Array::from(vec![nan1, nan1])),
+            ],
+            false,
+        );
+        let c0 = out_const[0].as_primitive::<arrow_array::types::Float64Type>();
+        let c1 = out_const[1].as_primitive::<arrow_array::types::Float64Type>();
+        let c2 = out_const[2].as_primitive::<arrow_array::types::Float64Type>();
+        assert!(c0
+            .values()
+            .iter()
+            .all(|v| v.to_bits() == (-0.0_f64).to_bits()));
+        assert_eq!(
+            c1.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            vec![
+                (-0.0_f64).to_bits(),
+                (-0.0_f64).to_bits(),
+                (-0.0_f64).to_bits(),
+                0.0_f64.to_bits(),
+                0.0_f64.to_bits(),
+            ]
+        );
+        assert!(c2.values().iter().all(|v| v.to_bits() == nan1.to_bits()));
     }
 }
