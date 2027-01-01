@@ -2944,7 +2944,7 @@ struct Utf8DictCold {
     /// Direct-mapped pointer cache `(src_ptr, (len << 16) | (entry_idx + 1))`
     /// for immutable strings (Db arena / `'static` defaults), skipping byte
     /// hashing and comparison on repeats. Allocated lazily with `slots`.
-    ptr_cache: Vec<(usize, u32)>,
+    ptr_cache: Option<Box<[(usize, u32); 64]>>,
     non_null_hint: u32,
     max_dict_bytes: u32,
 }
@@ -2971,7 +2971,7 @@ impl DirectUtf8Dict {
                 dict_buf: Vec::new(),
                 entries: Vec::new(),
                 slots: Vec::new(),
-                ptr_cache: Vec::new(),
+                ptr_cache: None,
                 non_null_hint: non_null_hint.min(u32::MAX as usize) as u32,
                 max_dict_bytes: max_dict_bytes.min(u32::MAX as usize) as u32,
             }),
@@ -3023,19 +3023,21 @@ impl DirectUtf8Dict {
         }
         // Direct-mapped pointer cache for immutable strings (Db arena / `'static`)
         // before loading cold `dict_buf` bytes on low-locality rows.
-        if immutable && !self.cold.ptr_cache.is_empty() && vlen <= u16::MAX as usize {
-            let slot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
-            let (cp, packed) = self.cold.ptr_cache[slot];
-            if cp == src_ptr && (packed >> 16) as usize == vlen && packed != 0 {
-                let idx = ((packed & 0xFFFF) - 1) as u16;
-                let (start, len) = self.cold.entries[idx as usize];
-                self.last_idx = idx;
-                self.last_start = start;
-                self.last_len = len;
-                self.last_src_ptr = src_ptr;
-                self.indices.push(idx);
-                self.total_non_null += 1;
-                return true;
+        if immutable && vlen <= u16::MAX as usize {
+            if let Some(cache) = self.cold.ptr_cache.as_deref() {
+                let slot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
+                let (cp, packed) = cache[slot];
+                if cp == src_ptr && (packed >> 16) as usize == vlen && packed != 0 {
+                    let idx = ((packed & 0xFFFF) - 1) as u16;
+                    let (start, len) = self.cold.entries[idx as usize];
+                    self.last_idx = idx;
+                    self.last_start = start;
+                    self.last_len = len;
+                    self.last_src_ptr = src_ptr;
+                    self.indices.push(idx);
+                    self.total_non_null += 1;
+                    return true;
+                }
             }
         }
         let ls = self.last_start as usize;
@@ -3091,11 +3093,12 @@ impl DirectUtf8Dict {
         if immutable && len <= u32::from(u16::MAX) {
             let src_ptr = val.as_ptr() as usize;
             self.last_src_ptr = src_ptr;
-            if self.cold.ptr_cache.is_empty() {
-                self.cold.ptr_cache.resize(64, (0, 0));
-            }
+            let cache = self
+                .cold
+                .ptr_cache
+                .get_or_insert_with(|| Box::new([(0, 0); 64]));
             let pslot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
-            self.cold.ptr_cache[pslot] = (src_ptr, (len << 16) | (u32::from(idx) + 1));
+            cache[pslot] = (src_ptr, (len << 16) | (u32::from(idx) + 1));
         } else {
             self.last_src_ptr = 0;
         }
@@ -3148,6 +3151,19 @@ impl DirectUtf8Dict {
 
     fn grow_table(&mut self) {
         let new_cap = self.cold.slots.len() * 2;
+        self.rehash_to(new_cap);
+    }
+
+    fn reserve_table(&mut self, expected_entries: usize) {
+        let capped = expected_entries.min(DIRECT_DICT_MAX_ENTRIES);
+        let target = ((capped * 4) / 3 + 1).next_power_of_two().max(32);
+        if self.cold.slots.len() >= target {
+            return;
+        }
+        self.rehash_to(target);
+    }
+
+    fn rehash_to(&mut self, new_cap: usize) {
         let mask = new_cap - 1;
         let mut new_slots = vec![0u32; new_cap];
         for i in 0..self.cold.entries.len() {
@@ -6198,6 +6214,69 @@ impl DirectVehicleBatch {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_raw_xxx<'a>(
+        col: &mut VehicleCol,
+        lookup: &crate::db::LookupResolver<'a>,
+        it: &mut crate::decode::DecodingItem<'a>,
+        row: usize,
+        dtype: IdsDType,
+        hint: usize,
+        arena_start: usize,
+        arena_len: usize,
+    ) {
+        let value = crate::resolve::resolve_item_value(lookup, it);
+        if value.is_empty() {
+            col.finish_rows(row + 1);
+        } else {
+            let s = value.as_ref();
+            let imm = (s.as_ptr() as usize).wrapping_sub(arena_start) < arena_len;
+            if imm {
+                col.push_str_typed_imm(row, s, dtype, hint);
+            } else {
+                col.push_str_typed(row, s, dtype, hint);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_raw_defaults_slow(
+        col_len_ptr: *mut u16,
+        cols_ptr: *mut VehicleCol,
+        cols_len: usize,
+        dd: &DirectDefaultGroup,
+        active: u64,
+        row: usize,
+        row_u16: u16,
+        hint: usize,
+    ) {
+        for &(bit, ci_u16, val) in &*dd.entries {
+            if active & bit == 0 {
+                continue;
+            }
+            let ci = ci_u16 as usize;
+            debug_assert!(ci < cols_len);
+            // SAFETY: `DirectDefaultGroup::from_group` derives `ci` from `proj.lookup`,
+            // and caller verified `proj.num_cols == cols_len`.
+            unsafe {
+                let cl = col_len_ptr.add(ci);
+                if *cl > row_u16 {
+                    continue;
+                }
+                *cl = row_u16 + 1;
+                let col = &mut *cols_ptr.add(ci);
+                match val {
+                    DirectDefaultVal::Null => col.finish_rows(row + 1),
+                    DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
+                    DirectDefaultVal::Prim8(k) => col.push_prim8(row, k),
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn push_raw<'a>(
@@ -6213,8 +6292,10 @@ impl DirectVehicleBatch {
         let row = self.rows;
         debug_assert!(row < u16::MAX as usize);
         let row_u16 = row as u16;
-        assert_eq!(self.col_len.len(), self.cols.len());
-        assert_eq!(proj.num_cols, self.cols.len());
+        let next_row_u16 = row_u16 + 1;
+        let cols_len = self.cols.len();
+        assert_eq!(self.col_len.len(), cols_len);
+        assert_eq!(proj.num_cols, cols_len);
         let defaults = raw.default_records();
         self.ids.push(id);
         if let Some(cy) = &mut self.caller_years {
@@ -6224,32 +6305,27 @@ impl DirectVehicleBatch {
         let lookup = db.lookup_resolver();
         let (arena_start, arena_len) = lookup.arena_bounds();
         let hint = self.ids.capacity();
+        // Hoist raw pointers so neither loop reloads Vec bases per iteration.
+        let col_len_ptr = self.col_len.as_mut_ptr();
+        let cols_ptr = self.cols.as_mut_ptr();
         for it in &mut raw.items {
             let Some((ci, dtype)) = proj.lookup(it.element_id) else {
                 continue;
             };
-            debug_assert!(ci < self.cols.len());
+            debug_assert!(ci < cols_len);
             // SAFETY: `DirectProjection::lookup` guarantees `ci < proj.num_cols`,
-            // and we asserted `proj.num_cols == self.cols.len() == self.col_len.len()`.
-            let cl = unsafe { self.col_len.get_unchecked_mut(ci) };
-            if *cl > row_u16 {
-                continue;
-            }
-            *cl = row_u16 + 1;
-            let col = unsafe { self.cols.get_unchecked_mut(ci) };
-            if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-                let value = crate::resolve::resolve_item_value(&lookup, it);
-                if value.is_empty() {
-                    col.finish_rows(row + 1);
-                } else {
-                    let s = value.as_ref();
-                    let imm = (s.as_ptr() as usize).wrapping_sub(arena_start) < arena_len;
-                    if imm {
-                        col.push_str_typed_imm(row, s, dtype, hint);
-                    } else {
-                        col.push_str_typed(row, s, dtype, hint);
-                    }
+            // and we asserted `proj.num_cols == cols_len == self.col_len.len()`.
+            // `col_len` and `cols` are distinct allocations that never resize here.
+            let col = unsafe {
+                let cl = col_len_ptr.add(ci);
+                if *cl > row_u16 {
+                    continue;
                 }
+                *cl = next_row_u16;
+                &mut *cols_ptr.add(ci)
+            };
+            if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+                Self::push_raw_xxx(col, &lookup, it, row, dtype, hint, arena_start, arena_len);
             } else {
                 crate::scrub_value_in_place(&mut it.value);
                 if it.value.is_empty() {
@@ -6274,17 +6350,21 @@ impl DirectVehicleBatch {
                         let b = active.trailing_zeros() as usize;
                         active &= active - 1;
                         let ei = dd.by_bit[b] as usize;
-                        let (_, ci_u16, val) = dd.entries[ei];
+                        debug_assert!(ei < dd.entries.len());
+                        // SAFETY: `DirectDefaultGroup::from_group` only sets bits in
+                        // `valid_mask` when writing a valid `ei < entries.len()` into
+                        // `by_bit[b]`, and derives `ci` from `proj.lookup`.
+                        let (_, ci_u16, val) = unsafe { *dd.entries.get_unchecked(ei) };
                         let ci = ci_u16 as usize;
-                        debug_assert!(ci < self.cols.len());
-                        // SAFETY: `DirectDefaultGroup::from_group` derives `ci` from
-                        // `proj.lookup`, so `ci < proj.num_cols == self.cols.len() == self.col_len.len()`.
-                        let cl = unsafe { self.col_len.get_unchecked_mut(ci) };
-                        if *cl > row_u16 {
-                            continue;
-                        }
-                        *cl = row_u16 + 1;
-                        let col = unsafe { self.cols.get_unchecked_mut(ci) };
+                        debug_assert!(ci < cols_len);
+                        let col = unsafe {
+                            let cl = col_len_ptr.add(ci);
+                            if *cl > row_u16 {
+                                continue;
+                            }
+                            *cl = next_row_u16;
+                            &mut *cols_ptr.add(ci)
+                        };
                         match val {
                             DirectDefaultVal::Null => col.finish_rows(row + 1),
                             DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
@@ -6292,25 +6372,16 @@ impl DirectVehicleBatch {
                         }
                     }
                 } else {
-                    for &(bit, ci_u16, val) in &*dd.entries {
-                        if active & bit == 0 {
-                            continue;
-                        }
-                        let ci = ci_u16 as usize;
-                        debug_assert!(ci < self.cols.len());
-                        // SAFETY: same invariant as above.
-                        let cl = unsafe { self.col_len.get_unchecked_mut(ci) };
-                        if *cl > row_u16 {
-                            continue;
-                        }
-                        *cl = row_u16 + 1;
-                        let col = unsafe { self.cols.get_unchecked_mut(ci) };
-                        match val {
-                            DirectDefaultVal::Null => col.finish_rows(row + 1),
-                            DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
-                            DirectDefaultVal::Prim8(k) => col.push_prim8(row, k),
-                        }
-                    }
+                    Self::push_raw_defaults_slow(
+                        col_len_ptr,
+                        cols_ptr,
+                        cols_len,
+                        dd,
+                        active,
+                        row,
+                        row_u16,
+                        hint,
+                    );
                 }
             }
         }
@@ -6735,6 +6806,17 @@ fn encode_direct_vehicle_col(
             let orig_total_nn = merged.total_non_null;
             merged.cold.max_dict_bytes = DIRECT_DICT_MAX_BYTES as u32;
             merged.cold.non_null_hint = total_nn.min(u32::MAX as usize) as u32;
+            let extra_entries: usize = non_empty[1..]
+                .iter()
+                .map(|&bi| match unsafe { batches.col_ref(bi, col_idx) } {
+                    VehicleCol::Utf8Dict { dict, .. } => dict.cold.entries.len(),
+                    _ => unreachable!(),
+                })
+                .sum();
+            let all_single = orig_entries_len == 1 && extra_entries == non_empty.len() - 1;
+            if !all_single {
+                merged.reserve_table(orig_entries_len + extra_entries);
+            }
             let mut remap = Vec::new();
             for &bi in &non_empty[1..] {
                 let VehicleCol::Utf8Dict { dict, .. } = (unsafe { batches.col_ref(bi, col_idx) })
