@@ -1,11 +1,11 @@
 # ultravin
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/blackthorn-interstellar/ultravin/master/assets/benchmark.svg" alt="VINs decoded per second, disk to disk, on 1, 4 and 8 cores: ultravin on sorted New York registrations 3,020,351 / 7,911,694 / 10,771,473, on random synthetic VINs 251,617 / 907,828 / 1,389,142, vs corgi v3 83, corgi v2 33, NHTSA MSSQL 22.5, NHTSA Postgres 19.5" width="640">
+  <img src="https://raw.githubusercontent.com/blackthorn-interstellar/ultravin/master/assets/benchmark.svg" alt="VINs decoded per second, disk to disk, on 1, 4 and 8 cores: ultravin on sorted New York registrations 7,239,728 / 20,961,819 / 25,798,265, on random synthetic VINs 582,938 / 2,052,749 / 2,842,607, vs corgi v3 83, corgi v2 33, NHTSA MSSQL 22.5, NHTSA Postgres 19.5" width="640">
 </p>
 
 Pure-Rust NHTSA vPIC VIN decoder: full-field `spVinDecode` parity with documented
-upstream defects corrected, ~252,000 VIN/s on one core, fully offline at runtime.
+upstream defects corrected, ~583,000 VIN/s on one core, fully offline at runtime.
 Same engine as the [`ultravin`](https://pypi.org/project/ultravin/) Python
 package; the repo, benchmarks and parity evidence live at
 [github.com/blackthorn-interstellar/ultravin](https://github.com/blackthorn-interstellar/ultravin).
