@@ -22,10 +22,13 @@ use crate::{db::Db, tables::ArchivedPattern};
 /// Owned by its database, so string ids cannot alias another loaded artifact.
 pub(crate) struct PatternIndex {
     groups: Vec<KeyGroup>,
+    /// Row indices for every group, padded with 3 trailing `0u32` sentinels so
+    /// `emit_bitset_mask` can copy short spans (`2..=4`) with one 16-byte op.
     rows: Box<[u32]>,
     plan: MatchPlan,
     pub(crate) formula_rows: Vec<u32>,
     pub(crate) rows_sorted_by_id: bool,
+    pub(crate) keys_has_lowercase: bool,
 }
 
 enum MatchPlan {
@@ -222,6 +225,26 @@ struct BitsetIndex {
     overflow_requires_non_vin: bool,
 }
 
+#[inline(always)]
+unsafe fn prefetch_read(ptr: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = ptr;
+    }
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn grow_hits(hits: &mut Vec<u32>, len: usize, need: usize) -> (*mut u32, usize) {
@@ -248,31 +271,43 @@ unsafe fn emit_bitset_mask(
     while mask != 0 {
         let gi = base_gi + mask.trailing_zeros() as usize;
         mask &= mask - 1;
+        if mask != 0 {
+            let next_gi = base_gi + mask.trailing_zeros() as usize;
+            debug_assert!(next_gi < spans.len());
+            prefetch_read(spans.as_ptr().add(next_gi).cast::<u8>());
+        }
         debug_assert!(gi < spans.len());
         let (start_or_row, span_len) = *spans.get_unchecked(gi);
         let n = span_len as usize;
-        if n > cap - len {
-            (ptr, cap) = grow_hits(hits, len, n);
-        }
-        // SAFETY: `grow_hits` ensures `n <= cap - len`. For `n == 1`,
-        // `BitsetIndex::try_build` stored `rows[row_start]` inline in
-        // `start_or_row`. For `n >= 2`, `try_build` validated
-        // `start + n <= rows.len()`. `src` borrows `rows` and `dst` writes
-        // into `hits`'s spare capacity, so they cannot overlap.
-        let dst = ptr.add(len);
+        debug_assert!(n >= 1);
+        // SAFETY: `BitsetIndex::try_build` skips zero-length spans, stores
+        // `rows[row_start]` inline for `n == 1`, guarantees
+        // `start + 4 <= rows.len()` for `2..=4` (always satisfied by
+        // `PatternIndex::build`'s 3 trailing sentinel words), and guarantees
+        // `start + n <= rows.len()` for `n > 4`. Each branch ensures enough
+        // spare capacity in `hits` before writing. `src` borrows `rows` and
+        // `dst` writes into `hits`'s spare capacity, so they cannot overlap.
         if n == 1 {
-            dst.write(start_or_row);
+            if len == cap {
+                (ptr, cap) = grow_hits(hits, len, 1);
+            }
+            ptr.add(len).write(start_or_row);
+        } else if n <= 4 {
+            if 4 > cap - len {
+                (ptr, cap) = grow_hits(hits, len, 4);
+            }
+            let start = start_or_row as usize;
+            debug_assert!(start.checked_add(4).is_some_and(|end| end <= rows.len()));
+            // Single 16-byte copy; trailing sentinel/adjacent words land
+            // harmlessly in spare capacity past `len + n` before `len += n`.
+            std::ptr::copy_nonoverlapping(rows.as_ptr().add(start), ptr.add(len), 4);
         } else {
+            if n > cap - len {
+                (ptr, cap) = grow_hits(hits, len, n);
+            }
             let start = start_or_row as usize;
             debug_assert!(start.checked_add(n).is_some_and(|end| end <= rows.len()));
-            if n <= 4 {
-                let src = rows.get_unchecked(start..);
-                for i in 0..n {
-                    dst.add(i).write(*src.get_unchecked(i));
-                }
-            } else {
-                std::ptr::copy_nonoverlapping(rows.as_ptr().add(start), dst, n);
-            }
+            std::ptr::copy_nonoverlapping(rows.as_ptr().add(start), ptr.add(len), n);
         }
         len += n;
     }
@@ -288,6 +323,12 @@ impl BitsetIndex {
             let start = usize::try_from(group.row_start).ok()?;
             let len = usize::try_from(group.row_len).ok()?;
             if start.checked_add(len).is_none_or(|end| end > rows.len()) {
+                return None;
+            }
+            if len == 0 {
+                continue;
+            }
+            if (2..=4).contains(&len) && start.checked_add(4).is_none_or(|end| end > rows.len()) {
                 return None;
             }
             let mut candidate_active = active;
@@ -708,6 +749,7 @@ impl PatternIndex {
         let eligible = db.pattern_element_ok();
         let mut formula_rows = Vec::new();
         let mut rows_sorted_by_id = true;
+        let mut keys_has_lowercase = false;
         let mut prev_id = i32::MIN;
         for (i, p) in patterns.iter().enumerate() {
             let raw_key = db.s(p.keys.to_native());
@@ -721,6 +763,7 @@ impl PatternIndex {
             {
                 continue;
             }
+            keys_has_lowercase |= crate::decode::has_ascii_lowercase(raw_key.as_bytes());
             let id = p.id.to_native();
             if id < prev_id {
                 rows_sorted_by_id = false;
@@ -758,7 +801,9 @@ impl PatternIndex {
             });
             offset += count;
         }
-        let mut rows = vec![0u32; assignments.len()].into_boxed_slice();
+        // Pad with 3 trailing sentinel words so `emit_bitset_mask` can copy
+        // any short span (`2..=4`) ending at the last real row as 4 `u32`s.
+        let mut rows = vec![0u32; assignments.len() + 3].into_boxed_slice();
         for (g, row_idx) in assignments {
             let cursor = &mut cursors[g as usize];
             rows[*cursor] = row_idx;
@@ -832,6 +877,7 @@ impl PatternIndex {
             plan,
             formula_rows,
             rows_sorted_by_id,
+            keys_has_lowercase,
         }
     }
 
@@ -1807,5 +1853,144 @@ mod tests {
             bitset.hits_into(db, key, &rows, key.as_bytes(), &mut hits);
             assert_eq!(hits, expected, "key={key:?}");
         }
+        assert!(bitset.spans.iter().all(|&(_, len)| len >= 1));
+    }
+
+    #[test]
+    fn keys_has_lowercase_tracks_eligible_schema_keys_and_embedded_db() {
+        for (defs, expected) in [
+            (
+                &[("AB*", None, 1), ("CD[0-9]", Some("^CD[0-9].*"), 1)][..],
+                false,
+            ),
+            (&[("", None, 1)][..], false),
+            (&[("AB*", None, 1), ("Cd*", None, 1)][..], true),
+            (&[("ab*", None, 1)][..], true),
+            (&[("AB*", None, 1), ("ab*", None, 2)][..], false),
+            (&[("0123456789ABCDEF", None, 1)][..], false),
+            (&[("0123456789ABCDEf", None, 1)][..], true),
+        ] {
+            let db = indexed_db(defs);
+            let index = db.pattern_index(1).unwrap();
+            assert_eq!(index.keys_has_lowercase, expected, "defs={defs:?}");
+        }
+        let Some(db) = Db::try_embedded() else { return };
+        let eligible = db.pattern_element_ok();
+        let mut seen_sids = crate::hash::IntSet::default();
+        let mut checked = 0usize;
+        for wmi in db.wmis() {
+            for link in db.wmi_vinschema_for(wmi.id.to_native()) {
+                let sid = link.vinschemaid.to_native();
+                if !seen_sids.insert(sid) {
+                    continue;
+                }
+                let Some(index) = db.pattern_index(sid) else {
+                    continue;
+                };
+                let expected = db.patterns_for(sid).iter().any(|p| {
+                    eligible
+                        .get(p.elementid.to_native() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        && crate::decode::has_ascii_lowercase(db.s(p.keys.to_native()).as_bytes())
+                });
+                assert_eq!(index.keys_has_lowercase, expected, "schema={sid}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "expected real schemas, saw {checked}");
+    }
+
+    #[test]
+    fn emit_bitset_mask_handles_sentinel_padding_and_exact_capacities() {
+        // Reject unpadded short spans (2..=3) where reading 4 words would pass rows.len().
+        for len in 2..=3u32 {
+            let rows: Vec<u32> = (0..len).collect();
+            let group = KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"AA"),
+                row_start: 0,
+                row_len: len,
+            };
+            assert!(
+                BitsetIndex::try_build(&[group], &rows).is_none(),
+                "unpadded len={len} must be rejected"
+            );
+        }
+        // len=4 fits exactly in 4 words without trailing padding.
+        let rows4: Vec<u32> = (0..4).collect();
+        let group4 = KeyGroup {
+            matcher: GroupMatcher::compile_plain(0, b"AA"),
+            row_start: 0,
+            row_len: 4,
+        };
+        assert!(BitsetIndex::try_build(&[group4], &rows4).is_some());
+
+        // Single-span checks ending right at the 3 trailing sentinel words.
+        for n in [1usize, 2, 3, 4, 5, 8, 20] {
+            let mut rows: Vec<u32> = (0..n as u32).map(|i| 1000 + i).collect();
+            rows.extend_from_slice(&[0, 0, 0]);
+            let expected: Vec<u32> = rows[..n].to_vec();
+            let span_entry = if n == 1 { (rows[0], 1) } else { (0, n as u32) };
+            let spans = [(span_entry.0, span_entry.1)];
+            for prefix_len in [0usize, 3] {
+                for spare in [0usize, 1, 2, 3, 4, 5, n, n + 4] {
+                    let mut hits = Vec::with_capacity(prefix_len + spare);
+                    hits.extend((0..prefix_len as u32).map(|i| 500 + i));
+                    let mut want = hits.clone();
+                    want.extend_from_slice(&expected);
+                    let ptr = hits.as_mut_ptr();
+                    let len = hits.len();
+                    let cap = hits.capacity();
+                    // SAFETY: `spans` matches `rows` (with 3 trailing sentinel words),
+                    // and `hits.set_len(new_len)` commits the initialized range.
+                    unsafe {
+                        let (_, new_len, new_cap) =
+                            emit_bitset_mask(1, 0, &spans, &rows, &mut hits, ptr, len, cap);
+                        hits.set_len(new_len);
+                        assert_eq!(new_cap, hits.capacity());
+                    }
+                    assert_eq!(
+                        hits.len(),
+                        want.len(),
+                        "n={n} prefix={prefix_len} spare={spare}"
+                    );
+                    assert!(hits.capacity() >= hits.len());
+                    assert_eq!(hits, want, "n={n} prefix={prefix_len} spare={spare}");
+                }
+            }
+        }
+
+        // Multi-bit mask combining all span lengths (exercises next-span prefetch).
+        let lengths = [1usize, 2, 3, 4, 5, 8, 20];
+        let mut rows = Vec::new();
+        let mut spans = Vec::new();
+        let mut expected = Vec::new();
+        let mut next_val = 10u32;
+        for &n in &lengths {
+            let start = rows.len() as u32;
+            for _ in 0..n {
+                rows.push(next_val);
+                expected.push(next_val);
+                next_val += 1;
+            }
+            if n == 1 {
+                spans.push((rows[start as usize], 1));
+            } else {
+                spans.push((start, n as u32));
+            }
+        }
+        rows.extend_from_slice(&[0, 0, 0]);
+        let mask = (1u64 << lengths.len()) - 1;
+        let mut hits = Vec::with_capacity(2);
+        let ptr = hits.as_mut_ptr();
+        let len = hits.len();
+        let cap = hits.capacity();
+        // SAFETY: all spans are valid with 3 trailing sentinel words on `rows`.
+        unsafe {
+            let (_, new_len, _) =
+                emit_bitset_mask(mask, 0, &spans, &rows, &mut hits, ptr, len, cap);
+            hits.set_len(new_len);
+        }
+        assert_eq!(hits, expected);
     }
 }

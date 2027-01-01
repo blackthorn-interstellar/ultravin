@@ -56,7 +56,7 @@ fn ascii_lowercase_mask(w: u64) -> u64 {
 }
 
 #[inline]
-fn has_ascii_lowercase(bytes: &[u8]) -> bool {
+pub(crate) fn has_ascii_lowercase(bytes: &[u8]) -> bool {
     if let Some(&last) = bytes.last_chunk::<8>() {
         let (chunks, _) = bytes.as_chunks::<8>();
         let mut hit = ascii_lowercase_mask(u64::from_ne_bytes(last));
@@ -579,8 +579,14 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
     // without touching `matched_patterns` or sorting `(id, index)` pairs.
     enum HitState {
         Empty,
-        Single { slot: usize, yearfrom: i32 },
-        Multi,
+        Single {
+            slot: usize,
+            yearfrom: i32,
+            has_lowercase: bool,
+        },
+        Multi {
+            has_lowercase: bool,
+        },
     }
     let mut hit_state = HitState::Empty;
     let mut prev_id = i32::MIN;
@@ -617,12 +623,19 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         if hits.is_empty() {
             continue;
         }
+        let schema_has_lowercase = index.keys_has_lowercase;
         match hit_state {
             HitState::Empty if rows_sorted_by_id => {
-                hit_state = HitState::Single { slot, yearfrom };
+                hit_state = HitState::Single {
+                    slot,
+                    yearfrom,
+                    has_lowercase: schema_has_lowercase,
+                };
             }
             HitState::Single {
-                slot: first_slot, ..
+                slot: first_slot,
+                has_lowercase: first_has_lowercase,
+                ..
             } => {
                 let first_hits = scan.slot_hits(first_slot);
                 scratch
@@ -641,9 +654,11 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     prev_id = id;
                     scratch.matched_patterns.push((id, index));
                 }
-                hit_state = HitState::Multi;
+                hit_state = HitState::Multi {
+                    has_lowercase: first_has_lowercase || schema_has_lowercase,
+                };
             }
-            HitState::Empty | HitState::Multi => {
+            HitState::Empty => {
                 scratch.matched_patterns.reserve(hits.len());
                 for &index in hits {
                     let id = patterns[index as usize].id.to_native();
@@ -653,33 +668,50 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     prev_id = id;
                     scratch.matched_patterns.push((id, index));
                 }
-                hit_state = HitState::Multi;
+                hit_state = HitState::Multi {
+                    has_lowercase: schema_has_lowercase,
+                };
+            }
+            HitState::Multi {
+                has_lowercase: ref mut any_lower,
+            } => {
+                *any_lower |= schema_has_lowercase;
+                scratch.matched_patterns.reserve(hits.len());
+                for &index in hits {
+                    let id = patterns[index as usize].id.to_native();
+                    if id < prev_id {
+                        needs_sort = true;
+                    }
+                    prev_id = id;
+                    scratch.matched_patterns.push((id, index));
+                }
             }
         }
     }
     match hit_state {
         HitState::Empty => {}
-        HitState::Single { slot, yearfrom } => {
+        HitState::Single {
+            slot,
+            yearfrom,
+            has_lowercase,
+        } => {
             let hits = scan.slot_hits(slot);
             items.reserve(hits.len());
-            for &index in hits {
-                let p = &patterns[index as usize];
-                items.push(DecodingItem {
-                    created_on: p.createdon_key.to_native(),
-                    pattern_id: p.id.to_native(),
-                    keys: uppercase_key(db.s(p.keys.to_native())),
-                    vin_schema_id: p.vinschemaid.to_native(),
-                    wmi_id: wmiid,
-                    element_id: p.elementid.to_native(),
-                    attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
-                    value: Cow::Borrowed("XXX"),
-                    source: Cow::Borrowed("Pattern"),
-                    priority: yearfrom,
-                    to_be_qced: false,
-                });
+            if has_lowercase {
+                for &index in hits {
+                    let p = &patterns[index as usize];
+                    let keys = uppercase_key(db.s(p.keys.to_native()));
+                    items.push(pattern_item(db, p, wmiid, yearfrom, keys));
+                }
+            } else {
+                for &index in hits {
+                    let p = &patterns[index as usize];
+                    let keys = Cow::Borrowed(db.s(p.keys.to_native()));
+                    items.push(pattern_item(db, p, wmiid, yearfrom, keys));
+                }
             }
         }
-        HitState::Multi => {
+        HitState::Multi { has_lowercase } => {
             // Pattern ids are unique, so the order is total — no need for a
             // stable sort (which allocates a scratch buffer), and skip sorting
             // when already ascending.
@@ -687,24 +719,26 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                 scratch.matched_patterns.sort_unstable_by_key(|&(id, _)| id);
             }
             items.reserve(scratch.matched_patterns.len());
-            for &(_, index) in &scratch.matched_patterns {
-                let p = &patterns[index as usize];
-                items.push(DecodingItem {
-                    created_on: p.createdon_key.to_native(),
-                    pattern_id: p.id.to_native(),
-                    keys: uppercase_key(db.s(p.keys.to_native())),
-                    vin_schema_id: p.vinschemaid.to_native(),
-                    wmi_id: wmiid,
-                    element_id: p.elementid.to_native(),
-                    attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
-                    value: Cow::Borrowed("XXX"),
-                    source: Cow::Borrowed("Pattern"),
-                    priority: scratch
+            if has_lowercase {
+                for &(_, index) in &scratch.matched_patterns {
+                    let p = &patterns[index as usize];
+                    let priority = scratch
                         .schema_yearfrom
                         .get(p.vinschemaid.to_native())
-                        .unwrap_or(0),
-                    to_be_qced: false,
-                });
+                        .unwrap_or(0);
+                    let keys = uppercase_key(db.s(p.keys.to_native()));
+                    items.push(pattern_item(db, p, wmiid, priority, keys));
+                }
+            } else {
+                for &(_, index) in &scratch.matched_patterns {
+                    let p = &patterns[index as usize];
+                    let priority = scratch
+                        .schema_yearfrom
+                        .get(p.vinschemaid.to_native())
+                        .unwrap_or(0);
+                    let keys = Cow::Borrowed(db.s(p.keys.to_native()));
+                    items.push(pattern_item(db, p, wmiid, priority, keys));
+                }
             }
         }
     }
@@ -1581,6 +1615,29 @@ fn append_default_values<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>) {
     }
 }
 
+#[inline(always)]
+fn pattern_item<'a>(
+    db: &'a Db,
+    p: &'a ArchivedPattern,
+    wmiid: i32,
+    priority: i32,
+    keys: Cow<'a, str>,
+) -> DecodingItem<'a> {
+    DecodingItem {
+        created_on: p.createdon_key.to_native(),
+        pattern_id: p.id.to_native(),
+        keys,
+        vin_schema_id: p.vinschemaid.to_native(),
+        wmi_id: wmiid,
+        element_id: p.elementid.to_native(),
+        attribute_id: Cow::Borrowed(db.s(p.attributeid.to_native())),
+        value: Cow::Borrowed("XXX"),
+        source: Cow::Borrowed("Pattern"),
+        priority,
+        to_be_qced: false,
+    }
+}
+
 fn default_item<'a>(db: &'a Db, dv: &crate::db::DefaultTemplate) -> DecodingItem<'a> {
     DecodingItem {
         created_on: dv.created_on,
@@ -1647,6 +1704,167 @@ mod tests {
                 assert_eq!(got, expected << (lane * 8), "byte=0x{b:02x} lane={lane}");
             }
         }
+    }
+
+    #[test]
+    fn decode_core_uses_schema_keys_has_lowercase_for_borrowing_and_uppercasing() {
+        use crate::tables::{
+            serialize_artifact, Element, Pattern, VinSchema, VpicData, Wmi, WmiVinSchema,
+        };
+
+        let build = |schemas: &[&[&str]]| -> Db {
+            let mut strings = vec![String::new()];
+            let mut intern = |s: &str| -> u32 {
+                if let Some(i) = strings.iter().position(|v| v == s) {
+                    return i as u32;
+                }
+                strings.push(s.into());
+                (strings.len() - 1) as u32
+            };
+            let wmi_str = intern("1HG");
+            let mut pattern = Vec::new();
+            let mut vinschema = Vec::new();
+            let mut wmi_vinschema = Vec::new();
+            let mut next_pid = 1i32;
+            for (si, keys) in schemas.iter().enumerate() {
+                let sid = (si + 1) as i32;
+                vinschema.push(VinSchema {
+                    id: sid,
+                    tobeqced: false,
+                });
+                wmi_vinschema.push(WmiVinSchema {
+                    id: sid,
+                    wmiid: 1,
+                    vinschemaid: sid,
+                    yearfrom: 2000,
+                    yearto: 2025,
+                });
+                for &k in *keys {
+                    pattern.push(Pattern {
+                        id: next_pid,
+                        vinschemaid: sid,
+                        keys: intern(k),
+                        keys_regex: 0,
+                        elementid: next_pid,
+                        attributeid: intern("V"),
+                        createdon_key: 0,
+                        specificity: 0,
+                        has_bracket: false,
+                    });
+                    next_pid += 1;
+                }
+            }
+            let element = (1..next_pid)
+                .map(|id| Element {
+                    id,
+                    name: 0,
+                    code: 0,
+                    isprivate: false,
+                    groupname: 0,
+                    datatype: 0,
+                    decode: 0,
+                    decode_present: true,
+                    weight: 0,
+                })
+                .collect();
+            let mut arena_bytes = Vec::new();
+            let mut arena_offsets = vec![0];
+            for s in strings {
+                arena_bytes.extend_from_slice(s.as_bytes());
+                arena_offsets.push(arena_bytes.len() as u32);
+            }
+            let data = VpicData {
+                arena_bytes,
+                arena_offsets,
+                pattern,
+                vinschema,
+                element,
+                wmi: vec![Wmi {
+                    id: 1,
+                    wmi: wmi_str,
+                    manufacturerid: 0,
+                    makeid: 0,
+                    vehicletypeid: 2,
+                    trucktypeid: 0,
+                    publicavailabilitydate: 0,
+                    createdon_key: 0,
+                }],
+                wmi_vinschema,
+                make_model: vec![],
+                wmi_make: vec![],
+                enginemodel: vec![],
+                enginemodelpattern: vec![],
+                defaultvalue: vec![],
+                vinexception: vec![],
+                conversion: vec![],
+                lookups: vec![],
+                cover: vec![],
+                vspecschema: vec![],
+                vspecschemapattern: vec![],
+                vspecpattern: vec![],
+                vspecschemamodel: vec![],
+                vspecschemayear: vec![],
+            };
+            Db::from_bytes(&serialize_artifact(&data, 1)).unwrap()
+        };
+
+        let run = |db: &Db, var_keys: &str| {
+            let wmi = db.wmi_by_str("1HG", 0);
+            let mut scan = PatternScan::default();
+            let res = decode_core_into(
+                db,
+                wmi,
+                var_keys,
+                Some(2020),
+                DEFAULT_MODEL_YEAR_SOURCE,
+                &mut scan,
+                Vec::new(),
+            );
+            res.items
+                .into_iter()
+                .filter(|item| item.source == "Pattern")
+                .map(|item| (matches!(item.keys, Cow::Owned(_)), item.keys.into_owned()))
+                .collect::<Vec<_>>()
+        };
+
+        let db_upper = build(&[&["AB*"]]);
+        assert_eq!(run(&db_upper, "AB1"), vec![(false, "AB*".to_string())]);
+
+        let db_lower = build(&[&["ab*"]]);
+        assert_eq!(run(&db_lower, "ab1"), vec![(true, "AB*".to_string())]);
+
+        let db_multi_upper = build(&[&["AB*"], &["A*"]]);
+        assert_eq!(
+            run(&db_multi_upper, "AB1"),
+            vec![(false, "AB*".to_string()), (false, "A*".to_string())]
+        );
+
+        let db_multi_mixed = build(&[&["AB*"], &["**", "ab*"]]);
+        assert_eq!(
+            run(&db_multi_mixed, "AB1"),
+            vec![(false, "AB*".to_string()), (false, "**".to_string())]
+        );
+        // On "ab1", only schema 2 matches ("**" and "ab*"), uppercasing only the lowercase key.
+        assert_eq!(
+            run(&db_multi_mixed, "ab1"),
+            vec![(false, "**".to_string()), (true, "AB*".to_string())]
+        );
+        // Both schemas hit on "AB1" with schema 1 uppercase and schema 2 having lowercase.
+        let db_multi_mixed_hit = build(&[&["A*"], &["*B*", "a*"]]);
+        assert_eq!(
+            run(&db_multi_mixed_hit, "AB1"),
+            vec![(false, "A*".to_string()), (false, "*B*".to_string())]
+        );
+        // When schema 2's lowercase pattern is actually matched in Multi mode, it is uppercased.
+        let db_multi_both_hit = build(&[&["*"], &["*B*", "a*"]]);
+        assert_eq!(
+            run(&db_multi_both_hit, "aB1"),
+            vec![
+                (false, "*".to_string()),
+                (false, "*B*".to_string()),
+                (true, "A*".to_string()),
+            ]
+        );
     }
 
     #[test]
