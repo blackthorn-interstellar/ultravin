@@ -134,14 +134,20 @@ impl Key {
         Self([word(0), word(8), u64::from(vin[16]) | year])
     }
 
-    fn index(self, mask: usize) -> usize {
+    #[inline(always)]
+    fn hash(self) -> usize {
         let [a, b, c] = self.0;
         let mut h =
             a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ c;
         h ^= h >> 33;
         h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
         h ^= h >> 33;
-        h as usize & mask
+        h as usize
+    }
+
+    #[inline(always)]
+    fn index(self, mask: usize) -> usize {
+        self.hash() & mask
     }
 }
 
@@ -631,7 +637,7 @@ pub(crate) enum ProbeId {
 }
 
 /// Slots in a worker's private compact `(Key, id)` L1 table for ID-only streams.
-const LOCAL_ID_ENTRIES: usize = 256;
+const LOCAL_ID_ENTRIES: usize = 512;
 
 /// One cache-line-isolated seqlock slot storing a `(Key, id)` pair.
 #[cfg(any(feature = "parquet", test))]
@@ -703,10 +709,17 @@ impl IdTable {
 
     /// Wait-free seqlock lookup. Returns `None` if disabled, empty, contended,
     /// or occupied by a different key.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn probe(&self, key: Key) -> Option<u64> {
+        self.probe_hashed(key, key.hash())
+    }
+
+    /// Wait-free seqlock lookup reusing a precomputed [`Key::hash`].
+    #[inline]
+    pub(crate) fn probe_hashed(&self, key: Key, hash: usize) -> Option<u64> {
         let slots = self.slots.as_deref()?;
-        let slot = &slots[key.index(self.mask)];
+        let slot = &slots[hash & self.mask];
         let seq1 = slot.seq.load(Acquire);
         if seq1 == 0 || (seq1 & 1) != 0 {
             return None;
@@ -1344,7 +1357,8 @@ impl<'a> Worker<'a> {
             self.recent_hits += 1;
             return ProbeId::Hit(self.last_id.1);
         }
-        let local_slot = key.index(LOCAL_ID_ENTRIES - 1);
+        let hash = key.hash();
+        let local_slot = hash & (LOCAL_ID_ENTRIES - 1);
         if let Some(local_ids) = self.local_ids.as_deref() {
             let entry = local_ids[local_slot];
             if entry.0 == key {
@@ -1354,7 +1368,7 @@ impl<'a> Worker<'a> {
                 return ProbeId::Hit(entry.1);
             }
         }
-        if let Some(id) = table.probe(key) {
+        if let Some(id) = table.probe_hashed(key, hash) {
             let local_ids = self.local_ids.get_or_insert_with(|| {
                 vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]
                     .into_boxed_slice()
