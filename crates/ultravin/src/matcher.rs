@@ -262,26 +262,6 @@ struct BitsetIndex {
     overflow_requires_non_vin: bool,
 }
 
-#[inline(always)]
-unsafe fn prefetch_read(ptr: *const u8) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        std::arch::asm!(
-            "prfm pldl1keep, [{p}]",
-            p = in(reg) ptr,
-            options(nostack, readonly, preserves_flags),
-        );
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let _ = ptr;
-    }
-}
-
 #[cold]
 #[inline(never)]
 unsafe fn grow_hits(hits: &mut Vec<u32>, len: usize, need: usize) -> (*mut u32, usize) {
@@ -305,16 +285,23 @@ unsafe fn emit_bitset_mask(
     mut len: usize,
     mut cap: usize,
 ) -> (*mut u32, usize, usize) {
-    while mask != 0 {
-        let gi = base_gi + mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        if mask != 0 {
-            let next_gi = base_gi + mask.trailing_zeros() as usize;
-            debug_assert!(next_gi < spans.len());
-            prefetch_read(spans.as_ptr().add(next_gi).cast::<u8>());
-        }
-        debug_assert!(gi < spans.len());
-        let (start_or_row, span_len) = *spans.get_unchecked(gi);
+    if mask == 0 {
+        return (ptr, len, cap);
+    }
+    let mut gi = base_gi + mask.trailing_zeros() as usize;
+    mask &= mask - 1;
+    debug_assert!(gi < spans.len());
+    let mut cur = *spans.get_unchecked(gi);
+    loop {
+        let next = if mask != 0 {
+            gi = base_gi + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            debug_assert!(gi < spans.len());
+            Some(*spans.get_unchecked(gi))
+        } else {
+            None
+        };
+        let (start_or_row, span_len) = cur;
         let n = span_len as usize;
         debug_assert!(n >= 1);
         // SAFETY: `BitsetIndex::try_build` skips zero-length spans, stores
@@ -347,6 +334,10 @@ unsafe fn emit_bitset_mask(
             std::ptr::copy_nonoverlapping(rows.as_ptr().add(start), ptr.add(len), n);
         }
         len += n;
+        let Some(next_span) = next else {
+            break;
+        };
+        cur = next_span;
     }
     (ptr, len, cap)
 }

@@ -3139,7 +3139,7 @@ pub(crate) struct DefaultGroup {
 /// One vehicle type's finished default records and the mask of those that apply.
 pub(crate) type DefaultRecords = Option<(&'static DefaultGroup, u64)>;
 
-type DefaultMaskTables = hash::IntMap<i32, (u64, Box<[u64]>)>;
+type DefaultMaskTables = hash::IntMap<i32, (u64, i32, Box<[i32]>, Box<[u64]>)>;
 
 fn default_mask_tables(db: &Db) -> Option<&'static DefaultMaskTables> {
     static MASKS: std::sync::OnceLock<DefaultMaskTables> = std::sync::OnceLock::new();
@@ -3153,9 +3153,13 @@ fn default_mask_tables(db: &Db) -> Option<&'static DefaultMaskTables> {
             .map(|vehicle_type| {
                 let rows = embedded.default_templates_for(vehicle_type);
                 let mut all = 0u64;
+                let mut all_weight = 0i32;
+                let mut weights = Vec::with_capacity(rows.len().min(64));
                 let mut by_element = Vec::new();
                 for (i, row) in rows.iter().enumerate().take(64) {
                     all |= 1 << i;
+                    all_weight += row.weight;
+                    weights.push(row.weight);
                     if row.element_id <= tables::MAX_ELEMENT_ID {
                         if let Ok(element) = usize::try_from(row.element_id) {
                             if by_element.len() <= element {
@@ -3165,7 +3169,15 @@ fn default_mask_tables(db: &Db) -> Option<&'static DefaultMaskTables> {
                         }
                     }
                 }
-                (vehicle_type, (all, by_element.into_boxed_slice()))
+                (
+                    vehicle_type,
+                    (
+                        all,
+                        all_weight,
+                        weights.into_boxed_slice(),
+                        by_element.into_boxed_slice(),
+                    ),
+                )
             })
             .collect()
     }))
@@ -4207,13 +4219,17 @@ fn score_core(
     let mut model_year = None;
     let mask_tables = defaults.and_then(|_| default_mask_tables(db));
     let mask_entry = match (defaults, mask_tables) {
-        (Some((vehicle_type, at)), Some(tables)) => tables
-            .get(&vehicle_type)
-            .map(|(all, by_element)| (at, *all, &**by_element)),
+        (Some((vehicle_type, at)), Some(tables)) => {
+            tables
+                .get(&vehicle_type)
+                .map(|(all, all_weight, weights, by_element)| {
+                    (at, *all, *all_weight, &**weights, &**by_element)
+                })
+        }
         _ => None,
     };
-    let at_limit = mask_entry.map_or(0, |(at, _, _)| at);
-    let by_element = mask_entry.map_or(&[][..], |(_, _, by_el)| by_el);
+    let at_limit = mask_entry.map_or(0, |(at, _, _, _, _)| at);
+    let by_element = mask_entry.map_or(&[][..], |(_, _, _, _, by_el)| by_el);
     let mut present = 0u64;
     for (i, it) in items.iter().enumerate() {
         let id = it.element_id;
@@ -4247,20 +4263,40 @@ fn score_core(
     // no item shares, so it adds exactly its element's weight.
     let (default_weight, default_mask) = match defaults {
         Some((vehicle_type, at)) => {
-            let mask = match mask_entry {
-                Some((_, all, _)) => all & !present,
-                None if mask_tables.is_some() => 0,
-                None => decode::default_mask(db, vehicle_type, &items[..at]),
-            };
-            let w: i32 = if mask == 0 {
-                0
-            } else {
-                db.default_templates_for(vehicle_type)
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| mask >> i & 1 != 0)
-                    .map(|(_, dv)| dv.weight)
-                    .sum()
+            let (mask, w) = match mask_entry {
+                Some((_, all, all_weight, weights, _)) => {
+                    let mask = all & !present;
+                    let w = if mask == 0 {
+                        0
+                    } else if mask == all {
+                        all_weight
+                    } else {
+                        let mut bits = mask;
+                        let mut sum = 0i32;
+                        while bits != 0 {
+                            let i = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            sum += weights[i];
+                        }
+                        sum
+                    };
+                    (mask, w)
+                }
+                None if mask_tables.is_some() => (0, 0),
+                None => {
+                    let mask = decode::default_mask(db, vehicle_type, &items[..at]);
+                    let w = if mask == 0 {
+                        0
+                    } else {
+                        db.default_templates_for(vehicle_type)
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| mask >> i & 1 != 0)
+                            .map(|(_, dv)| dv.weight)
+                            .sum()
+                    };
+                    (mask, w)
+                }
             };
             (w, mask)
         }

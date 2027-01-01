@@ -323,6 +323,7 @@ pub struct Db {
 
 struct LazyPatternRanges {
     base: i32,
+    fences: Box<[(i32, u32)]>,
     slots: Box<[std::sync::atomic::AtomicU64]>,
 }
 
@@ -337,10 +338,22 @@ impl LazyPatternRanges {
         if span <= 0 || span > 1_048_576 || span as usize > rows.len().saturating_mul(2) {
             return None;
         }
+        const FENCE_COUNT: usize = 256;
+        let step = (rows.len() / FENCE_COUNT).max(1);
+        let mut fences = Vec::with_capacity(FENCE_COUNT.min(rows.len()));
+        let mut i = 0usize;
+        while i < rows.len() {
+            fences.push((rows[i].vinschemaid.to_native(), i as u32));
+            i += step;
+        }
         let slots = (0..span as usize)
             .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect();
-        Some(Self { base: first, slots })
+        Some(Self {
+            base: first,
+            fences: fences.into_boxed_slice(),
+            slots,
+        })
     }
 
     #[inline]
@@ -359,7 +372,23 @@ impl LazyPatternRanges {
                 (packed as u32 as usize, (packed >> 32) as usize)
             };
         }
-        let (start, end) = slice_eq_range(rows, vinschemaid, |p| p.vinschemaid.to_native());
+        // Strictly bracket `[lo, hi)` using sampled fences so duplicate key runs
+        // are never clipped while shrinking cold binary-search DRAM depth.
+        let lo_pos = self.fences.partition_point(|&(k, _)| k < vinschemaid);
+        let lo = if lo_pos > 0 {
+            self.fences[lo_pos - 1].1 as usize
+        } else {
+            0
+        };
+        let hi_pos = self.fences[lo_pos..].partition_point(|&(k, _)| k <= vinschemaid);
+        let hi = self
+            .fences
+            .get(lo_pos + hi_pos)
+            .map_or(rows.len(), |&(_, idx)| idx as usize);
+        let (rel_start, rel_end) =
+            slice_eq_range(&rows[lo..hi], vinschemaid, |p| p.vinschemaid.to_native());
+        let start = lo + rel_start;
+        let end = lo + rel_end;
         let encoded = if start == end {
             u64::MAX
         } else {
@@ -435,7 +464,7 @@ struct ConversionCacheEntry {
 }
 
 struct SpecModelIndex {
-    bloom: [u64; 32],
+    bloom: [u64; 256],
     map: IntMap<(i32, i32, i32), Box<[u32]>>,
 }
 
@@ -451,18 +480,25 @@ impl SpecModelIndex {
     }
 
     #[inline]
-    fn bloom_set(bloom: &mut [u64; 32], h: u64) {
-        let b0 = (h & 2047) as usize;
-        let b1 = ((h >> 11) & 2047) as usize;
+    fn bloom_set(bloom: &mut [u64; 256], h: u64) {
+        let b0 = (h & 16_383) as usize;
+        let b1 = ((h >> 14) & 16_383) as usize;
+        let b2 = ((h >> 28) & 16_383) as usize;
         bloom[b0 >> 6] |= 1u64 << (b0 & 63);
         bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+        bloom[b2 >> 6] |= 1u64 << (b2 & 63);
     }
 
     #[inline]
     fn bloom_may_contain(&self, h: u64) -> bool {
-        let b0 = (h & 2047) as usize;
-        let b1 = ((h >> 11) & 2047) as usize;
-        ((self.bloom[b0 >> 6] >> (b0 & 63)) & (self.bloom[b1 >> 6] >> (b1 & 63)) & 1) != 0
+        let b0 = (h & 16_383) as usize;
+        let b1 = ((h >> 14) & 16_383) as usize;
+        let b2 = ((h >> 28) & 16_383) as usize;
+        ((self.bloom[b0 >> 6] >> (b0 & 63))
+            & (self.bloom[b1 >> 6] >> (b1 & 63))
+            & (self.bloom[b2 >> 6] >> (b2 & 63))
+            & 1)
+            != 0
     }
 }
 
@@ -1682,7 +1718,7 @@ impl Db {
                     }
                 }
             }
-            let mut bloom = [0u64; 32];
+            let mut bloom = [0u64; 256];
             let map = map
                 .into_iter()
                 .map(|(k, v)| {
