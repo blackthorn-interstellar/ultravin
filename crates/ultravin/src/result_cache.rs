@@ -575,9 +575,9 @@ impl Keys {
 /// Slots in a worker's private L1 copy of hot cache entries. Keeping a private
 /// `Arc<SharedElements>` per worker keeps `ldadd` refcount updates in L1
 /// instead of bouncing shared cache lines across multiple workers.
-const LOCAL_ENTRIES: usize = 128;
-/// Shared hits required on a worker before promoting a private copy (4th hit).
-const PROMOTE_AFTER_HITS: u8 = 3;
+const LOCAL_ENTRIES: usize = 512;
+/// Shared hits required on a worker before promoting a private copy (16th hit).
+const PROMOTE_AFTER_HITS: u8 = 15;
 
 /// One worker's side of the cache: admission, the WMI depth memo, a lazy
 /// multi-worker private L1 table of hot entries, and counters.
@@ -600,7 +600,7 @@ pub(crate) struct Worker<'a> {
     /// `(shared entry id, hit count)` per `local` slot; lazily allocated only
     /// when a table is shared by multiple workers.
     seen_shared: Vec<(u64, u8)>,
-    /// Lazily allocated 128-slot direct-mapped private cache.
+    /// Lazily allocated 512-slot direct-mapped private cache.
     local: Vec<Option<Entry<'a>>>,
     /// 1-slot MRU `(key, id)` for consecutive identical vehicles in ID-only mode.
     last_id: (Key, u64),
@@ -1403,17 +1403,19 @@ mod tests {
             Probe::Hit(Hit::Shared(_))
         ));
 
-        // Once a second worker touches table1, hits 1-3 stay shared and hit 4
-        // promotes a private copy.
+        // Once a second worker touches table1, the first `PROMOTE_AFTER_HITS`
+        // hits stay shared and the next hit promotes a private copy.
         let mut w2 = Worker::default();
-        for _ in 0..3 {
+        for _ in 0..PROMOTE_AFTER_HITS {
             assert!(matches!(
                 w2.probe(&table1, db, vin, None),
                 Probe::Hit(Hit::Shared(_))
             ));
         }
         let Probe::Hit(hit @ Hit::Local(local)) = w2.probe(&table1, db, vin, None) else {
-            panic!("fourth hit on multi-worker table should promote to Hit::Local");
+            panic!(
+                "hit after PROMOTE_AFTER_HITS on multi-worker table should promote to Hit::Local"
+            );
         };
         assert_eq!(hit.id(), 42);
         assert_eq!(local.result.elements, shared_elems);
