@@ -8,7 +8,7 @@
 //! break a pipeline pinned to them.
 
 use crate::db::Db;
-use crate::hash::{ElementIndex, ElementSet, IntSet};
+use crate::hash::{DenseElementLookup, ElementSet, IntSet};
 use crate::public_decode;
 
 /// Value type of a projected column, taken from the element's vPIC `data_type`.
@@ -289,7 +289,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
     let db = Db::embedded();
     // IdMeta is public: retain visibility filtering and last-column-wins
     // behavior even when the caller bypasses resolve_columns.
-    let mut index = ElementIndex::default();
+    let mut index = DenseElementLookup::default();
     for (ci, m) in metas.iter().enumerate() {
         if db
             .element_by_id(m.id)
@@ -335,7 +335,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                         clean.push(r.error_codes.is_clean_zero() && r.corrected_vin.is_empty());
                         let mut seen = ElementSet::default();
                         for it in &mut r.items {
-                            let Some(ci) = index.get(&it.element_id) else {
+                            let Some(ci) = index.get(it.element_id) else {
                                 continue;
                             };
                             // Mark seen before checking emptiness: the first note wins
@@ -367,7 +367,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                                     continue;
                                 }
                                 let record = &group.records[i];
-                                let Some(ci) = index.get(&record.element_id) else {
+                                let Some(ci) = index.get(record.element_id) else {
                                     continue;
                                 };
                                 if !seen.insert(record.element_id) || record.value.is_empty() {

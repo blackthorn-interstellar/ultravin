@@ -293,9 +293,94 @@ impl ElementIndex {
     }
 }
 
+/// Flat single-load element-id -> column-index lookup for batch-scoped tables
+/// such as `ids::decode_chunks_at` (built once per batch, queried per item).
+/// Keeps per-row `ElementIndex` on the 32-byte bitmap path.
+pub(crate) struct DenseElementLookup {
+    slots: [u16; 256],
+    other: IntMap<i32, usize>,
+}
+
+impl Default for DenseElementLookup {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            slots: [Self::EMPTY; 256],
+            other: IntMap::default(),
+        }
+    }
+}
+
+impl DenseElementLookup {
+    const EMPTY: u16 = u16::MAX;
+    const OVERFLOW: u16 = u16::MAX - 1;
+
+    #[cold]
+    #[inline(never)]
+    fn get_overflow(&self, id: i32) -> Option<usize> {
+        self.other.get(&id).copied()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: i32) -> Option<usize> {
+        if let Some(&slot) = self.slots.get(id as usize) {
+            if slot == Self::EMPTY {
+                None
+            } else if slot != Self::OVERFLOW {
+                Some(usize::from(slot))
+            } else {
+                self.get_overflow(id)
+            }
+        } else {
+            self.get_overflow(id)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, id: i32, index: usize) {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            if index < usize::from(Self::OVERFLOW) {
+                if *slot == Self::OVERFLOW {
+                    self.other.remove(&id);
+                }
+                *slot = index as u16;
+            } else {
+                *slot = Self::OVERFLOW;
+                self.other.insert(id, index);
+            }
+        } else {
+            self.other.insert(id, index);
+        }
+    }
+}
+
 #[cfg(test)]
 mod element_collection_tests {
     use super::*;
+
+    #[test]
+    fn dense_element_lookup_handles_inline_overwrite_overflow_and_bounds() {
+        let mut table = DenseElementLookup::default();
+        assert_eq!(table.get(0), None);
+        assert_eq!(table.get(255), None);
+        assert_eq!(table.get(256), None);
+        assert_eq!(table.get(-1), None);
+
+        table.insert(26, 3);
+        table.insert(255, 70_000);
+        table.insert(256, 4);
+        table.insert(-5, 9);
+        assert_eq!(table.get(26), Some(3));
+        assert_eq!(table.get(255), Some(70_000));
+        assert_eq!(table.get(256), Some(4));
+        assert_eq!(table.get(-5), Some(9));
+
+        table.insert(26, 70_001);
+        assert_eq!(table.get(26), Some(70_001));
+        table.insert(26, 12);
+        assert_eq!(table.get(26), Some(12));
+        assert!(table.other.get(&26).is_none());
+    }
 
     #[test]
     fn string_keys_can_be_looked_up_through_borrowed_text() {
