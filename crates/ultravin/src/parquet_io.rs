@@ -4521,14 +4521,27 @@ fn decompress_snappy_fast(
                             .write_unaligned(op.sub(offset).cast::<u128>().read_unaligned());
                         let nt = *ip;
                         op = op.add(len);
-                        // Fuse immediately-following short literal (< 16 B).
-                        if (nt & 3) == 0 && (nt >> 2) < 16 {
-                            let nlen = ((nt >> 2) as usize) + 1;
-                            let lsrc = ip.add(1);
-                            op.cast::<u128>()
-                                .write_unaligned(lsrc.cast::<u128>().read_unaligned());
-                            ip = lsrc.add(nlen);
-                            op = op.add(nlen);
+                        // Fuse immediately-following short literal (< 32 B).
+                        if (nt & 3) == 0 {
+                            let ncode = (nt >> 2) as usize;
+                            if ncode < 16 {
+                                let nlen = ncode + 1;
+                                let lsrc = ip.add(1);
+                                op.cast::<u128>()
+                                    .write_unaligned(lsrc.cast::<u128>().read_unaligned());
+                                ip = lsrc.add(nlen);
+                                op = op.add(nlen);
+                            } else if ncode < 32 {
+                                let nlen = ncode + 1;
+                                let lsrc = ip.add(1);
+                                op.cast::<u128>()
+                                    .write_unaligned(lsrc.cast::<u128>().read_unaligned());
+                                op.add(nlen - 16).cast::<u128>().write_unaligned(
+                                    lsrc.add(nlen - 16).cast::<u128>().read_unaligned(),
+                                );
+                                ip = lsrc.add(nlen);
+                                op = op.add(nlen);
+                            }
                         }
                     } else if offset >= len {
                         crate::simd::copy_short_nonoverlapping(op.sub(offset), op, len);
@@ -4588,18 +4601,41 @@ fn decompress_snappy_fast(
                                 );
                             }
                             op = op.add(len);
-                            if (nt & 3) == 0 && (nt >> 2) < 16 {
-                                let nlen = ((nt >> 2) as usize) + 1;
-                                let lsrc = ip.add(1);
-                                op.cast::<u128>()
-                                    .write_unaligned(lsrc.cast::<u128>().read_unaligned());
-                                ip = lsrc.add(nlen);
-                                op = op.add(nlen);
+                            if (nt & 3) == 0 {
+                                let ncode = (nt >> 2) as usize;
+                                if ncode < 16 {
+                                    let nlen = ncode + 1;
+                                    let lsrc = ip.add(1);
+                                    op.cast::<u128>()
+                                        .write_unaligned(lsrc.cast::<u128>().read_unaligned());
+                                    ip = lsrc.add(nlen);
+                                    op = op.add(nlen);
+                                } else if ncode < 32 {
+                                    let nlen = ncode + 1;
+                                    let lsrc = ip.add(1);
+                                    op.cast::<u128>()
+                                        .write_unaligned(lsrc.cast::<u128>().read_unaligned());
+                                    op.add(nlen - 16).cast::<u128>().write_unaligned(
+                                        lsrc.add(nlen - 16).cast::<u128>().read_unaligned(),
+                                    );
+                                    ip = lsrc.add(nlen);
+                                    op = op.add(nlen);
+                                }
                             }
                         } else {
                             copy_nonoverlapping_le64(op.sub(offset), op, len);
                             op = op.add(len);
                         }
+                    } else if offset >= 16 {
+                        let csrc = op.sub(offset);
+                        let mut i = 0usize;
+                        while i < len {
+                            op.add(i)
+                                .cast::<u128>()
+                                .write_unaligned(csrc.add(i).cast::<u128>().read_unaligned());
+                            i += 16;
+                        }
+                        op = op.add(len);
                     } else {
                         let csrc = op.sub(offset);
                         for i in 0..len {
@@ -11798,6 +11834,25 @@ mod tests {
             .expect("ref");
         assert!(decompress_snappy_fast(&vins_comp, &mut out, vins_uncomp).expect("vins"));
         assert_eq!(out, vins_ref);
+
+        // Overlapping Copy2 (offset=21, len=42/63) and fused 17..=32 B literals.
+        for dup_count in [3usize, 4, 8] {
+            let mut dups = Vec::new();
+            for _ in 0..dup_count {
+                dups.extend_from_slice(b"1HGCM82633A004352");
+            }
+            for i in 0..8u8 {
+                let mut v = *b"2T1BURHE0JC000000";
+                v[16] = b'0' + i;
+                dups.extend_from_slice(&v);
+            }
+            let (comp, uncomp) = compress_vins_17_snappy(&dups, dup_count + 8, &[], &mut scratch);
+            let expected = snap::raw::Decoder::new()
+                .decompress_vec(&comp)
+                .expect("ref");
+            assert!(decompress_snappy_fast(&comp, &mut out, uncomp).expect("dups"));
+            assert_eq!(out, expected);
+        }
 
         // Copy2 (offset > 2048) and Copy4 (offset > 65535).
         let mut copy2 = (0..3000u32).map(|i| (i * 31 + 7) as u8).collect::<Vec<_>>();
