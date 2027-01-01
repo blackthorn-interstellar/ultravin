@@ -1713,38 +1713,53 @@ impl DefLevelRle {
 }
 
 #[inline]
-fn pack_group_8(buf: &mut Vec<u8>, bit_width: u8, group: &[u16; 8]) {
+fn pack_group_8(dst: &mut [u8], bit_width: u8, group: &[u16; 8]) {
     let bw = usize::from(bit_width);
-    let mut acc: u64 = 0;
-    let mut bits: usize = 0;
-    for &v in group {
-        acc |= u64::from(v) << bits;
-        bits += bw;
-        while bits >= 8 {
-            buf.push(acc as u8);
-            acc >>= 8;
-            bits -= 8;
-        }
+    debug_assert!(bw <= 16);
+    debug_assert!(dst.len() >= bw);
+    if bw <= 8 {
+        let acc = u64::from(group[0])
+            | (u64::from(group[1]) << bw)
+            | (u64::from(group[2]) << (bw * 2))
+            | (u64::from(group[3]) << (bw * 3))
+            | (u64::from(group[4]) << (bw * 4))
+            | (u64::from(group[5]) << (bw * 5))
+            | (u64::from(group[6]) << (bw * 6))
+            | (u64::from(group[7]) << (bw * 7));
+        dst[..bw].copy_from_slice(&acc.to_le_bytes()[..bw]);
+    } else {
+        let acc = u128::from(group[0])
+            | (u128::from(group[1]) << bw)
+            | (u128::from(group[2]) << (bw * 2))
+            | (u128::from(group[3]) << (bw * 3))
+            | (u128::from(group[4]) << (bw * 4))
+            | (u128::from(group[5]) << (bw * 5))
+            | (u128::from(group[6]) << (bw * 6))
+            | (u128::from(group[7]) << (bw * 7));
+        dst[..bw].copy_from_slice(&acc.to_le_bytes()[..bw]);
     }
-    debug_assert_eq!(bits, 0);
 }
 
 fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
     const MAX_GROUPS: usize = 63;
     let bw = usize::from(bit_width);
-    let mut bp_bytes = Vec::with_capacity(MAX_GROUPS * bw);
+    assert!(bw <= 16, "u16 indices require bit_width <= 16");
+    buf.reserve(indices.len().saturating_mul(bw) / 8 + indices.len() / 64 + 16);
+    let mut bp_bytes = [0u8; MAX_GROUPS * 16];
+    let mut bp_len = 0usize;
     let mut bp_groups = 0usize;
     let mut pending = [0u16; 8];
     let mut pending_len = 0usize;
 
-    let flush_bit_packed = |out: &mut Vec<u8>, bytes: &mut Vec<u8>, groups: &mut usize| {
-        if *groups > 0 {
-            out.push(((*groups << 1) | 1) as u8);
-            out.extend_from_slice(bytes);
-            bytes.clear();
-            *groups = 0;
-        }
-    };
+    let flush_bit_packed =
+        |out: &mut Vec<u8>, bytes: &[u8; MAX_GROUPS * 16], len: &mut usize, groups: &mut usize| {
+            if *groups > 0 {
+                out.push(((*groups << 1) | 1) as u8);
+                out.extend_from_slice(&bytes[..*len]);
+                *len = 0;
+                *groups = 0;
+            }
+        };
 
     let mut i = 0usize;
     while i < indices.len() {
@@ -1761,28 +1776,30 @@ fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
             pending_len += fill;
             run_rem -= fill;
             if pending_len == 8 {
-                pack_group_8(&mut bp_bytes, bit_width, &pending);
+                pack_group_8(&mut bp_bytes[bp_len..bp_len + bw], bit_width, &pending);
+                bp_len += bw;
                 bp_groups += 1;
                 pending_len = 0;
                 if bp_groups == MAX_GROUPS {
-                    flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+                    flush_bit_packed(buf, &bp_bytes, &mut bp_len, &mut bp_groups);
                 }
             }
         }
         if run_rem >= 8 {
             debug_assert_eq!(pending_len, 0);
-            flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+            flush_bit_packed(buf, &bp_bytes, &mut bp_len, &mut bp_groups);
             push_rle_run(buf, bit_width, v, run_rem);
         } else {
             for _ in 0..run_rem {
                 pending[pending_len] = v;
                 pending_len += 1;
                 if pending_len == 8 {
-                    pack_group_8(&mut bp_bytes, bit_width, &pending);
+                    pack_group_8(&mut bp_bytes[bp_len..bp_len + bw], bit_width, &pending);
+                    bp_len += bw;
                     bp_groups += 1;
                     pending_len = 0;
                     if bp_groups == MAX_GROUPS {
-                        flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+                        flush_bit_packed(buf, &bp_bytes, &mut bp_len, &mut bp_groups);
                     }
                 }
             }
@@ -1792,10 +1809,11 @@ fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
 
     if pending_len > 0 {
         pending[pending_len..].fill(0);
-        pack_group_8(&mut bp_bytes, bit_width, &pending);
+        pack_group_8(&mut bp_bytes[bp_len..bp_len + bw], bit_width, &pending);
+        bp_len += bw;
         bp_groups += 1;
     }
-    flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
+    flush_bit_packed(buf, &bp_bytes, &mut bp_len, &mut bp_groups);
 }
 
 /// Upper bound on uncompressed bytes for a single direct `PLAIN` DataPage v1
@@ -1881,7 +1899,7 @@ fn finish_plain_page(
     descr: &ColumnDescPtr,
     props: &WriterProperties,
 ) -> WriteResult<EncodedChunk> {
-    let mut tracked = TrackedWrite::new(Vec::new());
+    let mut tracked = TrackedWrite::new(Vec::with_capacity(data_bytes.len().saturating_add(64)));
     let data_spec = {
         let mut page_writer = SerializedPageWriter::new(&mut tracked);
         let data_page = CompressedPage::new(
@@ -2411,7 +2429,12 @@ fn encode_utf8_dict_direct(
     let (data_bytes, data_uncompressed_size) =
         compress_page_buf(page_buf, compression, &mut snappy)?;
 
-    let mut tracked = TrackedWrite::new(Vec::new());
+    let mut tracked = TrackedWrite::new(Vec::with_capacity(
+        dict_bytes
+            .len()
+            .saturating_add(data_bytes.len())
+            .saturating_add(128),
+    ));
     let (dict_spec, data_spec) = {
         let mut page_writer = SerializedPageWriter::new(&mut tracked);
         let dict_page = CompressedPage::new(
@@ -3311,7 +3334,9 @@ fn compact_chunks(
 
         let total = inputs.len();
         debug_assert!(order.as_deref().is_none_or(|o| o.len() == total));
-        let mut ids = vec![0u64; total];
+        // SAFETY: `ids` keeps `len == 0` on every early-return (`failed`) and
+        // unwind path so uninitialized slots are never read or exposed.
+        let mut ids = Vec::<u64>::with_capacity(total);
         let ids_writer = IdWriter(ids.as_mut_ptr());
         let order_ref = order.as_deref();
         let current_year = crate::current_year_at(now_micros);
@@ -3372,6 +3397,10 @@ fn compact_chunks(
         if failed.load(Relaxed) {
             return Err(stopped());
         }
+        // SAFETY: rayon joined all workers and `!failed`, so every chunk ran
+        // to completion without early exit; since `order` (or `0..total`) is a
+        // permutation of `0..total`, every slot `0..total` was initialized once.
+        unsafe { ids.set_len(total) };
         let batch = RecordBatch::try_new(
             vins_schema.clone(),
             vec![vins, Arc::new(UInt64Array::from(ids))],
@@ -6079,5 +6108,124 @@ mod tests {
             arrays.push(Arc::new(StringArray::from(vec![None::<&str>; 5])));
         }
         run_case(fields, arrays, "mixed.parquet");
+    }
+
+    #[test]
+    fn pack_group_8_and_encode_rle_indices_match_reference() {
+        fn ref_pack_group_8(buf: &mut Vec<u8>, bit_width: u8, group: &[u16; 8]) {
+            let bw = usize::from(bit_width);
+            let mut acc: u64 = 0;
+            let mut bits: usize = 0;
+            for &v in group {
+                acc |= u64::from(v) << bits;
+                bits += bw;
+                while bits >= 8 {
+                    buf.push(acc as u8);
+                    acc >>= 8;
+                    bits -= 8;
+                }
+            }
+            assert_eq!(bits, 0);
+        }
+
+        for bw in 0..=16u8 {
+            let mask = if bw == 16 {
+                u16::MAX
+            } else {
+                (1u16 << bw).saturating_sub(1)
+            };
+            let group: [u16; 8] = std::array::from_fn(|i| {
+                ((i as u16).wrapping_mul(0x9E37).wrapping_add(0x1357)) & mask
+            });
+            let mut expected = Vec::new();
+            ref_pack_group_8(&mut expected, bw, &group);
+            let mut got = vec![0xFFu8; usize::from(bw)];
+            pack_group_8(&mut got, bw, &group);
+            assert_eq!(got, expected, "pack_group_8 mismatch for bit_width={bw}");
+        }
+
+        // Cross MAX_GROUPS = 63 flush boundary (65 groups = 520 values), add a
+        // mixed RLE run and a partial trailing group, and compare byte-for-byte
+        // with a reference implementation using the old heap-Vec packer.
+        for bw in [1u8, 4, 8, 9, 12, 16] {
+            let mask = if bw == 16 {
+                u16::MAX
+            } else {
+                (1u16 << bw).saturating_sub(1)
+            };
+            let mut indices = Vec::new();
+            for i in 0..520u16 {
+                indices.push(i.wrapping_mul(17).wrapping_add(3) & mask);
+            }
+            // RLE run long enough to flush pending bit-packed groups.
+            indices.extend(std::iter::repeat_n(5 & mask, 20));
+            // Trailing partial group (3 values).
+            indices.extend([1 & mask, 2 & mask, 3 & mask]);
+
+            let mut got = Vec::new();
+            encode_rle_indices(&mut got, bw, &indices);
+
+            let mut expected = Vec::new();
+            let mut bp_bytes = Vec::new();
+            let mut bp_groups = 0usize;
+            let mut pending = [0u16; 8];
+            let mut pending_len = 0usize;
+            let flush = |out: &mut Vec<u8>, bytes: &mut Vec<u8>, groups: &mut usize| {
+                if *groups > 0 {
+                    out.push(((*groups << 1) | 1) as u8);
+                    out.extend_from_slice(bytes);
+                    bytes.clear();
+                    *groups = 0;
+                }
+            };
+            let mut i = 0;
+            while i < indices.len() {
+                let v = indices[i];
+                let mut run_end = i + 1;
+                while run_end < indices.len() && indices[run_end] == v {
+                    run_end += 1;
+                }
+                let mut run_rem = run_end - i;
+                if pending_len > 0 && run_rem >= 8 {
+                    let fill = (8 - pending_len).min(run_rem);
+                    pending[pending_len..pending_len + fill].fill(v);
+                    pending_len += fill;
+                    run_rem -= fill;
+                    if pending_len == 8 {
+                        ref_pack_group_8(&mut bp_bytes, bw, &pending);
+                        bp_groups += 1;
+                        pending_len = 0;
+                        if bp_groups == 63 {
+                            flush(&mut expected, &mut bp_bytes, &mut bp_groups);
+                        }
+                    }
+                }
+                if run_rem >= 8 {
+                    flush(&mut expected, &mut bp_bytes, &mut bp_groups);
+                    push_rle_run(&mut expected, bw, v, run_rem);
+                } else {
+                    for _ in 0..run_rem {
+                        pending[pending_len] = v;
+                        pending_len += 1;
+                        if pending_len == 8 {
+                            ref_pack_group_8(&mut bp_bytes, bw, &pending);
+                            bp_groups += 1;
+                            pending_len = 0;
+                            if bp_groups == 63 {
+                                flush(&mut expected, &mut bp_bytes, &mut bp_groups);
+                            }
+                        }
+                    }
+                }
+                i = run_end;
+            }
+            if pending_len > 0 {
+                pending[pending_len..].fill(0);
+                ref_pack_group_8(&mut bp_bytes, bw, &pending);
+                bp_groups += 1;
+            }
+            flush(&mut expected, &mut bp_bytes, &mut bp_groups);
+            assert_eq!(got, expected, "encode_rle_indices mismatch for bw={bw}");
+        }
     }
 }
