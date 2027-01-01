@@ -576,9 +576,11 @@ pub(crate) fn decode_core_into<'a>(
     // decode. A nested decode therefore receives a fresh default scratch, and
     // the guard restores bounded capacity even while unwinding a panic.
     let mut scratch = DecodeScratchGuard::take();
+    let wvs_rows = wmi.map_or(&[][..], |w| db.wmi_vinschema_for(w.id.to_native()));
     decode_core_into_with_scratch(
         db,
         wmi,
+        wvs_rows,
         var_keys,
         model_year,
         model_year_source,
@@ -594,6 +596,7 @@ pub(crate) fn decode_core_into<'a>(
 pub(crate) fn decode_core_into_with_scratch<'a>(
     db: &'a Db,
     wmi: Option<&'a ArchivedWmi>,
+    wvs_rows: &'a [crate::tables::ArchivedWmiVinSchema],
     var_keys: &str,
     model_year: Option<i32>,
     model_year_source: &str,
@@ -637,7 +640,6 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
     let mut prev_id = i32::MIN;
     let mut needs_sort = false;
     let mut has_formula = false;
-    let wvs_rows = db.wmi_vinschema_for(wmiid);
     let patterns = db.patterns();
     let mut schema_resolver: Option<SchemaResolver<'a>> = None;
     for wvs in wvs_rows {

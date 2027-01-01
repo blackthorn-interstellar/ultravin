@@ -514,6 +514,8 @@ impl SpecModelIndex {
 struct VinExceptionFilter {
     words: Box<[u64]>,
     shift: u32,
+    prefix2_17: [u64; 21],
+    has_non_bucket_17: bool,
 }
 
 /// The Make table's first id and one lazily filled slot per id in its span.
@@ -846,6 +848,7 @@ impl Db {
         self.may_have_pattern_rows_for(self.wmi_by_str(wmi, now), year)
     }
 
+    #[cfg(test)]
     pub(crate) fn may_have_pattern_rows_for(
         &self,
         wmi: Option<&ArchivedWmi>,
@@ -854,7 +857,16 @@ impl Db {
         let Some(wmi) = wmi else {
             return false;
         };
-        self.wmi_vinschema_for(wmi.id.to_native()).iter().any(|r| {
+        self.may_have_pattern_rows_in(self.wmi_vinschema_for(wmi.id.to_native()), year)
+    }
+
+    #[inline]
+    pub(crate) fn may_have_pattern_rows_in(
+        &self,
+        wvs_rows: &[ArchivedWmiVinSchema],
+        year: Option<i32>,
+    ) -> bool {
+        wvs_rows.iter().any(|r| {
             year.is_none_or(|year| year >= r.yearfrom.to_native() && year <= r.yearto_or(2999))
         }) || *self.model_from_conversion.get_or_init(|| {
             self.a()
@@ -1480,18 +1492,42 @@ impl Db {
             let bits = (v.len() * 16).next_power_of_two().max(64);
             let shift = 64 - bits.trailing_zeros();
             let mut words = vec![0u64; bits / 64];
+            let mut prefix2_17 = [0u64; 21];
+            let mut has_non_bucket_17 = false;
             // Equal VINs are adjacent and interned once: hash each string once.
-            let mut ids: Vec<u32> = v.iter().map(|r| r.vin.to_native()).collect();
-            ids.dedup();
-            for id in ids {
-                let i = (hash(self.s(id)) >> shift) as usize;
-                words[i / 64] |= 1 << (i % 64);
+            let mut prev_id = u32::MAX;
+            for r in v {
+                let id = r.vin.to_native();
+                if r.checkdigit {
+                    let s = self.s(id);
+                    if s.len() == 17 {
+                        if let Some(b) = wmi_prefix_bucket(s) {
+                            prefix2_17[b / 64] |= 1u64 << (b % 64);
+                        } else {
+                            has_non_bucket_17 = true;
+                        }
+                    }
+                }
+                if id != prev_id {
+                    prev_id = id;
+                    let i = (hash(self.s(id)) >> shift) as usize;
+                    words[i / 64] |= 1 << (i % 64);
+                }
             }
             VinExceptionFilter {
                 words: words.into_boxed_slice(),
                 shift,
+                prefix2_17,
+                has_non_bucket_17,
             }
         });
+        if vin.len() == 17 && !filter.has_non_bucket_17 {
+            if let Some(b) = wmi_prefix_bucket(vin) {
+                if filter.prefix2_17[b / 64] & (1u64 << (b % 64)) == 0 {
+                    return false;
+                }
+            }
+        }
         let i = (hash(vin) >> filter.shift) as usize;
         if filter.words[i / 64] & (1 << (i % 64)) == 0 {
             return false;

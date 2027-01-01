@@ -3391,6 +3391,8 @@ struct VinPassContext<'a> {
     wmi_row_idx: Option<usize>,
     /// First row public at this decode's fixed clock.
     public_wmi: Option<&'a tables::ArchivedWmi>,
+    /// Contiguous `wmi_vinschema` rows for `public_wmi`, hoisted across passes.
+    wvs_rows: &'a [tables::ArchivedWmiVinSchema],
     is_car_mpv_lt: bool,
     is_vin_exception: bool,
 }
@@ -3399,10 +3401,12 @@ impl<'a> VinPassContext<'a> {
     fn new(db: &'a Db, vin: &str, var_wmi: &str, now_micros: i64) -> Self {
         let (any_wmi, public_wmi) = db.wmi_context(var_wmi, now_micros);
         let wmi_row_idx = any_wmi.and_then(|row| db.wmi_row_index(row));
+        let wvs_rows = public_wmi.map_or(&[][..], |w| db.wmi_vinschema_for(w.id.to_native()));
         Self {
             any_wmi,
             wmi_row_idx,
             public_wmi,
+            wvs_rows,
             is_car_mpv_lt: any_wmi
                 .map(tables::ArchivedWmi::is_car_mpv_lt)
                 .unwrap_or(false),
@@ -4114,7 +4118,10 @@ fn run_pass_into<'a>(
     // No WMI means error 7; no PatternId-bearing item means error 8. All
     // additional code weights are non-positive, so this bounds either score.
     let ceiling = tables::errorcode_weight(7).max(tables::errorcode_weight(8));
-    if error_floor > ceiling && !db.may_have_pattern_rows_for(context.public_wmi, model_year) {
+    if error_floor > ceiling
+        && (context.public_wmi.is_none()
+            || !db.may_have_pattern_rows_in(context.wvs_rows, model_year))
+    {
         return false;
     }
     if error_floor > -100
@@ -4126,6 +4133,7 @@ fn run_pass_into<'a>(
     let core = decode::decode_core_into_with_scratch(
         db,
         context.public_wmi,
+        context.wvs_rows,
         var_keys,
         model_year,
         model_year_source,
