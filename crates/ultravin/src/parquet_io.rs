@@ -4902,13 +4902,15 @@ impl DirectProjection {
             .map_or(0, |m| m + 1);
         let mut col_dtype = vec![u32::MAX; max_id];
         for (ci, meta) in metas.iter().enumerate() {
-            if let Ok(id) = usize::try_from(meta.id) {
-                let tag = match meta.dtype {
-                    IdsDType::Str => 0u32,
-                    IdsDType::Int => 1u32,
-                    IdsDType::Float => 2u32,
-                };
-                col_dtype[id] = ((ci as u32) << 2) | tag;
+            if proj.column_of(meta.id) == Some(ci) {
+                if let Ok(id) = usize::try_from(meta.id) {
+                    let tag = match meta.dtype {
+                        IdsDType::Str => 0u32,
+                        IdsDType::Int => 1u32,
+                        IdsDType::Float => 2u32,
+                    };
+                    col_dtype[id] = ((ci as u32) << 2) | tag;
+                }
             }
         }
         Self {
