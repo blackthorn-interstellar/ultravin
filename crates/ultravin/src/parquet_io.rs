@@ -2069,29 +2069,46 @@ fn finish_dict_page(
     })
 }
 
-fn def_level_page_buf(col: &dyn Array, max_def_level: i16, plain_len: usize) -> Vec<u8> {
+fn finish_def_levels(
+    cols: &[&ArrayRef],
+    max_def_level: i16,
+    total_rows: usize,
+    total_nulls: usize,
+    plain_len: usize,
+) -> Vec<u8> {
     if max_def_level == 0 {
         return Vec::with_capacity(plain_len);
     }
-    let len = col.len();
-    let null_count = col.null_count();
     let mut def = DefLevelRle::new(16usize.saturating_add(plain_len));
-    if null_count == 0 {
-        def.push_run(1, len);
-    } else if null_count == len {
-        def.push_run(0, len);
+    if total_nulls == 0 {
+        def.push_run(1, total_rows);
+    } else if total_nulls == total_rows {
+        def.push_run(0, total_rows);
     } else {
-        let nulls = col.nulls().expect("null_count > 0");
-        let mut pos = 0usize;
-        for (run_start, run_end) in nulls.valid_slices() {
-            if run_start > pos {
-                def.push_run(0, run_start - pos);
+        for &col in cols {
+            let len = col.len();
+            if len == 0 {
+                continue;
             }
-            def.push_run(1, run_end - run_start);
-            pos = run_end;
-        }
-        if pos < len {
-            def.push_run(0, len - pos);
+            let null_count = col.null_count();
+            if null_count == 0 {
+                def.push_run(1, len);
+            } else if null_count == len {
+                def.push_run(0, len);
+            } else {
+                let nulls = col.nulls().expect("null_count > 0");
+                let mut pos = 0usize;
+                for (run_start, run_end) in nulls.valid_slices() {
+                    if run_start > pos {
+                        def.push_run(0, run_start - pos);
+                    }
+                    def.push_run(1, run_end - run_start);
+                    pos = run_end;
+                }
+                if pos < len {
+                    def.push_run(0, len - pos);
+                }
+            }
         }
     }
     def.finish()
@@ -2108,13 +2125,60 @@ fn encode_plain_direct(
     descr: &ColumnDescPtr,
     props: &WriterProperties,
 ) -> WriteResult<Option<EncodedChunk>> {
-    let len = col.len();
-    if len == 0 || u32::try_from(len).is_err() {
+    encode_plain_direct_cols(&[col], field, descr, props)
+}
+
+/// Multi-batch version of [`encode_plain_direct`] for `encode_columns`,
+/// encoding all batches of column `col_idx` into a single DataPage v1 without
+/// per-row reserve checks or thread-local scratch buffers.
+fn encode_plain_direct_batches(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> WriteResult<Option<EncodedChunk>> {
+    if batches.is_empty() {
         return Ok(None);
     }
+    if batches.len() == 1 {
+        return encode_plain_direct_cols(&[batches[0].column(col_idx)], field, descr, props);
+    }
+    let cols: Vec<&ArrayRef> = batches.iter().map(|b| b.column(col_idx)).collect();
+    encode_plain_direct_cols(&cols, field, descr, props)
+}
+
+fn encode_plain_direct_cols(
+    cols: &[&ArrayRef],
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> WriteResult<Option<EncodedChunk>> {
     let max_def_level = descr.max_def_level();
-    let null_count = col.null_count();
-    if max_def_level == 0 && null_count != 0 {
+    let mut total_rows = 0usize;
+    let mut total_nulls = 0usize;
+    let mut non_empty_cols = 0usize;
+    let mut single_non_empty: Option<&ArrayRef> = None;
+    for &col in cols {
+        let len = col.len();
+        if len == 0 {
+            continue;
+        }
+        let null_count = col.null_count();
+        if max_def_level == 0 && null_count != 0 {
+            return Ok(None);
+        }
+        let Some(next_rows) = total_rows.checked_add(len) else {
+            return Ok(None);
+        };
+        total_rows = next_rows;
+        total_nulls += null_count;
+        non_empty_cols += 1;
+        if non_empty_cols == 1 {
+            single_non_empty = Some(col);
+        }
+    }
+    if total_rows == 0 || u32::try_from(total_rows).is_err() {
         return Ok(None);
     }
     let compression = props.compression(descr.path());
@@ -2122,22 +2186,34 @@ fn encode_plain_direct(
 
     let (data_bytes, uncompressed_size) = match field.data_type() {
         DataType::Utf8 => {
-            let arr = col.as_string::<i32>();
-            let offsets = arr.value_offsets();
-            let data = arr.value_data();
-            let data_bytes_len = if null_count == 0 {
-                (offsets[len] as usize) - (offsets[0] as usize)
-            } else if null_count == len {
-                0
-            } else {
-                let nulls = arr.nulls().expect("null_count > 0");
-                let mut sum = 0usize;
-                for (run_start, run_end) in nulls.valid_slices() {
-                    sum += (offsets[run_end] as usize) - (offsets[run_start] as usize);
+            let mut data_bytes_len = 0usize;
+            for &col in cols {
+                let len = col.len();
+                if len == 0 {
+                    continue;
                 }
-                sum
-            };
-            let non_null = len - null_count;
+                let null_count = col.null_count();
+                if null_count == len {
+                    continue;
+                }
+                let arr = col.as_string::<i32>();
+                let offsets = arr.value_offsets();
+                let batch_bytes = if null_count == 0 {
+                    (offsets[len] as usize) - (offsets[0] as usize)
+                } else {
+                    let nulls = arr.nulls().expect("null_count > 0");
+                    let mut sum = 0usize;
+                    for (run_start, run_end) in nulls.valid_slices() {
+                        sum += (offsets[run_end] as usize) - (offsets[run_start] as usize);
+                    }
+                    sum
+                };
+                let Some(next) = data_bytes_len.checked_add(batch_bytes) else {
+                    return Ok(None);
+                };
+                data_bytes_len = next;
+            }
+            let non_null = total_rows - total_nulls;
             let Some(plain_len) = non_null
                 .checked_mul(4)
                 .and_then(|prefix| prefix.checked_add(data_bytes_len))
@@ -2147,83 +2223,153 @@ fn encode_plain_direct(
             if plain_len > DIRECT_PLAIN_MAX_BYTES {
                 return Ok(None);
             }
-            let mut page_buf = def_level_page_buf(arr, max_def_level, plain_len);
-            if null_count == 0 {
-                let mut start = offsets[0] as usize;
-                for &end_i32 in &offsets[1..=len] {
-                    let end = end_i32 as usize;
-                    let s_len = (end - start) as u32;
-                    page_buf.extend_from_slice(&s_len.to_le_bytes());
-                    page_buf.extend_from_slice(&data[start..end]);
-                    start = end;
-                }
-            } else if null_count < len {
-                let nulls = arr.nulls().expect("null_count > 0");
-                for (run_start, run_end) in nulls.valid_slices() {
-                    let mut start = offsets[run_start] as usize;
-                    for &end_i32 in &offsets[run_start + 1..=run_end] {
-                        let end = end_i32 as usize;
-                        let s_len = (end - start) as u32;
-                        page_buf.extend_from_slice(&s_len.to_le_bytes());
-                        page_buf.extend_from_slice(&data[start..end]);
-                        start = end;
+            let mut page_buf =
+                finish_def_levels(cols, max_def_level, total_rows, total_nulls, plain_len);
+            let def_prefix_len = page_buf.len();
+            let Some(total_page_len) = def_prefix_len.checked_add(plain_len) else {
+                return Ok(None);
+            };
+            if total_page_len > DIRECT_PLAIN_MAX_BYTES {
+                return Ok(None);
+            }
+            page_buf.reserve(plain_len);
+            // SAFETY:
+            // - `page_buf.reserve(plain_len)` guarantees at least `plain_len` spare bytes
+            //   after `def_prefix_len`.
+            // - Total bytes written across all non-null values is exactly
+            //   `non_null * 4 + data_bytes_len == plain_len`.
+            // - Valid `StringArray` offsets satisfy `0 <= start <= end <= data.len()`.
+            // - `page_buf` is uniquely owned and cannot alias Arrow input buffers.
+            unsafe {
+                let mut dst = page_buf.as_mut_ptr().add(def_prefix_len);
+                for &col in cols {
+                    let len = col.len();
+                    if len == 0 {
+                        continue;
+                    }
+                    let null_count = col.null_count();
+                    if null_count == len {
+                        continue;
+                    }
+                    let arr = col.as_string::<i32>();
+                    let offsets = arr.value_offsets();
+                    let data_ptr = arr.value_data().as_ptr();
+                    if null_count == 0 {
+                        let mut start = offsets[0] as usize;
+                        for &end_i32 in &offsets[1..=len] {
+                            let end = end_i32 as usize;
+                            let n = end - start;
+                            dst.cast::<u32>().write_unaligned((n as u32).to_le());
+                            dst = dst.add(4);
+                            if n != 0 {
+                                std::ptr::copy_nonoverlapping(data_ptr.add(start), dst, n);
+                                dst = dst.add(n);
+                            }
+                            start = end;
+                        }
+                    } else {
+                        let nulls = arr.nulls().expect("null_count > 0");
+                        for (run_start, run_end) in nulls.valid_slices() {
+                            let mut start = offsets[run_start] as usize;
+                            for &end_i32 in &offsets[run_start + 1..=run_end] {
+                                let end = end_i32 as usize;
+                                let n = end - start;
+                                dst.cast::<u32>().write_unaligned((n as u32).to_le());
+                                dst = dst.add(4);
+                                if n != 0 {
+                                    std::ptr::copy_nonoverlapping(data_ptr.add(start), dst, n);
+                                    dst = dst.add(n);
+                                }
+                                start = end;
+                            }
+                        }
                     }
                 }
-            }
-            if page_buf.len() > DIRECT_PLAIN_MAX_BYTES {
-                return Ok(None);
+                debug_assert_eq!(dst, page_buf.as_mut_ptr().add(total_page_len));
+                page_buf.set_len(total_page_len);
             }
             compress_page_buf(page_buf, compression, &mut snappy)?
         }
         DataType::UInt64 => {
-            let arr = col.as_primitive::<arrow_array::types::UInt64Type>();
-            let values = arr.values();
-            let non_null = len - null_count;
+            let non_null = total_rows - total_nulls;
             let Some(plain_len) = non_null.checked_mul(std::mem::size_of::<u64>()) else {
                 return Ok(None);
             };
             if plain_len > DIRECT_PLAIN_MAX_BYTES {
                 return Ok(None);
             }
-            // Fast path: non-nullable little-endian values compress straight
-            // from the Arrow buffer with zero intermediate copy.
+            // Fast path: single non-empty non-nullable little-endian batch
+            // compresses straight from the Arrow buffer with zero intermediate copy.
             #[cfg(target_endian = "little")]
-            if max_def_level == 0 && null_count == 0 {
-                let raw = &values.inner().as_slice()[..plain_len];
+            if non_empty_cols == 1 && max_def_level == 0 && total_nulls == 0 {
+                let arr = single_non_empty
+                    .expect("non_empty_cols == 1")
+                    .as_primitive::<arrow_array::types::UInt64Type>();
+                let raw = &arr.values().inner().as_slice()[..plain_len];
                 compress_page_slice(raw, compression, &mut snappy)?
             } else {
-                let mut page_buf = def_level_page_buf(arr, max_def_level, plain_len);
-                let raw = &values.inner().as_slice()[..len * std::mem::size_of::<u64>()];
-                if null_count == 0 {
-                    page_buf.extend_from_slice(raw);
-                } else if null_count < len {
-                    let nulls = arr.nulls().expect("null_count > 0");
-                    for (run_start, run_end) in nulls.valid_slices() {
-                        page_buf.extend_from_slice(&raw[run_start * 8..run_end * 8]);
-                    }
-                }
-                if page_buf.len() > DIRECT_PLAIN_MAX_BYTES {
+                let mut page_buf =
+                    finish_def_levels(cols, max_def_level, total_rows, total_nulls, plain_len);
+                if page_buf.len().saturating_add(plain_len) > DIRECT_PLAIN_MAX_BYTES {
                     return Ok(None);
+                }
+                if total_nulls < total_rows {
+                    for &col in cols {
+                        let len = col.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        let null_count = col.null_count();
+                        if null_count == len {
+                            continue;
+                        }
+                        let arr = col.as_primitive::<arrow_array::types::UInt64Type>();
+                        let raw =
+                            &arr.values().inner().as_slice()[..len * std::mem::size_of::<u64>()];
+                        if null_count == 0 {
+                            page_buf.extend_from_slice(raw);
+                        } else {
+                            let nulls = arr.nulls().expect("null_count > 0");
+                            for (run_start, run_end) in nulls.valid_slices() {
+                                page_buf.extend_from_slice(&raw[run_start * 8..run_end * 8]);
+                            }
+                        }
+                    }
                 }
                 compress_page_buf(page_buf, compression, &mut snappy)?
             }
             #[cfg(not(target_endian = "little"))]
             {
-                let mut page_buf = def_level_page_buf(arr, max_def_level, plain_len);
-                if null_count == 0 {
-                    for &v in values.iter() {
-                        page_buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                } else if null_count < len {
-                    let nulls = arr.nulls().expect("null_count > 0");
-                    for (run_start, run_end) in nulls.valid_slices() {
-                        for &v in &values[run_start..run_end] {
-                            page_buf.extend_from_slice(&v.to_le_bytes());
+                let mut page_buf =
+                    finish_def_levels(cols, max_def_level, total_rows, total_nulls, plain_len);
+                if page_buf.len().saturating_add(plain_len) > DIRECT_PLAIN_MAX_BYTES {
+                    return Ok(None);
+                }
+                if total_nulls < total_rows {
+                    for &col in cols {
+                        let len = col.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        let null_count = col.null_count();
+                        if null_count == len {
+                            continue;
+                        }
+                        let arr = col.as_primitive::<arrow_array::types::UInt64Type>();
+                        let values = arr.values();
+                        if null_count == 0 {
+                            for &v in values.iter() {
+                                page_buf.extend_from_slice(&v.to_le_bytes());
+                            }
+                        } else {
+                            let nulls = arr.nulls().expect("null_count > 0");
+                            for (run_start, run_end) in nulls.valid_slices() {
+                                for &v in &values[run_start..run_end] {
+                                    page_buf.extend_from_slice(&v.to_le_bytes());
+                                }
+                            }
                         }
                     }
-                }
-                if page_buf.len() > DIRECT_PLAIN_MAX_BYTES {
-                    return Ok(None);
                 }
                 compress_page_buf(page_buf, compression, &mut snappy)?
             }
@@ -2234,7 +2380,7 @@ fn encode_plain_direct(
     finish_plain_page(
         data_bytes,
         uncompressed_size,
-        len,
+        total_rows,
         compression,
         descr,
         props,
@@ -2927,6 +3073,10 @@ fn encode_columns(
             }
         } else if can_encode_prim_dict_direct(field, &descr, props) {
             if let Some(chunk) = encode_prim_dict_direct(batches, i, field, &descr, props)? {
+                return Ok((i, chunk));
+            }
+        } else if can_encode_plain_direct(field, &descr, props) {
+            if let Some(chunk) = encode_plain_direct_batches(batches, i, field, &descr, props)? {
                 return Ok((i, chunk));
             }
         }
@@ -6276,6 +6426,230 @@ mod tests {
                 .set_column_bloom_filter_enabled(ColumnPath::from("vin"), true)
                 .build(),
         );
+    }
+
+    #[test]
+    fn encode_plain_direct_batches_matches_arrow_writer_and_metadata() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("desc", DataType::Utf8, true),
+            Field::new(VEHICLE_ID, DataType::UInt64, false),
+            Field::new("desc_nn", DataType::Utf8, false),
+            Field::new("id_null", DataType::UInt64, true),
+            Field::new("all_null_desc", DataType::Utf8, true),
+        ]));
+
+        let make_props = |compression: Compression, offset_index_disabled: bool| {
+            let mut b = WriterProperties::builder()
+                .set_compression(compression)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .set_offset_index_disabled(offset_index_disabled);
+            for name in ["desc", VEHICLE_ID, "desc_nn", "id_null", "all_null_desc"] {
+                b = b.set_column_dictionary_enabled(ColumnPath::from(name), false);
+            }
+            b.build()
+        };
+
+        let empty = RecordBatch::new_empty(schema.clone());
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("1HGCM82633A004352"),
+                    Some(""),
+                    Some("café🚗日本語"),
+                    None,
+                    Some("a\0b"),
+                ])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![
+                    0,
+                    1,
+                    i64::MAX as u64,
+                    (i64::MAX as u64) + 1,
+                    u64::MAX - 1,
+                    u64::MAX,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    "alpha", "", "beta", "é", "🚀", "x\0y",
+                ])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![
+                    Some(10),
+                    None,
+                    None,
+                    Some(u64::MAX),
+                    Some(42),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![None::<&str>; 6])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let all_null_rows = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![None::<&str>; 5])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![100, 101, 102, 103, 104])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["row"; 5])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![None::<u64>; 5])) as ArrayRef,
+                Arc::new(StringArray::from(vec![None::<&str>; 5])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        // Non-zero offsets on all columns via RecordBatch::slice.
+        let sliced = b1.slice(2, 3);
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("Sedan (4-door)"),
+                    Some("Truck / Pickup"),
+                    None,
+                    Some("EV"),
+                ])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![7, 8, 9, 10])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["d0", "d1", "d2", "d3"])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![Some(1), Some(2), Some(3), Some(4)])) as ArrayRef,
+                Arc::new(StringArray::from(vec![None::<&str>; 4])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let multi_cases: Vec<Vec<RecordBatch>> = vec![
+            // Mix of empty, mixed-null, all-null, sliced (non-zero offset), and full batches.
+            vec![
+                empty.clone(),
+                b1.clone(),
+                all_null_rows.clone(),
+                empty.clone(),
+                sliced.clone(),
+                b2.clone(),
+            ],
+            // Empty batch + single non-empty sliced batch (exercises non_empty_cols == 1 fast path).
+            vec![empty.clone(), sliced.clone()],
+            // Single non-empty batch with all-null column.
+            vec![all_null_rows.clone()],
+            // Trailing/leading non-null runs coalescing across batch boundaries.
+            vec![b2.clone(), b2.clone(), b1.slice(1, 2)],
+        ];
+
+        let encoders = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+
+        for compression in [Compression::SNAPPY, Compression::UNCOMPRESSED] {
+            for offset_index_disabled in [false, true] {
+                let props = make_props(compression, offset_index_disabled);
+                for batches in &multi_cases {
+                    let dir = Scratch::new();
+                    let ref_path = dir.join("ref.parquet");
+                    {
+                        let mut w = ArrowWriter::try_new(
+                            File::create(&ref_path).unwrap(),
+                            schema.clone(),
+                            Some(props.clone()),
+                        )
+                        .unwrap();
+                        for b in batches {
+                            w.write(b).unwrap();
+                        }
+                        w.close().unwrap();
+                    }
+
+                    let direct_path = dir.join("direct.parquet");
+                    let arrow = ArrowWriter::try_new(
+                        File::create(&direct_path).unwrap(),
+                        schema.clone(),
+                        Some(props.clone()),
+                    )
+                    .unwrap();
+                    let (mut file, columns) = arrow.into_serialized_writer().unwrap();
+                    let writers = columns.create_column_writers(0).unwrap();
+                    let chunks =
+                        encode_columns(writers, batches, file.schema_descr(), &props, &encoders)
+                            .expect("encode_columns");
+                    let mut rg = file.next_row_group().unwrap();
+                    for chunk in chunks {
+                        chunk.append_to_row_group(&mut rg).unwrap();
+                    }
+                    rg.close().unwrap();
+                    file.close().unwrap();
+
+                    let reader_opts = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                        .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+                    let ref_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                        File::open(&ref_path).unwrap(),
+                        reader_opts.clone(),
+                    )
+                    .unwrap();
+                    let direct_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                        File::open(&direct_path).unwrap(),
+                        reader_opts,
+                    )
+                    .unwrap();
+                    assert_eq!(ref_builder.schema(), direct_builder.schema());
+                    let ref_meta = ref_builder.metadata();
+                    let direct_meta = direct_builder.metadata();
+                    assert_eq!(direct_meta.num_row_groups(), 1);
+                    assert_eq!(ref_meta.num_row_groups(), 1);
+                    for col_idx in 0..schema.fields().len() {
+                        let dm = direct_meta.row_group(0).column(col_idx);
+                        let rm = ref_meta.row_group(0).column(col_idx);
+                        assert_eq!(dm.num_values(), rm.num_values());
+                        assert_eq!(dm.compression(), compression);
+                        assert!(dm.statistics().is_none());
+                        assert!(dm.dictionary_page_offset().is_none());
+                        let encs: Vec<Encoding> = dm.encodings().collect();
+                        assert!(encs.contains(&Encoding::PLAIN), "{encs:?}");
+                        assert!(encs.contains(&Encoding::RLE), "{encs:?}");
+                        assert!(!encs.contains(&Encoding::RLE_DICTIONARY), "{encs:?}");
+                    }
+                    if offset_index_disabled {
+                        assert!(direct_meta.offset_index().is_none());
+                    } else {
+                        let oi = direct_meta.offset_index().expect("offset index");
+                        assert_eq!(oi.len(), 1);
+                        for (col_idx, idx) in oi[0].iter().enumerate() {
+                            let dm = direct_meta.row_group(0).column(col_idx);
+                            assert_eq!(idx.page_locations.len(), 1);
+                            assert_eq!(idx.page_locations[0].offset, dm.data_page_offset());
+                            assert_eq!(idx.page_locations[0].first_row_index, 0);
+                            assert!(idx.page_locations[0].compressed_page_size > 0);
+                        }
+                    }
+
+                    assert_eq!(read_all(&direct_path), read_all(&ref_path));
+                }
+            }
+        }
+
+        // Direct helper returns None on empty slice or all-empty batches.
+        let dir = Scratch::new();
+        let props = make_props(Compression::SNAPPY, false);
+        let arrow = ArrowWriter::try_new(
+            File::create(dir.join("tmp_plain_multi.parquet")).unwrap(),
+            schema.clone(),
+            Some(props.clone()),
+        )
+        .unwrap();
+        let (file, _) = arrow.into_serialized_writer().unwrap();
+        for i in 0..schema.fields().len() {
+            let descr = file.schema_descr().column(i);
+            let field = schema.field(i);
+            assert!(encode_plain_direct_batches(&[], i, field, &descr, &props)
+                .unwrap()
+                .is_none());
+            assert!(encode_plain_direct_batches(
+                &[empty.clone(), empty.clone()],
+                i,
+                field,
+                &descr,
+                &props
+            )
+            .unwrap()
+            .is_none());
+        }
     }
 
     #[test]
