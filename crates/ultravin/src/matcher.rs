@@ -22,26 +22,101 @@ use crate::{db::Db, tables::ArchivedPattern};
 /// precomputed bitmask and must inspect `it.keys` against the VIN.
 pub(crate) const USED_MASK_UNKNOWN: u8 = 0xFF;
 
-/// Pack E6 coverage bits for VIN key positions `{0, 1, 2, 3, 4, 7}` into 7 bits
-/// (`0x40` = unknown). Only plain ASCII uppercase keys composed strictly of
-/// `0-9`, `A-Z`, `*`, and `|` are precomputed; anything else returns `0x40`.
-#[inline]
-pub(crate) fn pack_used_mask(has_bracket: bool, bytes: &[u8]) -> u8 {
-    if has_bracket {
-        return 0x40;
-    }
-    for &b in bytes {
-        if !(b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'*' || b == b'|') {
-            return 0x40;
+const DEFAULT_CHAR_MASK: u128 = {
+    let mut mask = 0u128;
+    let mut c = 0u8;
+    while c < 128 {
+        if crate::checkdigit::is_default_char(c) {
+            mask |= 1u128 << c;
         }
+        c += 1;
     }
-    let mut mask = 0u8;
-    for (out_bit, &pos) in [0usize, 1, 2, 3, 4, 7].iter().enumerate() {
-        if let Some(&b) = bytes.get(pos) {
-            if b != b'*' && b != b'|' {
-                mask |= 1 << out_bit;
+    mask
+};
+
+/// Pack E6 coverage bits for VIN key positions `{0, 1, 2, 3, 4, 7}` into 7 bits
+/// (`0x40` = unknown). Plain ASCII uppercase keys composed strictly of `0-9`,
+/// `A-Z`, `*`, and `|` are precomputed; non-fallback bracket keys whose classes
+/// match `errors::class_allows` unconditionally for every regex-matched ASCII
+/// uppercase VIN byte are also precomputed. Anything else returns `0x40`.
+#[inline]
+pub(crate) fn pack_used_mask(has_bracket: bool, bytes: &[u8], is_fallback: bool) -> u8 {
+    if !has_bracket {
+        for &b in bytes {
+            if !(b.is_ascii_digit() || b.is_ascii_uppercase() || b == b'*' || b == b'|') {
+                return 0x40;
             }
         }
+        let mut mask = 0u8;
+        for (out_bit, &pos) in [0usize, 1, 2, 3, 4, 7].iter().enumerate() {
+            if let Some(&b) = bytes.get(pos) {
+                if b != b'*' && b != b'|' {
+                    mask |= 1 << out_bit;
+                }
+            }
+        }
+        return mask;
+    }
+    if is_fallback {
+        return 0x40;
+    }
+    let mut mask = 0u8;
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let covered = if b == b'[' {
+            let Some(rel) = memchr::memchr(b']', &bytes[i + 1..]) else {
+                return 0x40;
+            };
+            let body = &bytes[i + 1..i + 1 + rel];
+            if body.is_empty() {
+                return 0x40;
+            }
+            let mut has_dash = false;
+            for &c in body {
+                if c == b'-' {
+                    has_dash = true;
+                } else if c == b'[' || c == b'\\' || c == b'^' || c == b'*' || c == b'|' {
+                    return 0x40;
+                }
+            }
+            if has_dash {
+                let Some(class_mask) = crate::errors::range_class_mask(body) else {
+                    return 0x40;
+                };
+                if (class_mask & !DEFAULT_CHAR_MASK) != 0 {
+                    return 0x40;
+                }
+            } else {
+                for &c in body {
+                    if !(c.is_ascii_digit() || c.is_ascii_uppercase()) {
+                        return 0x40;
+                    }
+                }
+            }
+            i += rel + 2;
+            true
+        } else if b.is_ascii_digit() || b.is_ascii_uppercase() {
+            i += 1;
+            true
+        } else if b == b'*' || b == b'|' {
+            i += 1;
+            false
+        } else {
+            return 0x40;
+        };
+        if covered {
+            let out_bit = match pos {
+                0..=4 => Some(pos),
+                7 => Some(5),
+                _ => None,
+            };
+            if let Some(bit) = out_bit {
+                mask |= 1 << bit;
+            }
+        }
+        pos += 1;
     }
     mask
 }
@@ -819,7 +894,12 @@ impl PatternIndex {
                 index
             });
             group_counts[group] += 1;
-            let mask7 = u32::from(pack_used_mask(p.has_bracket, raw_key.as_bytes()));
+            let is_fallback = matches!(matchers[group], GroupMatcher::Fallback(_));
+            let mask7 = u32::from(pack_used_mask(
+                p.has_bracket,
+                raw_key.as_bytes(),
+                is_fallback,
+            ));
             assignments.push((group as u32, ((start + i as u32) << 7) | mask7));
         }
         let mut groups: Vec<KeyGroup> = Vec::with_capacity(matchers.len());

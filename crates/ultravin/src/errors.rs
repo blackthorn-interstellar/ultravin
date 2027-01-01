@@ -947,7 +947,7 @@ fn class_allows(body: &str, c: char) -> bool {
 /// The `-` classes the archive holds: single alphanumerics or ascending `X-Y`
 /// ranges. `None` for any other shape (a `^`, a stray `-`, punctuation), which
 /// keeps the regex.
-fn range_class_mask(mut items: &[u8]) -> Option<u128> {
+pub(crate) fn range_class_mask(mut items: &[u8]) -> Option<u128> {
     let mut mask = 0u128;
     while let [lo, rest @ ..] = items {
         let (hi, rest) = match rest {
@@ -2487,5 +2487,91 @@ mod c5_stamp_tests {
                 "mismatch for cv={s:?} bad={bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn bracket_pack_used_mask_matches_update_used_key_ascii() {
+        use crate::matcher::{pack_used_mask, unpack_used_mask};
+
+        let samples: &[(&str, bool, &str, bool)] = &[
+            // (key, has_bracket, vin_17, expect_known)
+            ("[A-H]1234", true, "111A1234000000000", true),
+            ("[A-Z]1234", true, "111I1234000000000", false),
+            ("[A-Z]1234", true, "111A1234000000000", false),
+            ("[0-9]1234", true, "11171234000000000", true),
+            ("[123]1*4", true, "11121X40000000000", true),
+            ("[AI]1234", true, "111I1234000000000", true),
+            ("[^A]1234", true, "111B1234000000000", false),
+            ("[1-9]234567[A-H]", true, "1111234567A000000", true),
+            ("[1-9]*|45[A-H]7[0-9]", true, "1111X|45A79000000", true),
+            ("[1-9]234567[A-Z]", true, "1111234567Q000000", false),
+            ("A[12]345", true, "111A2345000000000", true),
+            ("A[12", true, "111A1200000000000", false),
+            ("A[]345", true, "111A1345000000000", false),
+            ("A[1*2]345", true, "111A1345000000000", false),
+            ("A[1|2]345", true, "111A1345000000000", false),
+            ("A[1-9]345", true, "111A5345000000000", true),
+            ("[A-H]1234", true, "111A1234000000000", true),
+            ("1234*678", false, "1111234X678000000", true),
+        ];
+        for &(key, has_bracket, vin, expect_known) in samples {
+            let packed = pack_used_mask(has_bracket, key.as_bytes(), false);
+            assert_eq!(packed & 0x40 == 0, expect_known, "key={key}");
+            if expect_known {
+                let unpacked = unpack_used_mask(packed);
+                let mut used_bits = 0u8;
+                let mut remaining = 0x9Fu8;
+                super::update_used_key_ascii(vin.as_bytes(), key, &mut used_bits, &mut remaining);
+                assert_eq!(unpacked, used_bits, "key={key} vin={vin}");
+            }
+        }
+        // Fallback bracket keys stay unknown.
+        assert_eq!(pack_used_mask(true, b"[A-H]1234", true), 0x40);
+
+        // Sweep real archive bracket keys across a matching VIN built from the class.
+        let db = crate::Db::embedded();
+        let mut tested = 0usize;
+        let mut known = 0usize;
+        for p in db.patterns() {
+            if !p.has_bracket {
+                continue;
+            }
+            let key = db.s(p.keys.to_native());
+            let packed = pack_used_mask(true, key.as_bytes(), false);
+            tested += 1;
+            if packed & 0x40 != 0 {
+                continue;
+            }
+            known += 1;
+            let unpacked = unpack_used_mask(packed);
+            let mut vin = *b"11100000000000000";
+            let bytes = key.as_bytes();
+            let mut i = 0usize;
+            let mut pos = 0usize;
+            while i < bytes.len() && pos + 3 < vin.len() {
+                if bytes[i] == b'[' {
+                    let rel = memchr::memchr(b']', &bytes[i + 1..]).unwrap();
+                    let body = &bytes[i + 1..i + 1 + rel];
+                    let ch = if let Some(mask) = super::range_class_mask(body) {
+                        mask.trailing_zeros() as u8
+                    } else {
+                        body[0]
+                    };
+                    vin[pos + 3] = ch;
+                    i += rel + 2;
+                } else {
+                    if bytes[i] != b'*' && bytes[i] != b'|' {
+                        vin[pos + 3] = bytes[i];
+                    }
+                    i += 1;
+                }
+                pos += 1;
+            }
+            let mut used_bits = 0u8;
+            let mut remaining = 0x9Fu8;
+            super::update_used_key_ascii(&vin, key, &mut used_bits, &mut remaining);
+            assert_eq!(unpacked, used_bits, "archive key={key}");
+        }
+        assert!(tested > 0 && known > 0, "tested={tested} known={known}");
     }
 }

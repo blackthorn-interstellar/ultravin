@@ -921,6 +921,7 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         let keys = items[idx].keys.clone();
         let pattern_id = items[idx].pattern_id;
         let vin_schema_id = items[idx].vin_schema_id;
+        let used_mask = items[idx].used_mask;
         if let Some(em) = db.enginemodel_by_norm(em_name) {
             for child in db.enginemodelpatterns_for(em.id.to_native()) {
                 items.push(DecodingItem {
@@ -936,7 +937,7 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     priority: 50,
                     to_be_qced: false,
                     source_kind: SourceKind::Pattern,
-                    used_mask: USED_MASK_UNKNOWN,
+                    used_mask,
                 });
             }
         }
@@ -1427,15 +1428,22 @@ fn append_make<'a>(
 ) -> bool {
     let model_item = elem28_idx.map(|i| {
         let it = &items[i];
+        let used_mask = if matches!(it.source_kind, SourceKind::Pattern | SourceKind::PatternModel)
+        {
+            it.used_mask
+        } else {
+            USED_MASK_UNKNOWN
+        };
         (
             it.attribute_id.clone(),
             it.pattern_id,
             it.keys.clone(),
             it.vin_schema_id,
+            used_mask,
         )
     });
 
-    if let Some((model_attr, pattern_id, keys, vin_schema_id)) = model_item {
+    if let Some((model_attr, pattern_id, keys, vin_schema_id, used_mask)) = model_item {
         let mut emitted = false;
         if let Ok(modelid) = model_attr.parse::<i32>() {
             for mm in db.makes_for_model(modelid) {
@@ -1453,7 +1461,7 @@ fn append_make<'a>(
                     priority: 1000,
                     to_be_qced: false,
                     source_kind: SourceKind::PatternModel,
-                    used_mask: USED_MASK_UNKNOWN,
+                    used_mask,
                 });
                 emitted = true;
             }
@@ -1544,6 +1552,14 @@ fn append_conversions<'a>(
         let pattern_id = src.pattern_id;
         let vin_schema_id = src.vin_schema_id;
         let wmi_id = src.wmi_id;
+        let used_mask = if matches!(
+            src.source_kind,
+            SourceKind::Pattern | SourceKind::PatternModel
+        ) {
+            src.used_mask
+        } else {
+            USED_MASK_UNKNOWN
+        };
         let (result, source) = db.eval_conversion(r.conv_id, r.formula_id, &src.attribute_id);
         items.push(DecodingItem {
             created_on: NULL_I64,
@@ -1558,7 +1574,7 @@ fn append_conversions<'a>(
             priority: 100,
             to_be_qced: false,
             source_kind: SourceKind::Dynamic,
-            used_mask: USED_MASK_UNKNOWN,
+            used_mask,
         });
     }
 }
@@ -1775,13 +1791,7 @@ fn append_vehicle_specs<'a>(
     }
     let mut tbl1 = Vec::new();
     append_vehicle_specs_with_keys(
-        db,
-        items,
-        makeids,
-        model_year,
-        elem39_idx,
-        elem28_idx,
-        &mut tbl1,
+        db, items, makeids, model_year, elem39_idx, elem28_idx, &mut tbl1,
     )
 }
 
