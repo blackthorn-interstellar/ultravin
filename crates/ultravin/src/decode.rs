@@ -1511,8 +1511,10 @@ fn append_make<'a>(
 ) -> bool {
     let model_item = elem28_idx.map(|i| {
         let it = &items[i];
-        let used_mask = if matches!(it.source_kind, SourceKind::Pattern | SourceKind::PatternModel)
-        {
+        let used_mask = if matches!(
+            it.source_kind,
+            SourceKind::Pattern | SourceKind::PatternModel
+        ) {
             it.used_mask
         } else {
             USED_MASK_UNKNOWN

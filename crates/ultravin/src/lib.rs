@@ -4296,8 +4296,8 @@ fn score_core(
         }
         if !seen_year && id == 29 {
             seen_year = true;
-            model_year = resolve::parse_id(val)
-                .map(|y| y + if caller_year == Some(y) { 10000 } else { 0 });
+            model_year =
+                resolve::parse_id(val).map(|y| y + if caller_year == Some(y) { 10000 } else { 0 });
         }
     }
     // Deferred defaults: each applying row has a non-empty value and an element

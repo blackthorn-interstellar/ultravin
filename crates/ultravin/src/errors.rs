@@ -1757,7 +1757,15 @@ pub(crate) fn compute_errors_with_context(
                         }
                 })
                 .map(|it| it.keys.as_ref());
-            errorcode(db, vin, var_wmi, wmi_row_idx, model_year, None, matched_keys)
+            errorcode(
+                db,
+                vin,
+                var_wmi,
+                wmi_row_idx,
+                model_year,
+                None,
+                matched_keys,
+            )
         };
         raw.0 |= ec.codes.0;
         corrected_vin = ec.corrected_vin;
