@@ -445,15 +445,16 @@ impl ArrowDecoder {
 struct RawStringColumn {
     values: Vec<u8>,
     offsets: Vec<i32>,
+    len: u32,
+    capacity: u32,
     nulls: Option<Vec<u8>>,
-    len: usize,
-    capacity: usize,
-    bpr_hint: usize,
+    bpr_hint: u16,
     has_valid_empty: bool,
 }
 
 impl RawStringColumn {
     fn new(capacity: usize, first_row: usize, first_value: &str) -> Self {
+        assert!(capacity <= u32::MAX as usize && first_row < u32::MAX as usize);
         let mut offsets = Vec::with_capacity(capacity.saturating_add(1).max(first_row + 2));
         offsets.push(0);
         let bpr_hint = first_value.len().clamp(8, 32);
@@ -464,10 +465,10 @@ impl RawStringColumn {
         let mut col = Self {
             values,
             offsets,
-            nulls,
             len: 0,
-            capacity,
-            bpr_hint,
+            capacity: capacity as u32,
+            nulls,
+            bpr_hint: bpr_hint as u16,
             has_valid_empty: false,
         };
         col.push(first_row, first_value);
@@ -477,6 +478,7 @@ impl RawStringColumn {
     fn new_repeated(capacity: usize, count: usize, value: &str) -> Self {
         let bytes = value.as_bytes();
         let cap = capacity.max(count);
+        assert!(cap <= u32::MAX as usize);
         let mut offsets = Vec::with_capacity(cap.saturating_add(1));
         offsets.push(0);
         let mut values = Vec::with_capacity(cap.saturating_mul(bytes.len()));
@@ -488,24 +490,25 @@ impl RawStringColumn {
         Self {
             values,
             offsets,
+            len: count as u32,
+            capacity: cap as u32,
             nulls: None,
-            len: count,
-            capacity: cap,
-            bpr_hint: bytes.len().max(1),
+            bpr_hint: bytes.len().clamp(1, usize::from(u16::MAX)) as u16,
             has_valid_empty: count > 0 && bytes.is_empty(),
         }
     }
 
     fn ensure_nulls(&mut self, rows: usize) {
         let need_bytes = rows.div_ceil(8);
+        let cap_bytes = (self.capacity as usize).div_ceil(8);
         if let Some(bits) = &mut self.nulls {
             if bits.len() < need_bytes {
-                bits.resize(need_bytes.max(self.capacity.div_ceil(8)), 0);
+                bits.resize(need_bytes.max(cap_bytes), 0);
             }
         } else {
-            let alloc = need_bytes.max(self.capacity.div_ceil(8));
+            let alloc = need_bytes.max(cap_bytes);
             let mut bits = vec![0u8; alloc];
-            set_bits(&mut bits, 0, self.len);
+            set_bits(&mut bits, 0, self.len as usize);
             self.nulls = Some(bits);
         }
     }
@@ -513,17 +516,20 @@ impl RawStringColumn {
     #[cold]
     #[inline(never)]
     fn push_slow(&mut self, row: usize, value: &str) {
-        let need_offsets = self.capacity.saturating_add(1);
+        assert!(row < u32::MAX as usize);
+        let cap = self.capacity as usize;
+        let cur_len = self.len as usize;
+        let need_offsets = cap.saturating_add(1);
         if self.offsets.capacity() < need_offsets {
             self.offsets.reserve(need_offsets - self.offsets.len());
         }
-        let gap = row - self.len;
+        let gap = row - cur_len;
         if gap > 0 {
             self.ensure_nulls(row + 1);
             let cur = *self.offsets.last().expect("offsets starts with 0");
             self.offsets.reserve(gap + 1);
             fill_linear_offsets(&mut self.offsets, cur, 0, gap);
-            self.len = row;
+            self.len = row as u32;
         }
         if let Some(bits) = &mut self.nulls {
             let byte_idx = row >> 3;
@@ -545,9 +551,8 @@ impl RawStringColumn {
             .expect("a decoded text column holds over 2 GiB in one batch");
         let old = self.values.len();
         if self.values.capacity() == 0 {
-            let init_bytes = self
-                .capacity
-                .saturating_mul(self.bpr_hint)
+            let init_bytes = cap
+                .saturating_mul(usize::from(self.bpr_hint))
                 .max(bytes.len())
                 .min(i32::MAX as usize);
             self.values.reserve_exact(init_bytes);
@@ -577,7 +582,7 @@ impl RawStringColumn {
             self.values.set_len(old + bytes.len());
         }
         self.offsets.push(next_len);
-        self.len = row + 1;
+        self.len = (row + 1) as u32;
     }
 
     #[inline]
@@ -587,10 +592,11 @@ impl RawStringColumn {
         let vcap = self.values.capacity();
         let olen = self.offsets.len();
         let ocap = self.offsets.capacity();
-        if row == self.len && !bytes.is_empty() && bytes.len() <= vcap - vlen && olen < ocap {
+        let cur_len = self.len as usize;
+        if row == cur_len && !bytes.is_empty() && bytes.len() <= vcap - vlen && olen < ocap {
             if let Some(bits) = &mut self.nulls {
                 let byte_idx = row >> 3;
-                debug_assert!(row >= self.capacity || byte_idx < bits.len());
+                debug_assert!(row >= self.capacity as usize || byte_idx < bits.len());
                 if byte_idx < bits.len() {
                     // SAFETY: guarded by `byte_idx < bits.len()`.
                     unsafe {
@@ -602,7 +608,7 @@ impl RawStringColumn {
                 }
             }
             let new_vlen = vlen + bytes.len();
-            debug_assert_eq!(olen, self.len + 1);
+            debug_assert_eq!(olen, cur_len + 1);
             debug_assert!(new_vlen <= vcap && new_vlen <= i32::MAX as usize);
             // SAFETY:
             // - `bytes.len() <= vcap - vlen` guarantees `self.values` has room
@@ -620,36 +626,39 @@ impl RawStringColumn {
                 self.offsets.as_mut_ptr().add(olen).write(new_vlen as i32);
                 self.offsets.set_len(olen + 1);
             }
-            self.len = row + 1;
+            self.len = (row + 1) as u32;
             return;
         }
         self.push_slow(row, value);
     }
 
     fn finish_rows(&mut self, rows: usize) {
-        if rows > self.len {
-            let gap = rows - self.len;
+        assert!(rows <= u32::MAX as usize);
+        let cur_len = self.len as usize;
+        if rows > cur_len {
+            let gap = rows - cur_len;
             self.ensure_nulls(rows);
             let cur = *self.offsets.last().expect("offsets starts with 0");
             self.offsets.reserve(gap);
             fill_linear_offsets(&mut self.offsets, cur, 0, gap);
-            self.len = rows;
+            self.len = rows as u32;
         }
     }
 
     fn constant_value(&self) -> Option<&str> {
-        if self.nulls.is_some() || self.len == 0 {
+        let len = self.len as usize;
+        if self.nulls.is_some() || len == 0 {
             return None;
         }
         let first_len = self.offsets[1] as usize;
-        if self.values.len() != first_len.checked_mul(self.len)? {
+        if self.values.len() != first_len.checked_mul(len)? {
             return None;
         }
-        if self.len > 1 && (self.offsets[2] - self.offsets[1]) as usize != first_len {
+        if len > 1 && (self.offsets[2] - self.offsets[1]) as usize != first_len {
             return None;
         }
         let first = &self.values[..first_len];
-        for i in 1..self.len {
+        for i in 1..len {
             let lo = self.offsets[i] as usize;
             let hi = self.offsets[i + 1] as usize;
             if hi - lo != first_len || &self.values[lo..hi] != first {
@@ -662,10 +671,13 @@ impl RawStringColumn {
 
     #[cfg(test)]
     fn finish(&mut self) -> arrow_array::StringArray {
-        let len = std::mem::take(&mut self.len);
+        let len = std::mem::take(&mut self.len) as usize;
         let values = std::mem::take(&mut self.values);
         if len > 0 {
-            self.bpr_hint = values.len().div_ceil(len).max(1);
+            self.bpr_hint = values
+                .len()
+                .div_ceil(len)
+                .clamp(1, usize::from(u16::MAX)) as u16;
         }
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let nulls = self.nulls.take().map(|bits| {
@@ -691,7 +703,7 @@ impl RawStringColumn {
             arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::new(
                 arrow_buffer::Buffer::from_vec(bits),
                 0,
-                self.len,
+                self.len as usize,
             ))
         });
         // SAFETY: `offsets` starts at 0, grows monotonically by valid UTF-8 byte
@@ -721,6 +733,9 @@ enum ArrowColumn {
     Int(Int64Builder),
     Float(Float64Builder),
 }
+
+const _: () = assert!(std::mem::size_of::<RawStringColumn>() <= 88);
+const _: () = assert!(std::mem::size_of::<ArrowColumn>() <= 112);
 
 impl ArrowColumn {
     fn new(dtype: IdsDType, rows: usize) -> Self {
@@ -869,51 +884,9 @@ impl ArrowColumn {
         v.append_option(value.parse::<f64>().ok());
     }
 
-    #[inline]
-    fn push_str(&mut self, row: usize, value: &str) {
+    #[inline(never)]
+    fn push_str_non_str(&mut self, row: usize, value: &str) {
         match self {
-            Self::Str(v) => {
-                let bytes = value.as_bytes();
-                let blen = bytes.len();
-                let vlen = v.values.len();
-                let vcap = v.values.capacity();
-                let olen = v.offsets.len();
-                let ocap = v.offsets.capacity();
-                if blen <= 64
-                    && blen != 0
-                    && row == v.len
-                    && row < v.capacity
-                    && blen <= vcap - vlen
-                    && olen < ocap
-                {
-                    if let Some(bits) = &mut v.nulls {
-                        let byte_idx = row >> 3;
-                        debug_assert!(byte_idx < bits.len());
-                        // SAFETY: `ensure_nulls` and `RawStringColumn::new` allocate at
-                        // least `self.capacity.div_ceil(8)` bytes, and `row < v.capacity`.
-                        unsafe {
-                            *bits.get_unchecked_mut(byte_idx) |= 1 << (row & 7);
-                        }
-                    }
-                    let new_vlen = vlen + blen;
-                    debug_assert_eq!(olen, v.len + 1);
-                    debug_assert!(new_vlen <= vcap && new_vlen <= i32::MAX as usize);
-                    // SAFETY: guarded by `blen <= vcap - vlen`, `olen < ocap`, and `vcap <= i32::MAX`.
-                    unsafe {
-                        copy_gather_nonoverlapping(
-                            bytes.as_ptr(),
-                            v.values.as_mut_ptr().add(vlen),
-                            blen,
-                        );
-                        v.values.set_len(new_vlen);
-                        v.offsets.as_mut_ptr().add(olen).write(new_vlen as i32);
-                        v.offsets.set_len(olen + 1);
-                    }
-                    v.len = row + 1;
-                } else {
-                    v.push_slow(row, value);
-                }
-            }
             Self::ConstStr {
                 value: cval, rows, ..
             } if row == *rows && crate::simd::eq_bytes_14(value, b"Not Applicable") => {
@@ -923,6 +896,55 @@ impl ArrowColumn {
             Self::Int(v) => Self::push_int(v, row, value),
             Self::Float(v) => Self::push_float(v, row, value),
             Self::Empty { .. } | Self::ConstStr { .. } => self.push_str_cold(row, value),
+            Self::Str(_) => unreachable!("handled in push_str fast path"),
+        }
+    }
+
+    #[inline(always)]
+    fn push_str(&mut self, row: usize, value: &str) {
+        if let Self::Str(v) = self {
+            let bytes = value.as_bytes();
+            let blen = bytes.len();
+            let vlen = v.values.len();
+            let vcap = v.values.capacity();
+            let olen = v.offsets.len();
+            let ocap = v.offsets.capacity();
+            if blen <= 64
+                && blen != 0
+                && row == v.len as usize
+                && row < v.capacity as usize
+                && blen <= vcap - vlen
+                && olen < ocap
+            {
+                if let Some(bits) = &mut v.nulls {
+                    let byte_idx = row >> 3;
+                    debug_assert!(byte_idx < bits.len());
+                    // SAFETY: `ensure_nulls` and `RawStringColumn::new` allocate at
+                    // least `self.capacity.div_ceil(8)` bytes, and `row < v.capacity`.
+                    unsafe {
+                        *bits.get_unchecked_mut(byte_idx) |= 1 << (row & 7);
+                    }
+                }
+                let new_vlen = vlen + blen;
+                debug_assert_eq!(olen, v.len as usize + 1);
+                debug_assert!(new_vlen <= vcap && new_vlen <= i32::MAX as usize);
+                // SAFETY: guarded by `blen <= vcap - vlen`, `olen < ocap`, and `vcap <= i32::MAX`.
+                unsafe {
+                    copy_gather_nonoverlapping(
+                        bytes.as_ptr(),
+                        v.values.as_mut_ptr().add(vlen),
+                        blen,
+                    );
+                    v.values.set_len(new_vlen);
+                    v.offsets.as_mut_ptr().add(olen).write(new_vlen as i32);
+                    v.offsets.set_len(olen + 1);
+                }
+                v.len = (row + 1) as u32;
+            } else {
+                v.push_slow(row, value);
+            }
+        } else {
+            self.push_str_non_str(row, value);
         }
     }
 }
@@ -3905,7 +3927,7 @@ fn concat_string_columns(
                 if s.nulls.is_some() {
                     any_nulls = true;
                 }
-                (s.len, s.values.len())
+                (s.len as usize, s.values.len())
             }
             ArrowColumn::ConstStr { value, rows, .. } => {
                 let len = value.len().checked_mul(*rows).ok_or_else(|| {
@@ -4001,7 +4023,7 @@ fn concat_string_columns(
                     }
                 }
                 ArrowColumn::Str(s) => {
-                    let rows = s.len;
+                    let rows = s.len as usize;
                     if rows > 0 {
                         let vlen = s.values.len();
                         debug_assert_eq!(s.offsets[0], 0);
@@ -4367,7 +4389,7 @@ fn fused_scatter_dict_strings(
                 let src_vals = s.values.as_slice();
                 let src_offs = s.offsets.as_slice();
                 let src_nulls = s.nulls.as_deref();
-                for local in 0..s.len {
+                for local in 0..s.len as usize {
                     let orig_idx = order[sorted_pos] as usize;
                     sorted_pos += 1;
                     let valid = src_nulls.is_none_or(|nb| (nb[local >> 3] >> (local & 7)) & 1 != 0);
@@ -6012,7 +6034,7 @@ mod tests {
                 .map(|c| match c {
                     ArrowColumn::Empty { rows, .. } => *rows,
                     ArrowColumn::ConstStr { rows, .. } => *rows,
-                    ArrowColumn::Str(s) => s.len,
+                    ArrowColumn::Str(s) => s.len as usize,
                     _ => unreachable!(),
                 })
                 .sum();
