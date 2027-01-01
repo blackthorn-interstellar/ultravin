@@ -349,7 +349,7 @@ pub(crate) fn scrub_value(v: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, 
 }
 
 /// Scrub line-control bytes in place without moving `Cow` on clean values.
-#[cfg(feature = "arrow")]
+#[cfg(feature = "parquet")]
 #[inline]
 pub(crate) fn scrub_value_in_place(v: &mut std::borrow::Cow<'_, str>) {
     if has_line_control(v.as_bytes()) {
