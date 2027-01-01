@@ -4413,49 +4413,82 @@ fn decompress_snappy_fast(
             while ip <= src_slack && op <= dst_slack {
                 let tag = *ip;
                 ip = ip.add(1);
-                match tag & 3 {
-                    0 => {
-                        let code = (tag >> 2) as usize;
-                        if code < 16 {
-                            let lit_len = code + 1;
-                            op.cast::<u128>()
-                                .write_unaligned(ip.cast::<u128>().read_unaligned());
-                            ip = ip.add(lit_len);
-                            op = op.add(lit_len);
-                        } else if code < 32 {
-                            let lit_len = code + 1;
-                            op.cast::<u128>()
-                                .write_unaligned(ip.cast::<u128>().read_unaligned());
-                            op.add(lit_len - 16).cast::<u128>().write_unaligned(
-                                ip.add(lit_len - 16).cast::<u128>().read_unaligned(),
-                            );
-                            ip = ip.add(lit_len);
-                            op = op.add(lit_len);
-                        } else if code < 60 {
-                            let lit_len = code + 1;
-                            copy_nonoverlapping_le64(ip, op, lit_len);
-                            ip = ip.add(lit_len);
-                            op = op.add(lit_len);
-                        } else {
-                            ip = ip.sub(1);
-                            break;
-                        }
+                let kind = tag & 3;
+                if kind == 1 {
+                    let len = (((tag >> 2) & 7) as usize) + 4;
+                    let offset = (((tag >> 5) as usize) << 8) | (*ip as usize);
+                    ip = ip.add(1);
+                    let written = op.offset_from(dst_base) as usize;
+                    if offset == 0 || offset > written {
+                        return Err(ParquetError::Io(
+                            "malformed snappy copy1 offset/length".to_string(),
+                        ));
                     }
-                    1 => {
-                        let len = (((tag >> 2) & 7) as usize) + 4;
-                        let offset = (((tag >> 5) as usize) << 8) | (*ip as usize);
-                        ip = ip.add(1);
-                        let written = op.offset_from(dst_base) as usize;
-                        if offset == 0 || offset > written {
-                            return Err(ParquetError::Io(
-                                "malformed snappy copy1 offset/length".to_string(),
-                            ));
+                    if offset >= 16 {
+                        op.cast::<u128>()
+                            .write_unaligned(op.sub(offset).cast::<u128>().read_unaligned());
+                        op = op.add(len);
+                        // Fuse immediately-following short literal (< 16 B).
+                        let nt = *ip;
+                        if (nt & 3) == 0 && (nt >> 2) < 16 {
+                            let nlen = ((nt >> 2) as usize) + 1;
+                            let lsrc = ip.add(1);
+                            op.cast::<u128>()
+                                .write_unaligned(lsrc.cast::<u128>().read_unaligned());
+                            ip = lsrc.add(nlen);
+                            op = op.add(nlen);
                         }
-                        if offset >= 16 {
+                    } else if offset >= len {
+                        crate::simd::copy_short_nonoverlapping(op.sub(offset), op, len);
+                        op = op.add(len);
+                    } else {
+                        let csrc = op.sub(offset);
+                        for i in 0..len {
+                            *op.add(i) = *csrc.add(i);
+                        }
+                        op = op.add(len);
+                    }
+                } else if kind == 0 {
+                    let code = (tag >> 2) as usize;
+                    if code < 16 {
+                        let lit_len = code + 1;
+                        op.cast::<u128>()
+                            .write_unaligned(ip.cast::<u128>().read_unaligned());
+                        ip = ip.add(lit_len);
+                        op = op.add(lit_len);
+                    } else if code < 32 {
+                        let lit_len = code + 1;
+                        op.cast::<u128>()
+                            .write_unaligned(ip.cast::<u128>().read_unaligned());
+                        op.add(lit_len - 16).cast::<u128>().write_unaligned(
+                            ip.add(lit_len - 16).cast::<u128>().read_unaligned(),
+                        );
+                        ip = ip.add(lit_len);
+                        op = op.add(lit_len);
+                    } else if code < 60 {
+                        let lit_len = code + 1;
+                        copy_nonoverlapping_le64(ip, op, lit_len);
+                        ip = ip.add(lit_len);
+                        op = op.add(lit_len);
+                    } else {
+                        ip = ip.sub(1);
+                        break;
+                    }
+                } else if kind == 2 {
+                    let len = ((tag >> 2) as usize) + 1;
+                    let offset = u16::from_le(ip.cast::<u16>().read_unaligned()) as usize;
+                    ip = ip.add(2);
+                    let written = op.offset_from(dst_base) as usize;
+                    if offset == 0 || offset > written {
+                        return Err(ParquetError::Io(
+                            "malformed snappy copy2 offset/length".to_string(),
+                        ));
+                    }
+                    if offset >= len {
+                        if offset >= 16 && len <= 16 {
                             op.cast::<u128>()
                                 .write_unaligned(op.sub(offset).cast::<u128>().read_unaligned());
                             op = op.add(len);
-                            // Fuse immediately-following short literal (< 16 B).
                             let nt = *ip;
                             if (nt & 3) == 0 && (nt >> 2) < 16 {
                                 let nlen = ((nt >> 2) as usize) + 1;
@@ -4465,47 +4498,37 @@ fn decompress_snappy_fast(
                                 ip = lsrc.add(nlen);
                                 op = op.add(nlen);
                             }
-                        } else if offset >= len {
-                            crate::simd::copy_short_nonoverlapping(op.sub(offset), op, len);
-                            op = op.add(len);
-                        } else {
+                        } else if offset >= 16 && len <= 32 {
                             let csrc = op.sub(offset);
-                            for i in 0..len {
-                                *op.add(i) = *csrc.add(i);
-                            }
+                            op.cast::<u128>()
+                                .write_unaligned(csrc.cast::<u128>().read_unaligned());
+                            op.add(len - 16).cast::<u128>().write_unaligned(
+                                csrc.add(len - 16).cast::<u128>().read_unaligned(),
+                            );
                             op = op.add(len);
-                        }
-                    }
-                    2 => {
-                        let len = ((tag >> 2) as usize) + 1;
-                        let offset = u16::from_le(ip.cast::<u16>().read_unaligned()) as usize;
-                        ip = ip.add(2);
-                        let written = op.offset_from(dst_base) as usize;
-                        if offset == 0 || offset > written {
-                            return Err(ParquetError::Io(
-                                "malformed snappy copy2 offset/length".to_string(),
-                            ));
-                        }
-                        if offset >= len {
-                            if len <= 16 && offset >= 16 {
-                                op.cast::<u128>().write_unaligned(
-                                    op.sub(offset).cast::<u128>().read_unaligned(),
-                                );
-                            } else {
-                                copy_nonoverlapping_le64(op.sub(offset), op, len);
+                            let nt = *ip;
+                            if (nt & 3) == 0 && (nt >> 2) < 16 {
+                                let nlen = ((nt >> 2) as usize) + 1;
+                                let lsrc = ip.add(1);
+                                op.cast::<u128>()
+                                    .write_unaligned(lsrc.cast::<u128>().read_unaligned());
+                                ip = lsrc.add(nlen);
+                                op = op.add(nlen);
                             }
                         } else {
-                            let csrc = op.sub(offset);
-                            for i in 0..len {
-                                *op.add(i) = *csrc.add(i);
-                            }
+                            copy_nonoverlapping_le64(op.sub(offset), op, len);
+                            op = op.add(len);
+                        }
+                    } else {
+                        let csrc = op.sub(offset);
+                        for i in 0..len {
+                            *op.add(i) = *csrc.add(i);
                         }
                         op = op.add(len);
                     }
-                    _ => {
-                        ip = ip.sub(1);
-                        break;
-                    }
+                } else {
+                    ip = ip.sub(1);
+                    break;
                 }
             }
         }
