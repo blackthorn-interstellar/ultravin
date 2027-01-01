@@ -1858,18 +1858,20 @@ impl Runs {
                     .map(|item| {
                         let col = &columns[item.ci];
                         let rest = rest_columns.map(|rc| &rc[item.ci]);
-                        let utf8_bytes = match item.known_utf8_bytes {
-                            Some(bytes) => bytes,
+                        let (utf8_bytes, no_empty_valid) = match item.known_utf8_bytes {
+                            Some(bytes) => (bytes, false),
                             None => {
-                                let mut bytes =
+                                let (mut bytes, mut no_empty) =
                                     utf8_count_bytes(col.as_string::<i32>(), &counts[..first_len]);
                                 if let Some(r) = rest {
-                                    bytes += utf8_count_bytes(
+                                    let (rb, r_no_empty) = utf8_count_bytes(
                                         r.as_string::<i32>(),
                                         &counts[first_len..],
                                     );
+                                    bytes += rb;
+                                    no_empty &= r_no_empty;
                                 }
-                                bytes
+                                (bytes, no_empty)
                             }
                         };
                         let space = self.space(col, item.has_nulls, utf8_bytes, dictionary);
@@ -1881,6 +1883,7 @@ impl Runs {
                                 space,
                                 item.known_const_str,
                                 item.known_const_bits,
+                                no_empty_valid,
                             ),
                         )
                     })
@@ -1932,6 +1935,7 @@ impl Runs {
         space: Space,
         known_const_str: Option<&str>,
         known_const_bits: Option<u64>,
+        no_empty_valid: bool,
     ) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
         let first_len = column.len();
@@ -1944,6 +1948,7 @@ impl Runs {
                 ends,
                 space.nulls,
                 known_const_str,
+                no_empty_valid,
             )),
             Values::Dict(keys) => Arc::new(self.dict_strings(
                 column.as_string::<i32>(),
@@ -2230,6 +2235,7 @@ impl Runs {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn strings(
         &self,
         column: &arrow_array::StringArray,
@@ -2238,6 +2244,7 @@ impl Runs {
         mut ends: Vec<i32>,
         dst_nulls: Option<Vec<u8>>,
         known_const_str: Option<&str>,
+        no_empty_valid: bool,
     ) -> arrow_array::StringArray {
         let first_len = column.len();
         assert_eq!(first_len + rest.map_or(0, |b| b.len()), self.distinct);
@@ -2278,10 +2285,10 @@ impl Runs {
         // `ends` (`self.rows + 1`), and `dst_nulls` (`self.rows.div_ceil(8)`).
         // Every `s < self.distinct`, and we asserted offsets cover both slices.
         unsafe {
-            let nulls = match (dst_nulls, has_rest) {
-                (Some(mut bits), false) => {
+            let nulls = match (dst_nulls, has_rest, no_empty_valid) {
+                (Some(mut bits), false, true) => {
                     assert!(bits.len() >= self.rows.div_ceil(8));
-                    let valid_count = fill_string_runs::<true, false>(
+                    let valid_count = fill_string_runs::<true, false, true>(
                         &self.runs,
                         first_len,
                         off_a,
@@ -2305,9 +2312,9 @@ impl Runs {
                         self.rows - valid_count,
                     ))
                 }
-                (Some(mut bits), true) => {
+                (Some(mut bits), true, true) => {
                     assert!(bits.len() >= self.rows.div_ceil(8));
-                    let valid_count = fill_string_runs::<true, true>(
+                    let valid_count = fill_string_runs::<true, true, true>(
                         &self.runs,
                         first_len,
                         off_a,
@@ -2331,8 +2338,60 @@ impl Runs {
                         self.rows - valid_count,
                     ))
                 }
-                (None, false) => {
-                    fill_string_runs::<false, false>(
+                (Some(mut bits), false, false) => {
+                    assert!(bits.len() >= self.rows.div_ceil(8));
+                    let valid_count = fill_string_runs::<true, false, false>(
+                        &self.runs,
+                        first_len,
+                        off_a,
+                        src_a,
+                        nulls_a,
+                        off_b,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        total_bytes,
+                        &mut values,
+                        &mut ends,
+                        &mut bits,
+                    );
+                    Some(arrow_buffer::NullBuffer::new_unchecked(
+                        arrow_buffer::BooleanBuffer::new(
+                            arrow_buffer::Buffer::from_vec(bits),
+                            0,
+                            self.rows,
+                        ),
+                        self.rows - valid_count,
+                    ))
+                }
+                (Some(mut bits), true, false) => {
+                    assert!(bits.len() >= self.rows.div_ceil(8));
+                    let valid_count = fill_string_runs::<true, true, false>(
+                        &self.runs,
+                        first_len,
+                        off_a,
+                        src_a,
+                        nulls_a,
+                        off_b,
+                        src_b,
+                        nulls_b,
+                        self.rows,
+                        total_bytes,
+                        &mut values,
+                        &mut ends,
+                        &mut bits,
+                    );
+                    Some(arrow_buffer::NullBuffer::new_unchecked(
+                        arrow_buffer::BooleanBuffer::new(
+                            arrow_buffer::Buffer::from_vec(bits),
+                            0,
+                            self.rows,
+                        ),
+                        self.rows - valid_count,
+                    ))
+                }
+                (None, false, _) => {
+                    fill_string_runs::<false, false, false>(
                         &self.runs,
                         first_len,
                         off_a,
@@ -2349,8 +2408,8 @@ impl Runs {
                     );
                     None
                 }
-                (None, true) => {
-                    fill_string_runs::<false, true>(
+                (None, true, _) => {
+                    fill_string_runs::<false, true, false>(
                         &self.runs,
                         first_len,
                         off_a,
@@ -2406,15 +2465,34 @@ fn estimate_utf8_work_bytes(
     est_bytes.saturating_add(rows.saturating_add(1).saturating_mul(4))
 }
 
-fn utf8_count_bytes(column: &arrow_array::StringArray, counts: &[u32]) -> u64 {
+fn utf8_count_bytes(column: &arrow_array::StringArray, counts: &[u32]) -> (u64, bool) {
     let offs = column.value_offsets();
     let len = counts.len();
     assert!(offs.len() > len);
     let mut bytes = 0u64;
+    let Some(nulls) = column.nulls().filter(|n| n.null_count() != 0) else {
+        let mut no_empty_valid = true;
+        for i in 0..len {
+            let span = (offs[i + 1] - offs[i]) as u32;
+            if span == 0 {
+                no_empty_valid = false;
+            }
+            bytes += u64::from(span) * u64::from(counts[i]);
+        }
+        return (bytes, no_empty_valid);
+    };
+    let n_ptr = nulls.buffer().as_ptr();
+    let n_off = nulls.offset();
+    let mut no_empty_valid = true;
     for i in 0..len {
-        bytes += u64::from((offs[i + 1] - offs[i]) as u32) * u64::from(counts[i]);
+        let span = (offs[i + 1] - offs[i]) as u32;
+        // SAFETY: `nulls.len() == column.len() >= len`.
+        if span == 0 && unsafe { raw_bit_valid(n_ptr, n_off, i) } {
+            no_empty_valid = false;
+        }
+        bytes += u64::from(span) * u64::from(counts[i]);
     }
-    bytes
+    (bytes, no_empty_valid)
 }
 
 /// Write `count` copies of `val` into `dst`.
@@ -2585,7 +2663,11 @@ unsafe fn fill_u64_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
 /// every `s < first_len + rest_len`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
+unsafe fn fill_string_runs<
+    const HAS_NULLS: bool,
+    const HAS_REST: bool,
+    const NO_EMPTY_VALID: bool,
+>(
     runs: &[(u32, u32)],
     first_len: usize,
     off_a: &[i32],
@@ -2609,7 +2691,7 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
     let mut valid_count = 0usize;
     let mut pending_byte = 0u8;
     let mut pending_idx = 0usize;
-    let (na_ptr, na_off) = if HAS_NULLS {
+    let (na_ptr, na_off) = if HAS_NULLS && !NO_EMPTY_VALID {
         match nulls_a.filter(|m| m.null_count() != 0) {
             Some(m) => {
                 assert!(m.len() >= first_len);
@@ -2620,7 +2702,7 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
     } else {
         (std::ptr::null(), 0)
     };
-    let (nb_ptr, nb_off) = if HAS_NULLS && HAS_REST {
+    let (nb_ptr, nb_off) = if HAS_NULLS && HAS_REST && !NO_EMPTY_VALID {
         match nulls_b.filter(|m| m.null_count() != 0) {
             Some(m) => {
                 assert!(m.len() >= off_b.len().saturating_sub(1));
@@ -2639,21 +2721,35 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
             let rs = s - first_len;
             let lo = *off_b.get_unchecked(rs) as usize;
             let hi = *off_b.get_unchecked(rs + 1) as usize;
-            let valid = if HAS_NULLS && !nb_ptr.is_null() {
-                raw_bit_valid(nb_ptr, nb_off, rs)
+            let vlen = hi - lo;
+            let valid = if HAS_NULLS {
+                if NO_EMPTY_VALID {
+                    vlen != 0
+                } else if !nb_ptr.is_null() {
+                    raw_bit_valid(nb_ptr, nb_off, rs)
+                } else {
+                    true
+                }
             } else {
                 true
             };
-            (src_b.as_ptr().add(lo), hi - lo, valid)
+            (src_b.as_ptr().add(lo), vlen, valid)
         } else {
             let lo = *off_a.get_unchecked(s) as usize;
             let hi = *off_a.get_unchecked(s + 1) as usize;
-            let valid = if HAS_NULLS && !na_ptr.is_null() {
-                raw_bit_valid(na_ptr, na_off, s)
+            let vlen = hi - lo;
+            let valid = if HAS_NULLS {
+                if NO_EMPTY_VALID {
+                    vlen != 0
+                } else if !na_ptr.is_null() {
+                    raw_bit_valid(na_ptr, na_off, s)
+                } else {
+                    true
+                }
             } else {
                 true
             };
-            (src_a.as_ptr().add(lo), hi - lo, valid)
+            (src_a.as_ptr().add(lo), vlen, valid)
         };
         if HAS_NULLS && valid {
             let bit = e_pos - 1;
