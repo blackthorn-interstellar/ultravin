@@ -4296,9 +4296,7 @@ fn score_core(
         }
         if !seen_year && id == 29 {
             seen_year = true;
-            model_year = val
-                .parse::<i32>()
-                .ok()
+            model_year = resolve::parse_id(val)
                 .map(|y| y + if caller_year == Some(y) { 10000 } else { 0 });
         }
     }

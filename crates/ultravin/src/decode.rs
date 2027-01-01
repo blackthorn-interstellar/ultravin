@@ -276,6 +276,7 @@ const MAX_RETAINED_MATCHED_PATTERNS: usize = 256;
 const MAX_RETAINED_SCHEMA_PRIORITIES: usize = 128;
 const MAX_RETAINED_CONV_ROWS: usize = 64;
 const MAX_RETAINED_SPEC_TBL1: usize = 64;
+const MAX_RETAINED_SPEC_KEEP: usize = 64;
 
 struct SpecTbl1 {
     schema_id: i32,
@@ -356,6 +357,7 @@ pub(crate) struct DecodeScratch {
     schema_yearfrom: SchemaYears,
     conv_rows: Vec<ConvRow>,
     spec_tbl1: Vec<SpecTbl1>,
+    spec_keep: Vec<usize>,
 }
 
 impl DecodeScratch {
@@ -364,6 +366,7 @@ impl DecodeScratch {
         self.schema_yearfrom.clear();
         self.conv_rows.clear();
         self.spec_tbl1.clear();
+        self.spec_keep.clear();
     }
 
     fn bound_retained_capacity(&mut self) {
@@ -378,6 +381,9 @@ impl DecodeScratch {
         }
         if self.spec_tbl1.capacity() > MAX_RETAINED_SPEC_TBL1 {
             self.spec_tbl1 = Vec::new();
+        }
+        if self.spec_keep.capacity() > MAX_RETAINED_SPEC_KEEP {
+            self.spec_keep = Vec::new();
         }
     }
 
@@ -748,17 +754,17 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
                     let keys =
                         uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
-                    let item = pattern_item_arena(
-                        arena_bytes,
-                        arena_offsets,
+                    let attr = arena_str(arena_bytes, arena_offsets, p.attributeid.to_native());
+                    let is_18 = p.elementid.to_native() == 18;
+                    write_pattern_item_in_place(
+                        &mut spare[written],
                         p,
                         wmiid,
                         yearfrom,
                         keys,
+                        attr,
                         used_mask,
                     );
-                    let is_18 = item.element_id == 18;
-                    spare[written].write(item);
                     written += 1;
                     if is_18 {
                         // SAFETY: slots `0..written` were just initialized.
@@ -773,17 +779,17 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
                     let keys =
                         Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
-                    let item = pattern_item_arena(
-                        arena_bytes,
-                        arena_offsets,
+                    let attr = arena_str(arena_bytes, arena_offsets, p.attributeid.to_native());
+                    let is_18 = p.elementid.to_native() == 18;
+                    write_pattern_item_in_place(
+                        &mut spare[written],
                         p,
                         wmiid,
                         yearfrom,
                         keys,
+                        attr,
                         used_mask,
                     );
-                    let is_18 = item.element_id == 18;
-                    spare[written].write(item);
                     let slot_idx = written;
                     written += 1;
                     if is_18 {
@@ -848,6 +854,10 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                 scratch.matched_patterns.sort_unstable_by_key(|&(id, _)| id);
             }
             items.reserve(scratch.matched_patterns.len());
+            let base_len = items.len();
+            let spare = items.spare_capacity_mut();
+            debug_assert!(spare.len() >= scratch.matched_patterns.len());
+            let mut written = 0usize;
             if has_lowercase {
                 for &(_, packed) in &scratch.matched_patterns {
                     let p = &patterns[(packed >> 7) as usize];
@@ -858,6 +868,99 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                         .unwrap_or(0);
                     let keys =
                         uppercase_key(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let attr = arena_str(arena_bytes, arena_offsets, p.attributeid.to_native());
+                    let is_18 = p.elementid.to_native() == 18;
+                    write_pattern_item_in_place(
+                        &mut spare[written],
+                        p,
+                        wmiid,
+                        priority,
+                        keys,
+                        attr,
+                        used_mask,
+                    );
+                    let slot_idx = written;
+                    written += 1;
+                    if is_18 {
+                        let abs_idx = base_len + slot_idx;
+                        match best_elem18 {
+                            None => best_elem18 = Some(abs_idx),
+                            Some(bi) if bi >= base_len => {
+                                // SAFETY: both slots were just initialized.
+                                let cur = unsafe { spare[slot_idx].assume_init_ref() };
+                                let best = unsafe { spare[bi - base_len].assume_init_ref() };
+                                if is_better_elem18(cur, abs_idx, best, bi) {
+                                    best_elem18 = Some(abs_idx);
+                                }
+                            }
+                            Some(_) => {
+                                // SAFETY: slots `0..written` were initialized.
+                                unsafe { items.set_len(base_len + written) };
+                                update_best_elem18(&mut best_elem18, &items, abs_idx);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &(_, packed) in &scratch.matched_patterns {
+                    let p = &patterns[(packed >> 7) as usize];
+                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
+                    let priority = scratch
+                        .schema_yearfrom
+                        .get(p.vinschemaid.to_native())
+                        .unwrap_or(0);
+                    let keys =
+                        Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
+                    let attr = arena_str(arena_bytes, arena_offsets, p.attributeid.to_native());
+                    let is_18 = p.elementid.to_native() == 18;
+                    write_pattern_item_in_place(
+                        &mut spare[written],
+                        p,
+                        wmiid,
+                        priority,
+                        keys,
+                        attr,
+                        used_mask,
+                    );
+                    let slot_idx = written;
+                    written += 1;
+                    if is_18 {
+                        let abs_idx = base_len + slot_idx;
+                        match best_elem18 {
+                            None => best_elem18 = Some(abs_idx),
+                            Some(bi) if bi >= base_len => {
+                                // SAFETY: both slots were just initialized.
+                                let cur = unsafe { spare[slot_idx].assume_init_ref() };
+                                let best = unsafe { spare[bi - base_len].assume_init_ref() };
+                                if is_better_elem18(cur, abs_idx, best, bi) {
+                                    best_elem18 = Some(abs_idx);
+                                }
+                            }
+                            Some(_) => {
+                                // SAFETY: slots `0..written` were initialized.
+                                unsafe { items.set_len(base_len + written) };
+                                update_best_elem18(&mut best_elem18, &items, abs_idx);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if written < scratch.matched_patterns.len() {
+                for &(_, packed) in &scratch.matched_patterns[written..] {
+                    let p = &patterns[(packed >> 7) as usize];
+                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
+                    let priority = scratch
+                        .schema_yearfrom
+                        .get(p.vinschemaid.to_native())
+                        .unwrap_or(0);
+                    let raw_keys = arena_str(arena_bytes, arena_offsets, p.keys.to_native());
+                    let keys = if has_lowercase {
+                        uppercase_key(raw_keys)
+                    } else {
+                        Cow::Borrowed(raw_keys)
+                    };
                     let i = items.len();
                     items.push(pattern_item_arena(
                         arena_bytes,
@@ -873,29 +976,8 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                     }
                 }
             } else {
-                for &(_, packed) in &scratch.matched_patterns {
-                    let p = &patterns[(packed >> 7) as usize];
-                    let used_mask = crate::matcher::unpack_used_mask((packed & 0x7F) as u8);
-                    let priority = scratch
-                        .schema_yearfrom
-                        .get(p.vinschemaid.to_native())
-                        .unwrap_or(0);
-                    let keys =
-                        Cow::Borrowed(arena_str(arena_bytes, arena_offsets, p.keys.to_native()));
-                    let i = items.len();
-                    items.push(pattern_item_arena(
-                        arena_bytes,
-                        arena_offsets,
-                        p,
-                        wmiid,
-                        priority,
-                        keys,
-                        used_mask,
-                    ));
-                    if items[i].element_id == 18 {
-                        update_best_elem18(&mut best_elem18, &items, i);
-                    }
-                }
+                // SAFETY: `spare[..written]` were all initialized.
+                unsafe { items.set_len(base_len + written) };
             }
         }
     }
@@ -1067,6 +1149,7 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         dedup.elem39_idx,
         dedup.elem28_idx,
         &mut scratch.spec_tbl1,
+        &mut scratch.spec_keep,
     );
 
     // --- DefaultValue (priority 10).
@@ -1445,7 +1528,7 @@ fn append_make<'a>(
 
     if let Some((model_attr, pattern_id, keys, vin_schema_id, used_mask)) = model_item {
         let mut emitted = false;
-        if let Ok(modelid) = model_attr.parse::<i32>() {
+        if let Some(modelid) = crate::resolve::parse_id(&model_attr) {
             for mm in db.makes_for_model(modelid) {
                 let (makeid, name) = db.make_text(mm.makeid.to_native());
                 items.push(DecodingItem {
@@ -1790,12 +1873,14 @@ fn append_vehicle_specs<'a>(
         }
     }
     let mut tbl1 = Vec::new();
+    let mut keep = Vec::new();
     append_vehicle_specs_with_keys(
-        db, items, makeids, model_year, elem39_idx, elem28_idx, &mut tbl1,
+        db, items, makeids, model_year, elem39_idx, elem28_idx, &mut tbl1, &mut keep,
     )
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn append_vehicle_specs_with_keys<'a>(
     db: &'a Db,
     items: &mut Vec<DecodingItem<'a>>,
@@ -1804,10 +1889,12 @@ fn append_vehicle_specs_with_keys<'a>(
     elem39_idx: Option<usize>,
     elem28_idx: Option<usize>,
     tbl1: &mut Vec<SpecTbl1>,
+    keep: &mut Vec<usize>,
 ) -> Option<i32> {
-    let veh_type = elem39_idx.and_then(|i| items[i].attribute_id.parse::<i32>().ok());
+    let veh_type = elem39_idx.and_then(|i| crate::resolve::parse_id(&items[i].attribute_id));
     let vt = veh_type?;
-    let Some(model_id) = elem28_idx.and_then(|i| items[i].attribute_id.parse::<i32>().ok()) else {
+    let Some(model_id) = elem28_idx.and_then(|i| crate::resolve::parse_id(&items[i].attribute_id))
+    else {
         return veh_type;
     };
     if makeids.is_empty() {
@@ -1818,6 +1905,7 @@ fn append_vehicle_specs_with_keys<'a>(
     // allocating a candidate vector or repeating archive binary searches.
     let schemas = db.vspecschemas();
     let spec_index = db.spec_model_index();
+    let compiled_slots = db.compiled_vspec_schemas();
     let mut idx_storage = MaybeUninit::<ItemElementIndex>::uninit();
     let mut idx_ready = false;
     let mut decoded_nonexempt: Option<ElementSet> = None;
@@ -1828,7 +1916,7 @@ fn append_vehicle_specs_with_keys<'a>(
             let s = &schemas[pos];
             debug_assert_eq!(s.vehicletypeid.to_native(), vt);
             debug_assert!(!s.tobeqced);
-            let compiled = db.compiled_vspec_schema(pos);
+            let compiled = db.compiled_vspec_schema_in(compiled_slots, pos);
             let year_ok = match (compiled.years.is_empty(), model_year) {
                 (true, _) => true,
                 (false, Some(my)) => compiled.years.contains(&my),
@@ -1895,9 +1983,10 @@ fn append_vehicle_specs_with_keys<'a>(
     }
 
     // STEP 5: emit the surviving spec items (value 'XXX', source 'Vehicle Specs').
-    let mut keep: Vec<usize> = best.values().collect();
+    keep.clear();
+    keep.extend(best.values());
     keep.sort_unstable();
-    for i in keep {
+    for &i in keep.iter() {
         let t = &tbl1[i];
         items.push(DecodingItem {
             created_on: t.changed_on,
@@ -1967,10 +2056,40 @@ fn append_default_values<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>) {
 #[inline(always)]
 fn arena_str<'a>(arena_bytes: &'a [u8], arena_offsets: &[rkyv::rend::u32_le], id: u32) -> &'a str {
     let i = id as usize;
-    let start = arena_offsets[i].to_native() as usize;
-    let end = arena_offsets[i + 1].to_native() as usize;
+    let pair = &arena_offsets[i..i + 2];
+    let start = pair[0].to_native() as usize;
+    let end = pair[1].to_native() as usize;
     // SAFETY: archive arena UTF-8 invariant (see `Db::s`).
     unsafe { std::str::from_utf8_unchecked(&arena_bytes[start..end]) }
+}
+
+#[inline(always)]
+fn write_pattern_item_in_place<'a>(
+    slot: &mut MaybeUninit<DecodingItem<'a>>,
+    p: &'a ArchivedPattern,
+    wmiid: i32,
+    priority: i32,
+    keys: Cow<'a, str>,
+    attr: &'a str,
+    used_mask: u8,
+) {
+    let dst = slot.as_mut_ptr();
+    // SAFETY: every field of `DecodingItem` is initialized exactly once before return.
+    unsafe {
+        std::ptr::addr_of_mut!((*dst).created_on).write(p.createdon_key.to_native());
+        std::ptr::addr_of_mut!((*dst).pattern_id).write(p.id.to_native());
+        std::ptr::addr_of_mut!((*dst).keys).write(keys);
+        std::ptr::addr_of_mut!((*dst).vin_schema_id).write(p.vinschemaid.to_native());
+        std::ptr::addr_of_mut!((*dst).wmi_id).write(wmiid);
+        std::ptr::addr_of_mut!((*dst).element_id).write(p.elementid.to_native());
+        std::ptr::addr_of_mut!((*dst).attribute_id).write(Cow::Borrowed(attr));
+        std::ptr::addr_of_mut!((*dst).value).write(Cow::Borrowed("XXX"));
+        std::ptr::addr_of_mut!((*dst).source).write(Cow::Borrowed("Pattern"));
+        std::ptr::addr_of_mut!((*dst).priority).write(priority);
+        std::ptr::addr_of_mut!((*dst).to_be_qced).write(false);
+        std::ptr::addr_of_mut!((*dst).source_kind).write(SourceKind::Pattern);
+        std::ptr::addr_of_mut!((*dst).used_mask).write(used_mask);
+    }
 }
 
 #[inline(always)]

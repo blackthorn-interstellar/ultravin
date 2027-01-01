@@ -1745,12 +1745,21 @@ impl Db {
             .indices_for(makeid, modelid, veh_type)
     }
 
-    pub(crate) fn compiled_vspec_schema(&self, pos: usize) -> &CompiledVSpecSchema {
-        let slots = self.vspec_compiled.get_or_init(|| {
+    #[inline]
+    pub(crate) fn compiled_vspec_schemas(&self) -> &[OnceLock<CompiledVSpecSchema>] {
+        self.vspec_compiled.get_or_init(|| {
             (0..self.vspecschemas().len())
                 .map(|_| OnceLock::new())
                 .collect()
-        });
+        })
+    }
+
+    #[inline]
+    pub(crate) fn compiled_vspec_schema_in<'a>(
+        &'a self,
+        slots: &'a [OnceLock<CompiledVSpecSchema>],
+        pos: usize,
+    ) -> &'a CompiledVSpecSchema {
         slots[pos].get_or_init(|| {
             let schema_id = self.vspecschemas()[pos].id.to_native();
             let years: Box<[i32]> = self
@@ -1806,6 +1815,12 @@ impl Db {
                 patterns: patterns.into_boxed_slice(),
             }
         })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn compiled_vspec_schema(&self, pos: usize) -> &CompiledVSpecSchema {
+        self.compiled_vspec_schema_in(self.compiled_vspec_schemas(), pos)
     }
 
     #[cfg(test)]
