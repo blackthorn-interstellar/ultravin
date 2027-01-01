@@ -3387,6 +3387,8 @@ fn copy_default_record<'a>(record: &DecodedElement<'static>) -> DecodedElement<'
 struct VinPassContext<'a> {
     /// First row regardless of publication, matching `wmi_any` semantics.
     any_wmi: Option<&'a tables::ArchivedWmi>,
+    /// Row index into `db.wmis()` for `any_wmi`, hoisted for charset cache lookup.
+    wmi_row_idx: Option<usize>,
     /// First row public at this decode's fixed clock.
     public_wmi: Option<&'a tables::ArchivedWmi>,
     is_car_mpv_lt: bool,
@@ -3396,8 +3398,10 @@ struct VinPassContext<'a> {
 impl<'a> VinPassContext<'a> {
     fn new(db: &'a Db, vin: &str, var_wmi: &str, now_micros: i64) -> Self {
         let (any_wmi, public_wmi) = db.wmi_context(var_wmi, now_micros);
+        let wmi_row_idx = any_wmi.and_then(|row| db.wmi_row_index(row));
         Self {
             any_wmi,
+            wmi_row_idx,
             public_wmi,
             is_car_mpv_lt: any_wmi
                 .map(tables::ArchivedWmi::is_car_mpv_lt)
@@ -4088,7 +4092,9 @@ fn run_pass_into<'a>(
     if error_floor > ceiling && !db.may_have_pattern_rows_for(context.public_wmi, model_year) {
         return false;
     }
-    if error_floor > -100 && errors::has_charset_error(db, vin, var_wmi, model_year) {
+    if error_floor > -100
+        && errors::has_charset_error(db, vin, var_wmi, context.wmi_row_idx, model_year)
+    {
         return false;
     }
     let items = workspace.take_items();
@@ -4137,6 +4143,7 @@ fn run_pass_into<'a>(
         db,
         vin,
         var_wmi,
+        context.wmi_row_idx,
         &core,
         model_year,
         errors::pack_error_flags(
@@ -5489,6 +5496,7 @@ mod tests {
                             db,
                             &vin,
                             &var_wmi,
+                            context.wmi_row_idx,
                             &core,
                             model_year,
                             errors::pack_error_flags(

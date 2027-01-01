@@ -357,6 +357,10 @@ impl ValidCharsetCache {
     fn get<'a>(&'a self, db: &Db, wmi: &str, year: i32) -> Option<&'a Charset> {
         let row = db.wmi_any(wmi)?;
         let idx = db.wmi_row_index(row)?;
+        self.get_by_row(db, wmi, idx, year)
+    }
+
+    fn get_by_row<'a>(&'a self, db: &Db, wmi: &str, idx: usize, year: i32) -> Option<&'a Charset> {
         let intervals = self.slots[idx].get_or_init(|| charset_intervals(db, wmi));
         let year = i64::from(year);
         let interval = intervals.get(intervals.partition_point(|interval| interval.end <= year))?;
@@ -544,6 +548,17 @@ pub(crate) fn valid_charset<'a>(
     db.valid_charset_cache().get(db, wmi, year)
 }
 
+pub(crate) fn valid_charset_by_row<'a>(
+    db: &'a Db,
+    wmi: &str,
+    wmi_row_idx: Option<usize>,
+    model_year: Option<i32>,
+) -> Option<&'a Charset> {
+    let year = model_year?;
+    let idx = wmi_row_idx?;
+    db.valid_charset_cache().get_by_row(db, wmi, idx, year)
+}
+
 /// Zero-allocation check matching `errorcode`'s E1/E2 scan: returns `true` iff
 /// at least one position in `4..=min(n, vlen)` (skipping 9 and 10) fails the
 /// WMI/year correction charset, guaranteeing ErrorValue <= -100 (code 2/3/4/5).
@@ -551,6 +566,7 @@ pub(crate) fn has_charset_error(
     db: &Db,
     vin: &str,
     var_wmi: &str,
+    wmi_row_idx: Option<usize>,
     model_year: Option<i32>,
 ) -> bool {
     let wmi_len = if var_wmi.is_ascii() {
@@ -561,7 +577,7 @@ pub(crate) fn has_charset_error(
     if wmi_len < 3 {
         return false;
     }
-    let Some(chars) = valid_charset(db, var_wmi, model_year) else {
+    let Some(chars) = valid_charset_by_row(db, var_wmi, wmi_row_idx, model_year) else {
         return false;
     };
     let vin_ascii = vin.is_ascii();
@@ -727,6 +743,7 @@ fn errorcode<'a>(
     db: &Db,
     vin: &str,
     var_wmi: &str,
+    wmi_row_idx: Option<usize>,
     model_year: Option<i32>,
     precomputed_used: Option<[bool; 8]>,
     matched_keys: impl Iterator<Item = &'a str>,
@@ -763,7 +780,7 @@ fn errorcode<'a>(
     }
 
     // E1/E2: scan positions 4..min(n,len) against the correction charset.
-    let charset = valid_charset(db, var_wmi, model_year);
+    let charset = valid_charset_by_row(db, var_wmi, wmi_row_idx, model_year);
     let n: i32 = if wmi_len == 6 { 11 } else { 14 };
     let mut error_mask = 0u16;
     let mut replacements = String::new();
@@ -1025,20 +1042,29 @@ fn update_used_key(
         return;
     }
     let bytes = key.as_bytes();
-    if bytes.iter().all(|&b| b.is_ascii() && b != b'[') {
-        // One byte per index: visit only the positions still open.
-        let mut todo = *remaining;
-        while todo != 0 {
-            let i = todo.trailing_zeros() as usize;
-            todo &= todo - 1;
-            if bytes
-                .get(i)
-                .is_some_and(|&b| literal_allows(char::from(b), vin.char_at(i + 3)))
-            {
+    if bytes.is_ascii() {
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while u32::from(*remaining) >> i != 0 {
+            let Some(&b) = bytes.get(pos) else { break };
+            let wanted = *remaining >> i & 1 != 0;
+            let allowed = if b == b'[' {
+                let Some(rel) = memchr::memchr(b']', &bytes[pos + 1..]) else {
+                    break;
+                };
+                let body = &key[pos + 1..pos + 1 + rel];
+                pos += rel + 2;
+                wanted && class_allows(body, vin.char_at(i + 3))
+            } else {
+                pos += 1;
+                wanted && literal_allows(char::from(b), vin.char_at(i + 3))
+            };
+            if allowed {
                 let bit = 1u8 << i;
                 *used_bits |= bit;
                 *remaining &= !bit;
             }
+            i += 1;
         }
     } else {
         // Walk the key as `fValidCharsInKey` does: index `i` covers VIN
@@ -1580,10 +1606,12 @@ pub(crate) fn compute_errors(
     conclusive: bool,
 ) -> ErrorState {
     let any_wmi = db.wmi_any(var_wmi);
+    let wmi_row_idx = any_wmi.and_then(|row| db.wmi_row_index(row));
     compute_errors_with_context(
         db,
         vin,
         var_wmi,
+        wmi_row_idx,
         core,
         model_year,
         pack_error_flags(
@@ -1617,6 +1645,7 @@ pub(crate) fn compute_errors_with_context(
     db: &Db,
     vin: &str,
     var_wmi: &str,
+    wmi_row_idx: Option<usize>,
     core: &CoreResult,
     model_year: Option<i32>,
     flags: u8,
@@ -1708,6 +1737,7 @@ pub(crate) fn compute_errors_with_context(
                 db,
                 vin,
                 var_wmi,
+                wmi_row_idx,
                 model_year,
                 Some(expand_used_bits(used_bits)),
                 std::iter::empty(),
@@ -1727,7 +1757,7 @@ pub(crate) fn compute_errors_with_context(
                         }
                 })
                 .map(|it| it.keys.as_ref());
-            errorcode(db, vin, var_wmi, model_year, None, matched_keys)
+            errorcode(db, vin, var_wmi, wmi_row_idx, model_year, None, matched_keys)
         };
         raw.0 |= ec.codes.0;
         corrected_vin = ec.corrected_vin;
