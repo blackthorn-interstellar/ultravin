@@ -143,6 +143,7 @@ impl<'a> LookupResolver<'a> {
         }
     }
 
+    #[cfg(feature = "parquet")]
     #[inline(always)]
     pub(crate) fn arena_bounds(&self) -> (usize, usize) {
         (self.arena_bytes.as_ptr() as usize, self.arena_bytes.len())
