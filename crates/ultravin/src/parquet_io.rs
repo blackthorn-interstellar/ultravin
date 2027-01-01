@@ -5900,6 +5900,24 @@ impl DirectVehicleBatch {
         }
     }
 
+    fn column_mut(&mut self, col_idx: usize) -> Option<&mut VehicleCol> {
+        if col_idx == 0 {
+            return None; // `vehicle_id` lives in `self.ids`.
+        }
+        let mut idx = col_idx - 1;
+        if let Some(cy) = &mut self.caller_years {
+            if idx == 0 {
+                return Some(cy);
+            }
+            idx -= 1;
+        }
+        if idx == 0 {
+            Some(&mut self.model_years)
+        } else {
+            Some(&mut self.cols[idx - 1])
+        }
+    }
+
     fn into_record_batch(mut self, schema: &SchemaRef) -> RecordBatch {
         self.finish_rows();
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
@@ -6027,9 +6045,49 @@ fn append_remapped_indices(dst: &mut Vec<u16>, src: &[u16], remap: &[u16], is_id
     unsafe { dst.set_len(base + n) };
 }
 
+enum EncodeColOutcome {
+    Done(EncodedChunk),
+    AllNull,
+    Fallback,
+}
+
+#[derive(Clone, Copy)]
+struct BatchColsMut {
+    ptr: *mut DirectVehicleBatch,
+    len: usize,
+}
+// SAFETY: `encode_direct_columns` assigns each distinct `col_idx` to at most
+// one Rayon task, and `column_mut(col_idx)` mutates only that disjoint
+// `VehicleCol` slot (`col_idx == 0` reads immutable `ids` only). Neither
+// `batches` nor any `DirectVehicleBatch::cols` Vec is resized while active.
+unsafe impl Send for BatchColsMut {}
+unsafe impl Sync for BatchColsMut {}
+
+impl BatchColsMut {
+    #[inline]
+    fn as_slice(self) -> &'static [DirectVehicleBatch] {
+        // SAFETY: used only for read-only `col_idx == 0` (`ids`) within scope.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline]
+    unsafe fn col_ref<'a>(self, bi: usize, col_idx: usize) -> &'a VehicleCol {
+        debug_assert!(bi < self.len);
+        (*self.ptr.add(bi)).column(col_idx).expect("valid col_idx")
+    }
+
+    #[inline]
+    unsafe fn col_mut<'a>(self, bi: usize, col_idx: usize) -> &'a mut VehicleCol {
+        debug_assert!(bi < self.len);
+        (*self.ptr.add(bi))
+            .column_mut(col_idx)
+            .expect("valid col_idx")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_direct_vehicle_col(
-    batches: &[DirectVehicleBatch],
+    batches: BatchColsMut,
     col_idx: usize,
     total_rows: usize,
     field: &Field,
@@ -6037,77 +6095,104 @@ fn encode_direct_vehicle_col(
     props: &WriterProperties,
     writer: &mut ArrowColumnWriter,
     scratch: &mut SnappyScratch,
-) -> WriteResult<Option<EncodedChunk>> {
+) -> WriteResult<EncodeColOutcome> {
     if col_idx == 0 {
-        return encode_direct_vehicle_id(batches, total_rows, descr, props, scratch).map(Some);
+        return encode_direct_vehicle_id(batches.as_slice(), total_rows, descr, props, scratch)
+            .map(EncodeColOutcome::Done);
     }
-    let cols: Vec<&VehicleCol> = batches
-        .iter()
-        .map(|b| b.column(col_idx).expect("valid col_idx"))
-        .collect();
-    let non_empty: Vec<usize> = cols
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| (!matches!(c, VehicleCol::Empty { .. })).then_some(i))
-        .collect();
+    let n_batches = batches.len;
+    let mut ne_stack = [0usize; 8];
+    let mut ne_heap: Vec<usize> = Vec::new();
+    let non_empty: &[usize] = if n_batches <= ne_stack.len() {
+        let mut count = 0usize;
+        for bi in 0..n_batches {
+            // SAFETY: distinct `col_idx` owned by this task.
+            if !matches!(
+                unsafe { batches.col_ref(bi, col_idx) },
+                VehicleCol::Empty { .. }
+            ) {
+                ne_stack[count] = bi;
+                count += 1;
+            }
+        }
+        &ne_stack[..count]
+    } else {
+        ne_heap.reserve(n_batches);
+        for bi in 0..n_batches {
+            // SAFETY: distinct `col_idx` owned by this task.
+            if !matches!(
+                unsafe { batches.col_ref(bi, col_idx) },
+                VehicleCol::Empty { .. }
+            ) {
+                ne_heap.push(bi);
+            }
+        }
+        &ne_heap
+    };
     if non_empty.is_empty() {
         let null_arr = arrow_array::new_null_array(field.data_type(), total_rows);
         for leaf in compute_leaves(field, &null_arr)? {
             writer.write(&leaf)?;
         }
-        return Ok(None);
+        return Ok(EncodeColOutcome::AllNull);
     }
     // Check dict-disabled PLAIN UTF-8 (`Vehicle Descriptor`, id 196).
-    if matches!(cols[non_empty[0]], VehicleCol::PlainUtf8 { .. }) {
+    if matches!(
+        unsafe { batches.col_ref(non_empty[0], col_idx) },
+        VehicleCol::PlainUtf8 { .. }
+    ) {
         let mut plain_len = 0usize;
-        for &bi in &non_empty {
-            if let VehicleCol::PlainUtf8 { buf, .. } = cols[bi] {
+        for &bi in non_empty {
+            if let VehicleCol::PlainUtf8 { buf, .. } = unsafe { batches.col_ref(bi, col_idx) } {
                 plain_len = plain_len.saturating_add(buf.len());
             } else {
-                return Ok(None);
+                return Ok(EncodeColOutcome::Fallback);
             }
         }
         let mut def = DefLevelRle::new(16usize.saturating_add(plain_len));
-        for c in &cols {
-            match c {
+        for bi in 0..n_batches {
+            match unsafe { batches.col_ref(bi, col_idx) } {
                 VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
                 VehicleCol::PlainUtf8 { def: r, .. } => r.push_into_rle(&mut def),
-                _ => return Ok(None),
+                _ => return Ok(EncodeColOutcome::Fallback),
             }
         }
         let mut page_buf = def.finish();
         if page_buf.len().saturating_add(plain_len) > DIRECT_PLAIN_MAX_BYTES {
-            return Ok(None);
+            return Ok(EncodeColOutcome::Fallback);
         }
         page_buf.reserve(plain_len);
-        for &bi in &non_empty {
-            if let VehicleCol::PlainUtf8 { buf, .. } = cols[bi] {
+        for &bi in non_empty {
+            if let VehicleCol::PlainUtf8 { buf, .. } = unsafe { batches.col_ref(bi, col_idx) } {
                 page_buf.extend_from_slice(buf);
             }
         }
         let compression = props.compression(descr.path());
         let (data_bytes, uncomp) = compress_page_buf(page_buf, compression, scratch)?;
         return finish_plain_page(data_bytes, uncomp, total_rows, compression, descr, props)
-            .map(Some);
+            .map(EncodeColOutcome::Done);
     }
 
-    // Single non-empty dict batch: hand straight into `finish_dict_page` (zero copy, zero hash!).
+    // Single non-empty dict batch: move `dict_buf` straight into `finish_dict_page` (zero clone!).
     if non_empty.len() == 1 {
         let bi = non_empty[0];
         let mut def = DefLevelRle::new(64);
-        for c in &cols {
-            match c {
+        for j in 0..n_batches {
+            match unsafe { batches.col_ref(j, col_idx) } {
                 VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
                 VehicleCol::Utf8Dict { def: r, .. }
                 | VehicleCol::PrimDict4 { def: r, .. }
                 | VehicleCol::PrimDict8 { def: r, .. } => r.push_into_rle(&mut def),
-                _ => return Ok(None),
+                _ => return Ok(EncodeColOutcome::Fallback),
             }
         }
-        match cols[bi] {
+        // SAFETY: `col_idx` is exclusively owned by this task, and `finish_dict_page`
+        // consumes the dictionary (never returns `Fallback`).
+        match unsafe { batches.col_mut(bi, col_idx) } {
             VehicleCol::Utf8Dict { dict, .. } => {
+                let dict_buf = std::mem::take(&mut dict.dict_buf);
                 return finish_dict_page(
-                    dict.dict_buf.clone(),
+                    dict_buf,
                     dict.entries.len(),
                     def,
                     dict.total_non_null,
@@ -6117,7 +6202,7 @@ fn encode_direct_vehicle_col(
                     props,
                     scratch,
                 )
-                .map(Some);
+                .map(EncodeColOutcome::Done);
             }
             VehicleCol::PrimDict4 { dict, .. } => {
                 let mut dict_buf = Vec::with_capacity(dict.vals.len() * 4);
@@ -6135,7 +6220,7 @@ fn encode_direct_vehicle_col(
                     props,
                     scratch,
                 )
-                .map(Some);
+                .map(EncodeColOutcome::Done);
             }
             VehicleCol::PrimDict8 { dict, .. } => {
                 let mut dict_buf = Vec::with_capacity(dict.vals.len() * 8);
@@ -6153,55 +6238,77 @@ fn encode_direct_vehicle_col(
                     props,
                     scratch,
                 )
-                .map(Some);
+                .map(EncodeColOutcome::Done);
             }
-            _ => return Ok(None),
+            _ => return Ok(EncodeColOutcome::Fallback),
         }
     }
 
-    // Multiple non-empty dict batches: merge small dictionaries by remapping u16 indices.
-    match cols[non_empty[0]] {
+    // Multiple non-empty dict batches: move the first batch's dictionary directly
+    // into `merged` (restoring it on overflow fallback) to avoid cloning its
+    // buffers and hash table.
+    match unsafe { batches.col_ref(non_empty[0], col_idx) } {
         VehicleCol::Utf8Dict { .. } => {
-            if !non_empty
-                .iter()
-                .all(|&bi| matches!(cols[bi], VehicleCol::Utf8Dict { .. }))
-            {
-                return Ok(None);
+            if !non_empty.iter().all(|&bi| {
+                matches!(
+                    unsafe { batches.col_ref(bi, col_idx) },
+                    VehicleCol::Utf8Dict { .. }
+                )
+            }) {
+                return Ok(EncodeColOutcome::Fallback);
             }
             let total_nn: usize = non_empty
                 .iter()
-                .map(|&bi| match cols[bi] {
+                .map(|&bi| match unsafe { batches.col_ref(bi, col_idx) } {
                     VehicleCol::Utf8Dict { dict, .. } => dict.total_non_null,
                     _ => unreachable!(),
                 })
                 .sum();
-            let mut merged = DirectUtf8Dict::new(total_nn, DIRECT_DICT_MAX_BYTES);
-            let mut remap = Vec::new();
-            for &bi in &non_empty {
-                let VehicleCol::Utf8Dict { dict, .. } = cols[bi] else {
+            let first_bi = non_empty[0];
+            let mut merged = {
+                let VehicleCol::Utf8Dict { dict, .. } =
+                    (unsafe { batches.col_mut(first_bi, col_idx) })
+                else {
                     unreachable!()
                 };
-                if merged.entries.is_empty() {
-                    merged.dict_buf.extend_from_slice(&dict.dict_buf);
-                    merged.entries.extend_from_slice(&dict.entries);
-                    merged.slots.extend_from_slice(&dict.slots);
-                    merged.indices.reserve(total_nn);
-                    merged.indices.extend_from_slice(&dict.indices);
-                    merged.total_non_null = dict.total_non_null;
-                    merged.last_idx = dict.last_idx;
-                    merged.last_start = dict.last_start;
-                    merged.last_len = dict.last_len;
-                    continue;
-                }
+                std::mem::replace(dict, DirectUtf8Dict::new(0, DIRECT_DICT_MAX_BYTES))
+            };
+            let orig_entries_len = merged.entries.len();
+            let orig_buf_len = merged.dict_buf.len();
+            let orig_indices_len = merged.indices.len();
+            let orig_total_nn = merged.total_non_null;
+            merged.max_dict_bytes = DIRECT_DICT_MAX_BYTES;
+            merged.non_null_hint = total_nn;
+            let mut remap = Vec::new();
+            for &bi in &non_empty[1..] {
+                let VehicleCol::Utf8Dict { dict, .. } = (unsafe { batches.col_ref(bi, col_idx) })
+                else {
+                    unreachable!()
+                };
                 remap.clear();
                 remap.reserve(dict.entries.len());
                 let mut is_identity = true;
+                let mut overflow = false;
                 for j in 0..dict.entries.len() {
                     let Some(new_idx) = merged.intern_idx(dict.entry_bytes(j)) else {
-                        return Ok(None);
+                        overflow = true;
+                        break;
                     };
                     is_identity &= new_idx as usize == j;
                     remap.push(new_idx);
+                }
+                if overflow {
+                    merged.entries.truncate(orig_entries_len);
+                    merged.dict_buf.truncate(orig_buf_len);
+                    merged.indices.truncate(orig_indices_len);
+                    merged.total_non_null = orig_total_nn;
+                    merged.slots.clear();
+                    if let VehicleCol::Utf8Dict { dict, .. } =
+                        unsafe { batches.col_mut(first_bi, col_idx) }
+                    {
+                        *dict = merged;
+                    }
+                    return Ok(EncodeColOutcome::Fallback);
                 }
                 if merged.entries.len() == 1 {
                     merged.total_non_null += dict.total_non_null;
@@ -6226,8 +6333,8 @@ fn encode_direct_vehicle_col(
                 }
             }
             let mut def = DefLevelRle::new(total_nn / 16 + 64);
-            for c in &cols {
-                match c {
+            for bi in 0..n_batches {
+                match unsafe { batches.col_ref(bi, col_idx) } {
                     VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
                     VehicleCol::Utf8Dict { def: r, .. } => r.push_into_rle(&mut def),
                     _ => unreachable!(),
@@ -6245,15 +6352,15 @@ fn encode_direct_vehicle_col(
                 props,
                 scratch,
             )
-            .map(Some)
+            .map(EncodeColOutcome::Done)
         }
-        VehicleCol::PrimDict4 { .. } => {
-            merge_prim_dict_batches::<4>(&cols, &non_empty, total_rows, descr, props, scratch)
-        }
-        VehicleCol::PrimDict8 { .. } => {
-            merge_prim_dict_batches::<8>(&cols, &non_empty, total_rows, descr, props, scratch)
-        }
-        _ => Ok(None),
+        VehicleCol::PrimDict4 { .. } => merge_prim_dict_batches::<4>(
+            batches, col_idx, non_empty, total_rows, descr, props, scratch,
+        ),
+        VehicleCol::PrimDict8 { .. } => merge_prim_dict_batches::<8>(
+            batches, col_idx, non_empty, total_rows, descr, props, scratch,
+        ),
+        _ => Ok(EncodeColOutcome::Fallback),
     }
 }
 
@@ -6277,44 +6384,73 @@ fn get_prim_dict<const W: usize>(c: &VehicleCol) -> Option<(&DirectPrimDict<W>, 
     }
 }
 
+fn get_prim_dict_mut<const W: usize>(c: &mut VehicleCol) -> Option<&mut DirectPrimDict<W>> {
+    match c {
+        VehicleCol::PrimDict4 { dict, .. } if W == 4 => {
+            // SAFETY: `W == 4` guarantees `DirectPrimDict<4>` == `DirectPrimDict<W>`.
+            Some(unsafe { &mut *(dict as *mut DirectPrimDict<4> as *mut DirectPrimDict<W>) })
+        }
+        VehicleCol::PrimDict8 { dict, .. } if W == 8 => {
+            // SAFETY: `W == 8` guarantees `DirectPrimDict<8>` == `DirectPrimDict<W>`.
+            Some(unsafe { &mut *(dict as *mut DirectPrimDict<8> as *mut DirectPrimDict<W>) })
+        }
+        _ => None,
+    }
+}
+
 fn merge_prim_dict_batches<const W: usize>(
-    cols: &[&VehicleCol],
+    batches: BatchColsMut,
+    col_idx: usize,
     non_empty: &[usize],
     total_rows: usize,
     descr: &ColumnDescPtr,
     props: &WriterProperties,
     scratch: &mut SnappyScratch,
-) -> WriteResult<Option<EncodedChunk>> {
+) -> WriteResult<EncodeColOutcome> {
     let mut total_nn = 0usize;
     for &bi in non_empty {
-        let Some((dict, _)) = get_prim_dict::<W>(cols[bi]) else {
-            return Ok(None);
+        let Some((dict, _)) = get_prim_dict::<W>(unsafe { batches.col_ref(bi, col_idx) }) else {
+            return Ok(EncodeColOutcome::Fallback);
         };
         total_nn += dict.total_non_null;
     }
-    let mut merged = DirectPrimDict::<W>::new(total_nn, DIRECT_DICT_MAX_BYTES);
+    let first_bi = non_empty[0];
+    let mut merged = {
+        let dict = get_prim_dict_mut::<W>(unsafe { batches.col_mut(first_bi, col_idx) })
+            .expect("checked above");
+        std::mem::replace(dict, DirectPrimDict::<W>::new(0, DIRECT_DICT_MAX_BYTES))
+    };
+    let orig_vals_len = merged.vals.len();
+    let orig_indices_len = merged.indices.len();
+    let orig_total_nn = merged.total_non_null;
+    merged.non_null_hint = total_nn;
     let mut remap = Vec::new();
-    for &bi in non_empty {
-        let (dict, _) = get_prim_dict::<W>(cols[bi]).expect("checked above");
-        if merged.vals.is_empty() {
-            merged.vals.extend_from_slice(&dict.vals);
-            merged.slots.extend_from_slice(&dict.slots);
-            merged.indices.reserve(total_nn);
-            merged.indices.extend_from_slice(&dict.indices);
-            merged.total_non_null = dict.total_non_null;
-            merged.last_key = dict.last_key;
-            merged.last_idx = dict.last_idx;
-            continue;
-        }
+    for &bi in &non_empty[1..] {
+        let (dict, _) =
+            get_prim_dict::<W>(unsafe { batches.col_ref(bi, col_idx) }).expect("checked above");
         remap.clear();
         remap.reserve(dict.vals.len());
         let mut is_identity = true;
+        let mut overflow = false;
         for (j, &v) in dict.vals.iter().enumerate() {
             let Some(new_idx) = merged.intern_idx(v) else {
-                return Ok(None);
+                overflow = true;
+                break;
             };
             is_identity &= new_idx as usize == j;
             remap.push(new_idx);
+        }
+        if overflow {
+            merged.vals.truncate(orig_vals_len);
+            merged.indices.truncate(orig_indices_len);
+            merged.total_non_null = orig_total_nn;
+            merged.slots.clear();
+            if let Some(dict) =
+                get_prim_dict_mut::<W>(unsafe { batches.col_mut(first_bi, col_idx) })
+            {
+                *dict = merged;
+            }
+            return Ok(EncodeColOutcome::Fallback);
         }
         if merged.vals.len() == 1 {
             merged.total_non_null += dict.total_non_null;
@@ -6334,10 +6470,10 @@ fn merge_prim_dict_batches<const W: usize>(
         }
     }
     let mut def = DefLevelRle::new(total_nn / 16 + 64);
-    for c in cols {
-        match c {
+    for bi in 0..batches.len {
+        match unsafe { batches.col_ref(bi, col_idx) } {
             VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
-            _ => get_prim_dict::<W>(c)
+            c => get_prim_dict::<W>(c)
                 .expect("checked above")
                 .1
                 .push_into_rle(&mut def),
@@ -6358,12 +6494,12 @@ fn merge_prim_dict_batches<const W: usize>(
         props,
         scratch,
     )
-    .map(Some)
+    .map(EncodeColOutcome::Done)
 }
 
 fn encode_direct_columns(
     writers: Vec<ArrowColumnWriter>,
-    batches: &[DirectVehicleBatch],
+    batches: &mut [DirectVehicleBatch],
     schema: &SchemaRef,
     parquet_schema: &SchemaDescriptor,
     props: &WriterProperties,
@@ -6385,11 +6521,15 @@ fn encode_direct_columns(
     active.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let active_work: Vec<(usize, ArrowColumnWriter)> =
         active.into_iter().map(|(_, i, w)| (i, w)).collect();
+    let batch_ptrs = BatchColsMut {
+        ptr: batches.as_mut_ptr(),
+        len: batches.len(),
+    };
     let encode = |scratch: &mut SnappyScratch, (i, mut writer): (usize, ArrowColumnWriter)| {
         let descr = parquet_schema.column(i);
         let field = schema.field(i);
-        if let Some(chunk) = encode_direct_vehicle_col(
-            batches,
+        match encode_direct_vehicle_col(
+            batch_ptrs,
             i,
             total_rows,
             field,
@@ -6398,17 +6538,16 @@ fn encode_direct_columns(
             &mut writer,
             scratch,
         )? {
-            return Ok((i, chunk));
-        }
-        // If all-null, `encode_direct_vehicle_col` already wrote the null array.
-        if direct_col_cost(batches, i) != 0 {
-            for b in batches {
-                let arr = b
-                    .column(i)
-                    .expect("valid col_idx")
-                    .to_arrow_array(field.data_type());
-                for leaf in compute_leaves(field, &arr)? {
-                    writer.write(&leaf)?;
+            EncodeColOutcome::Done(chunk) => return Ok((i, chunk)),
+            EncodeColOutcome::AllNull => {}
+            EncodeColOutcome::Fallback => {
+                for bi in 0..batch_ptrs.len {
+                    // SAFETY: distinct `col_idx` `i` owned by this task.
+                    let arr =
+                        unsafe { batch_ptrs.col_ref(bi, i) }.to_arrow_array(field.data_type());
+                    for leaf in compute_leaves(field, &arr)? {
+                        writer.write(&leaf)?;
+                    }
                 }
             }
         }
@@ -6491,7 +6630,7 @@ impl ParquetSink {
             let writers = columns.create_column_writers(groups).map_err(io)?;
             let chunks = encode_direct_columns(
                 writers,
-                &pending,
+                &mut pending,
                 schema,
                 file.schema_descr(),
                 file.properties(),
