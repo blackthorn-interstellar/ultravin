@@ -1,16 +1,22 @@
 # ultravin benchmarks
 
-The README uses the [January 1 (round 40) disk-to-disk
-headline](#headline-disk-to-disk-january-1-2027-round-40):
-**35,701,113 VIN/s on eight workers**, **26,162,206 on four** and **8,381,066 on
-one** over New York's sorted registrations, and 4,721,383, 2,675,837 and 721,786
-over twenty million random synthetic VINs (5,028,434 on twelve workers). Unlike
-the earliest headlines, these time a whole job a customer can run, file in to
-file out; the earlier ones timed the Rust batch call and discarded its results.
+The README uses the [January 1 (round 60) disk-to-disk
+headline](#headline-disk-to-disk-january-1-2027-round-60):
+**38,027,976 VIN/s on eight workers**, **29,615,920 on four** and **9,273,177 on
+one** over New York's sorted registrations (39,776,472 on twelve workers, 0.30 s),
+and 5,164,521, 2,811,336 and 776,639 over twenty million random synthetic VINs
+(5,582,507 on twelve workers, 3.58 s). Unlike the earliest headlines, these time
+a whole job a customer can run, file in to file out; the earlier ones timed the
+Rust batch call and discarded its results.
 [By output](#by-output-december-28-2026) compares every output path the same way
 (from the December 28 session).
 
-The previous headline was the [earlier January 1 (round 20) disk-to-disk
+The previous headline was the [earlier January 1 (round 40) disk-to-disk
+benchmark](#headline-disk-to-disk-january-1-2027-round-40):
+35,701,113 VIN/s on eight workers, 26,162,206 on four and 8,381,066 on one over
+New York's sorted registrations, and 4,721,383, 2,675,837 and 721,786 over twenty
+million random synthetic VINs (5,028,434 on twelve workers). Before that was the
+[earlier January 1 (round 20) disk-to-disk
 benchmark](#headline-disk-to-disk-january-1-2027):
 28,034,471 VIN/s on eight workers, 22,378,888 on four and 7,433,055 on one over
 New York's sorted registrations, and 3,459,951, 2,096,814 and 561,377 over twenty
@@ -68,6 +74,30 @@ The [shipped predictor](BATCH_PREDICTOR.md) adds worker-count and single-core
 calibration, batch-size and memory heatmaps, and a separate validation of the
 current automatic defaults at 4, 8, and 12 workers.
 The comparison tables below preserve their dated measurement sessions.
+
+## Headline: disk to disk (January 1, 2027, round 60)
+
+`ultravin decode-compact SRC DST_DIR` from a release wheel built at commit
+`6784d33`: read a Parquet file of VINs, write `vins.parquet` and
+`vehicles.parquet`. Each figure is rows divided by the wall time of a fresh CLI
+process, startup included, over the full corpus (Apple M2 Max, eight
+performance + four efficiency cores). The ratio is against NHTSA MSSQL
+`spVinDecode` at 22.5 VIN/s.
+
+| corpus | workers | VIN/s | vs NHTSA MSSQL | timed s | peak RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| sorted New York, 11,926,226 | 1 | 9,273,177 | 412,141× | 1.29 | 435 |
+| sorted New York, 11,926,226 | 4 | 29,615,920 | 1,316,263× | 0.40 | 573 |
+| sorted New York, 11,926,226 | 8 | 38,027,976 | 1,690,132× | 0.31 | 607 |
+| sorted New York, 11,926,226 | 12 | 39,776,472 | 1,767,843× | 0.30 | 648 |
+| random synthetic, 20,000,000 | 1 | 776,639 | 34,517× | 25.75 | 602 |
+| random synthetic, 20,000,000 | 4 | 2,811,336 | 124,948× | 7.11 | 727 |
+| random synthetic, 20,000,000 | 8 | 5,164,521 | 229,534× | 3.87 | 821 |
+| random synthetic, 20,000,000 | 12 | 5,582,507 | 248,111× | 3.58 | 996 |
+
+Raw records are in
+[`scripts/bench/headline_2027_01_01_r60.json`](../scripts/bench/headline_2027_01_01_r60.json)
+(and summary figures in [`scripts/bench/results.json`](../scripts/bench/results.json)).
 
 ## Headline: disk to disk (January 1, 2027, round 40)
 
