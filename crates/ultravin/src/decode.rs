@@ -3,8 +3,10 @@
 //! and defaults.
 
 use std::borrow::Cow;
+#[cfg(test)]
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::mem::MaybeUninit;
 
 use crate::db::Db;
 use crate::hash::{ElementIndex, ElementSet, IntMap, IntSet};
@@ -40,14 +42,42 @@ fn uppercase_key_owned(key: &str) -> Cow<'_, str> {
     Cow::Owned(key.to_ascii_uppercase())
 }
 
+/// Per-byte bit-7 marker set iff the corresponding byte is in `b'a'..=b'z'`.
+#[inline]
+fn ascii_lowercase_mask(w: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let low7 = w & !HIGH;
+    let ge_a = low7 + (ONES * (0x80 - b'a' as u64));
+    let ge_z1 = (low7 | HIGH) - (ONES * (b'z' as u64 + 1));
+    ge_a & !ge_z1 & !w & HIGH
+}
+
+#[inline]
+fn has_ascii_lowercase(bytes: &[u8]) -> bool {
+    if let Some(&last) = bytes.last_chunk::<8>() {
+        let (chunks, _) = bytes.as_chunks::<8>();
+        let mut hit = ascii_lowercase_mask(u64::from_ne_bytes(last));
+        for &chunk in chunks {
+            hit |= ascii_lowercase_mask(u64::from_ne_bytes(chunk));
+        }
+        hit != 0
+    } else {
+        let mut hit = 0u8;
+        for &b in bytes {
+            hit |= u8::from(b.is_ascii_lowercase());
+        }
+        hit != 0
+    }
+}
+
 #[inline]
 fn uppercase_key(key: &str) -> Cow<'_, str> {
-    for &b in key.as_bytes() {
-        if b.is_ascii_lowercase() {
-            return uppercase_key_owned(key);
-        }
+    if has_ascii_lowercase(key.as_bytes()) {
+        uppercase_key_owned(key)
+    } else {
+        Cow::Borrowed(key)
     }
-    Cow::Borrowed(key)
 }
 
 /// Archive names commonly already have their required uppercase spelling.
@@ -72,11 +102,12 @@ const MAX_RETAINED_PATTERN_SCHEMAS: usize = 128;
 const MAX_RETAINED_PATTERN_HITS: usize = 4_096;
 
 #[derive(Default)]
-struct PatternScanStorage {
+pub(crate) struct PatternScanStorage {
     inline_schemas: [(i32, u16, bool); 8],
     inline_len: usize,
     schema_slots: IntMap<i32, (usize, bool)>,
     hit_vectors: Vec<Vec<u32>>,
+    used_vectors: usize,
 }
 
 impl PatternScanStorage {
@@ -85,9 +116,10 @@ impl PatternScanStorage {
         if !self.schema_slots.is_empty() {
             self.schema_slots.clear();
         }
-        for hits in &mut self.hit_vectors {
+        for hits in &mut self.hit_vectors[..self.used_vectors] {
             hits.clear();
         }
+        self.used_vectors = 0;
     }
 
     fn bound_retained_capacity(&mut self) {
@@ -99,55 +131,35 @@ impl PatternScanStorage {
             *self = Self::default();
         }
     }
-}
 
-thread_local! {
-    static PATTERN_SCAN_SCRATCH: RefCell<PatternScanStorage> = RefCell::new(PatternScanStorage::default());
-}
-
-pub struct PatternScan {
-    storage: PatternScanStorage,
-    used_vectors: usize,
-}
-
-impl Default for PatternScan {
-    fn default() -> Self {
-        let storage = PATTERN_SCAN_SCRATCH
-            .try_with(|slot| {
-                slot.try_borrow_mut()
-                    .map(|mut slot| std::mem::take(&mut *slot))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        // Pooled storage was cleared when its last scan dropped.
-        Self {
-            storage,
-            used_vectors: 0,
-        }
+    pub(crate) fn reset_for_decode(&mut self) {
+        self.clear();
+        self.bound_retained_capacity();
     }
-}
 
-impl PatternScan {
-    fn hits_slot(&mut self, db: &Db, schema_id: i32, keys: &str) -> (usize, bool) {
-        for &(sid, slot, sorted) in &self.storage.inline_schemas[..self.storage.inline_len] {
+    fn hits_slot(
+        &mut self,
+        db: &Db,
+        schema_id: i32,
+        index: &crate::matcher::PatternIndex,
+        keys: &str,
+    ) -> (usize, bool) {
+        for &(sid, slot, sorted) in &self.inline_schemas[..self.inline_len] {
             if sid == schema_id {
                 return (slot as usize, sorted);
             }
         }
-        if self.storage.inline_len == self.storage.inline_schemas.len()
-            && !self.storage.schema_slots.is_empty()
-        {
-            if let Some(&entry) = self.storage.schema_slots.get(&schema_id) {
+        if self.inline_len == self.inline_schemas.len() && !self.schema_slots.is_empty() {
+            if let Some(&entry) = self.schema_slots.get(&schema_id) {
                 return entry;
             }
         }
         let slot = self.used_vectors;
         self.used_vectors += 1;
-        if slot == self.storage.hit_vectors.len() {
-            self.storage.hit_vectors.push(Vec::new());
+        if slot == self.hit_vectors.len() {
+            self.hit_vectors.push(Vec::new());
         }
-        let index = db.pattern_index(schema_id).expect("schema exists");
-        let hits = &mut self.storage.hit_vectors[slot];
+        let hits = &mut self.hit_vectors[slot];
         index.hits_into(db, keys, hits);
         let sorted = index.rows_sorted_by_id;
         if sorted {
@@ -170,25 +182,50 @@ impl PatternScan {
                 hits.sort_unstable();
             }
         }
-        if self.storage.inline_len < self.storage.inline_schemas.len() {
-            self.storage.inline_schemas[self.storage.inline_len] = (schema_id, slot as u16, sorted);
-            self.storage.inline_len += 1;
+        if self.inline_len < self.inline_schemas.len() {
+            self.inline_schemas[self.inline_len] = (schema_id, slot as u16, sorted);
+            self.inline_len += 1;
         } else {
-            self.storage.schema_slots.insert(schema_id, (slot, sorted));
+            self.schema_slots.insert(schema_id, (slot, sorted));
         }
         (slot, sorted)
     }
 
     #[inline]
     fn slot_hits(&self, slot: usize) -> &[u32] {
-        &self.storage.hit_vectors[slot]
+        &self.hit_vectors[slot]
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PATTERN_SCAN_SCRATCH: RefCell<PatternScanStorage> = RefCell::new(PatternScanStorage::default());
+}
+
+#[cfg(test)]
+pub struct PatternScan {
+    storage: PatternScanStorage,
+}
+
+#[cfg(test)]
+impl Default for PatternScan {
+    fn default() -> Self {
+        let storage = PATTERN_SCAN_SCRATCH
+            .try_with(|slot| {
+                slot.try_borrow_mut()
+                    .map(|mut slot| std::mem::take(&mut *slot))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        // Pooled storage was cleared when its last scan dropped.
+        Self { storage }
+    }
+}
+
+#[cfg(test)]
 impl Drop for PatternScan {
     fn drop(&mut self) {
-        self.storage.clear();
-        self.storage.bound_retained_capacity();
+        self.storage.reset_for_decode();
         let _ = PATTERN_SCAN_SCRATCH.try_with(|slot| {
             if let Ok(mut slot) = slot.try_borrow_mut() {
                 // A nested scan returns first; the outer one then finds the
@@ -280,7 +317,7 @@ impl SchemaYears {
 }
 
 #[derive(Default)]
-struct DecodeScratch {
+pub(crate) struct DecodeScratch {
     matched_patterns: Vec<(i32, u32)>,
     schema_yearfrom: SchemaYears,
     conv_rows: Vec<ConvRow>,
@@ -304,16 +341,24 @@ impl DecodeScratch {
             self.conv_rows = Vec::new();
         }
     }
+
+    fn reset_for_decode(&mut self) {
+        self.clear();
+        self.bound_retained_capacity();
+    }
 }
 
+#[cfg(test)]
 thread_local! {
     static DECODE_SCRATCH: RefCell<DecodeScratch> = RefCell::new(DecodeScratch::default());
 }
 
+#[cfg(test)]
 struct DecodeScratchGuard {
     scratch: DecodeScratch,
 }
 
+#[cfg(test)]
 impl DecodeScratchGuard {
     fn take() -> Self {
         let scratch = DECODE_SCRATCH
@@ -327,6 +372,7 @@ impl DecodeScratchGuard {
     }
 }
 
+#[cfg(test)]
 impl std::ops::Deref for DecodeScratchGuard {
     type Target = DecodeScratch;
 
@@ -335,12 +381,14 @@ impl std::ops::Deref for DecodeScratchGuard {
     }
 }
 
+#[cfg(test)]
 impl std::ops::DerefMut for DecodeScratchGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.scratch
     }
 }
 
+#[cfg(test)]
 impl Drop for DecodeScratchGuard {
     fn drop(&mut self) {
         self.scratch.clear();
@@ -461,11 +509,12 @@ fn build_var_keys_reference(vin: &str) -> String {
     k
 }
 
-/// Run the decode core using caller-owned item storage.
+/// Run the decode core using caller-owned item storage and TLS scratch fallback.
 ///
 /// The returned [`CoreResult`] always owns the supplied vector, cleared before
 /// use. This lets a worker recycle its allocation without retaining database
 /// references between calls.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_core_into<'a>(
     db: &'a Db,
@@ -474,6 +523,35 @@ pub(crate) fn decode_core_into<'a>(
     model_year: Option<i32>,
     model_year_source: &str,
     scan: &mut PatternScan,
+    items: Vec<DecodingItem<'a>>,
+) -> CoreResult<'a> {
+    // Move owned scratch out instead of holding a RefCell borrow through the
+    // decode. A nested decode therefore receives a fresh default scratch, and
+    // the guard restores bounded capacity even while unwinding a panic.
+    let mut scratch = DecodeScratchGuard::take();
+    decode_core_into_with_scratch(
+        db,
+        wmi,
+        var_keys,
+        model_year,
+        model_year_source,
+        &mut scan.storage,
+        &mut scratch,
+        items,
+    )
+}
+
+/// Run the decode core reusing caller-owned scan and scratch storage directly
+/// (no TLS lookup, `RefCell` borrow, `mem::take`, or drop glue per pass).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_core_into_with_scratch<'a>(
+    db: &'a Db,
+    wmi: Option<&'a ArchivedWmi>,
+    var_keys: &str,
+    model_year: Option<i32>,
+    model_year_source: &str,
+    scan: &mut PatternScanStorage,
+    scratch: &mut DecodeScratch,
     mut items: Vec<DecodingItem<'a>>,
 ) -> CoreResult<'a> {
     items.clear();
@@ -485,11 +563,7 @@ pub(crate) fn decode_core_into<'a>(
         };
     };
     let wmiid = wmi.id.to_native();
-    // Move owned scratch out instead of holding a RefCell borrow through the
-    // decode. A nested decode therefore receives a fresh default scratch, and
-    // the guard restores bounded capacity even while unwinding a panic.
-    let mut scratch = DecodeScratchGuard::take();
-    scratch.clear();
+    scratch.reset_for_decode();
 
     // Pre-size for a typical decode (pattern matches + layered sources + specs +
     // defaults + the 6 corrections) so the hot push loops don't repeatedly realloc.
@@ -509,6 +583,7 @@ pub(crate) fn decode_core_into<'a>(
     let mut hit_state = HitState::Empty;
     let mut prev_id = i32::MIN;
     let mut needs_sort = false;
+    let mut has_formula = false;
     let patterns = db.patterns();
     for wvs in db.wmi_vinschema_for(wmiid) {
         if let Some(my) = model_year {
@@ -520,15 +595,19 @@ pub(crate) fn decode_core_into<'a>(
         let yearfrom = scratch
             .schema_yearfrom
             .get_or_insert(sid, wvs.yearfrom.to_native());
-        let Some(vs) = db.vinschema_by_id(sid) else {
+        let Some((vs, index)) = db.vinschema_and_pattern_index(sid) else {
+            has_formula = true;
             continue;
         };
+        if !index.formula_rows.is_empty() {
+            has_formula = true;
+        }
         if vs.tobeqced {
             continue;
         }
         // Year-independent, so the first pass to reach this schema pays for the
         // scan and any later pass replays its hit list (see [`PatternScan`]).
-        let (slot, rows_sorted_by_id) = scan.hits_slot(db, sid, var_keys);
+        let (slot, rows_sorted_by_id) = scan.hits_slot(db, sid, index, var_keys);
         let hits = scan.slot_hits(slot);
         if hits.is_empty() {
             continue;
@@ -724,7 +803,9 @@ pub(crate) fn decode_core_into<'a>(
 
     // --- Formula Pattern (priority 100): patterns whose keys carry `#` digit
     // placeholders; the matched VIN digits become the value directly.
-    append_formula_patterns(db, &mut items, wmiid, var_keys, model_year);
+    if has_formula {
+        append_formula_patterns(db, &mut items, wmiid, var_keys, model_year);
+    }
 
     // --- Dedup (once).
     dedup_per_element(&mut items);
@@ -1154,24 +1235,31 @@ const SPEC_EXEMPT_MASK: [u64; 4] = {
 struct ItemElementIndex {
     present: ElementSet,
     use_links: bool,
-    head: [u16; 256],
-    next: [u16; 256],
+    head: [MaybeUninit<u16>; 256],
+    next: [MaybeUninit<u16>; 256],
 }
 
 impl ItemElementIndex {
     fn build(items: &[DecodingItem]) -> Self {
         let use_links = items.len() <= 256;
         let mut present = ElementSet::default();
-        let mut head = [u16::MAX; 256];
-        let mut next = [0u16; 256];
+        let mut head = [const { MaybeUninit::uninit() }; 256];
+        let mut next = [const { MaybeUninit::uninit() }; 256];
         for (i, it) in items.iter().enumerate() {
             let elem = it.element_id;
-            present.insert(elem);
+            let fresh = present.insert(elem);
             if use_links {
                 if let Ok(e) = usize::try_from(elem) {
                     if e < 256 {
-                        next[i] = head[e];
-                        head[e] = i as u16;
+                        let prev = if fresh {
+                            u16::MAX
+                        } else {
+                            // SAFETY: `!fresh` means bit `e` was already set in `present`,
+                            // so `head[e]` was written on an earlier iteration.
+                            unsafe { head[e].assume_init() }
+                        };
+                        next[i].write(prev);
+                        head[e].write(i as u16);
                     }
                 }
             }
@@ -1181,6 +1269,17 @@ impl ItemElementIndex {
             use_links,
             head,
             next,
+        }
+    }
+
+    #[inline]
+    fn head_of(&self, elem_id: i32) -> Option<u16> {
+        if self.use_links && (0..256).contains(&elem_id) && self.present.contains(&elem_id) {
+            // SAFETY: `present.contains(&elem_id)` holds for an inline id while
+            // `use_links` is true, so `head[elem_id]` was initialized in `build`.
+            Some(unsafe { self.head[elem_id as usize].assume_init() })
+        } else {
+            None
         }
     }
 
@@ -1197,8 +1296,7 @@ impl ItemElementIndex {
         if sp.distinct_key_elements {
             for &(elem_id, attr_id) in &*sp.keys {
                 let attr = db.s(attr_id);
-                let found = if self.use_links && (0..256).contains(&elem_id) {
-                    let mut cur = self.head[elem_id as usize];
+                let found = if let Some(mut cur) = self.head_of(elem_id) {
                     let mut hit = false;
                     while cur != u16::MAX {
                         let i = cur as usize;
@@ -1206,9 +1304,13 @@ impl ItemElementIndex {
                             hit = true;
                             break;
                         }
-                        cur = self.next[i];
+                        // SAFETY: every link reachable from an initialized `head`
+                        // slot was written to `next[i]` before `head` pointed to `i`.
+                        cur = unsafe { self.next[i].assume_init() };
                     }
                     hit
+                } else if self.use_links && (0..256).contains(&elem_id) {
+                    false
                 } else {
                     items.iter().any(|it| {
                         it.element_id == elem_id && it.attribute_id.eq_ignore_ascii_case(attr)
@@ -1229,19 +1331,22 @@ impl ItemElementIndex {
                 let attr = db.s(attr_id);
                 let mut matched_any = false;
                 if (0..256).contains(&elem_id) {
-                    let mut cur = self.head[elem_id as usize];
-                    while cur != u16::MAX {
-                        let i = cur as usize;
-                        if items[i].attribute_id.eq_ignore_ascii_case(attr) {
-                            let bit = 1u64 << (i & 63);
-                            let word = &mut matched_bits[i >> 6];
-                            if *word & bit != 0 {
-                                return false;
+                    if let Some(mut cur) = self.head_of(elem_id) {
+                        while cur != u16::MAX {
+                            let i = cur as usize;
+                            if items[i].attribute_id.eq_ignore_ascii_case(attr) {
+                                let bit = 1u64 << (i & 63);
+                                let word = &mut matched_bits[i >> 6];
+                                if *word & bit != 0 {
+                                    return false;
+                                }
+                                *word |= bit;
+                                matched_any = true;
                             }
-                            *word |= bit;
-                            matched_any = true;
+                            // SAFETY: every link reachable from an initialized `head`
+                            // slot was written to `next[i]` before `head` pointed to `i`.
+                            cur = unsafe { self.next[i].assume_init() };
                         }
-                        cur = self.next[i];
                     }
                 } else {
                     for (i, it) in items.iter().enumerate() {
@@ -1495,11 +1600,46 @@ mod tests {
 
     #[test]
     fn borrowed_keys_preserve_ascii_uppercase_semantics() {
-        for key in ["", "ABC*|12", "abc[De]", "éaŁ", "日本語"] {
-            assert_eq!(uppercase_key(key), key.to_ascii_uppercase());
+        for key in [
+            "",
+            "A",
+            "a",
+            "@`[{",
+            "ABC*|12",
+            "abc[De]",
+            "01234567",
+            "0123456a",
+            "0123456z",
+            "0123456@",
+            "0123456`",
+            "0123456{",
+            "0123456789ABCDEF",
+            "0123456789ABCDEf",
+            "0123456789ABCDEFG",
+            "0123456789ABCDEFg",
+            "éaŁ",
+            "éÁŁ",
+            "日本語",
+        ] {
+            assert_eq!(uppercase_key(key), key.to_ascii_uppercase(), "key={key:?}");
         }
         assert!(matches!(uppercase_key("ABC*"), Cow::Borrowed(_)));
+        assert!(matches!(
+            uppercase_key("0123456789ABCDEF"),
+            Cow::Borrowed(_)
+        ));
         assert!(matches!(uppercase_key("AbC*"), Cow::Owned(_)));
+        assert!(matches!(uppercase_key("0123456789ABCDEf"), Cow::Owned(_)));
+        // Check every single byte value in every lane of the 8-byte SWAR word.
+        for b in 0u8..=255 {
+            let expected = if b.is_ascii_lowercase() { 0x80u64 } else { 0 };
+            for lane in 0..8 {
+                let mut word = [b'A'; 8];
+                word[lane] = b;
+                let got = ascii_lowercase_mask(u64::from_ne_bytes(word));
+                assert_eq!(got, expected << (lane * 8), "byte=0x{b:02x} lane={lane}");
+            }
+        }
     }
 
     #[test]

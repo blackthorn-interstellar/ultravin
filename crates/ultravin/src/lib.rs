@@ -2213,6 +2213,8 @@ pub(crate) struct DecodeWorkspace<'a> {
     item_vectors: [Vec<decode::DecodingItem<'a>>; 3],
     item_vectors_len: usize,
     passes: Vec<Pass<'a>>,
+    pattern_scan: decode::PatternScanStorage,
+    scratch: decode::DecodeScratch,
     results: result_cache::Worker<'a>,
     /// Emptied element lists: a cache hit leaves its row's list here, and a
     /// decode into a row whose list is shared takes one.
@@ -2228,6 +2230,8 @@ impl Default for DecodeWorkspace<'_> {
             item_vectors: std::array::from_fn(|_| Vec::new()),
             item_vectors_len: 0,
             passes: Vec::new(),
+            pattern_scan: decode::PatternScanStorage::default(),
+            scratch: decode::DecodeScratch::default(),
             results: result_cache::Worker::default(),
             spare_elements: Vec::new(),
             vin_buf: String::new(),
@@ -3026,7 +3030,7 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
 
     let mut passes = workspace.take_passes();
     // Shared by every pass of this decode: the key scan does not vary with year.
-    let mut scan = decode::PatternScan::default();
+    workspace.pattern_scan.reset_for_decode();
     let mut model_year_source = std::borrow::Cow::Borrowed(decode::DEFAULT_MODEL_YEAR_SOURCE);
     let mut do3and4 = true;
 
@@ -3046,7 +3050,6 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             &descriptor,
             true,
             caller_year.is_some_and(|yc| yc != dmy),
-            &mut scan,
             i32::MIN,
             None,
             caller_year,
@@ -3074,7 +3077,6 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                     model_year_source.as_ref(),
                     true,
                     true,
-                    &mut scan,
                     i32::MIN,
                     None,
                     caller_year,
@@ -3113,7 +3115,6 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
             model_year_source.as_ref(),
             plan.conclusive,
             e12,
-            &mut scan,
             floor,
             best_so_far,
             caller_year,
@@ -3145,7 +3146,6 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
                 model_year_source.as_ref(),
                 plan.conclusive,
                 e12,
-                &mut scan,
                 floor,
                 best_so_far,
                 caller_year,
@@ -3224,7 +3224,6 @@ fn run_pass<'a>(
     model_year_source: &str,
     conclusive: bool,
     error12: bool,
-    scan: &mut decode::PatternScan,
     error_floor: i32,
     best_so_far: Option<(i32, Score)>,
     caller_year: Option<i32>,
@@ -3243,14 +3242,16 @@ fn run_pass<'a>(
     if error_floor > -100 && errors::has_charset_error(db, vin, var_wmi, model_year) {
         return None;
     }
-    let core = decode::decode_core_into(
+    let items = workspace.take_items();
+    let core = decode::decode_core_into_with_scratch(
         db,
         context.public_wmi,
         var_keys,
         model_year,
         model_year_source,
-        scan,
-        workspace.take_items(),
+        &mut workspace.pattern_scan,
+        &mut workspace.scratch,
+        items,
     );
     if error_floor > ceiling
         && !core
@@ -4562,7 +4563,6 @@ mod tests {
                 "***X*|Y",
                 true,
                 false,
-                &mut decode::PatternScan::default(),
                 floor,
                 None,
                 None,

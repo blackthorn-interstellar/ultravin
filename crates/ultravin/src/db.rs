@@ -664,17 +664,25 @@ impl Db {
             .map(|i| &self.a().vinschema.as_slice()[i])
     }
 
-    pub(crate) fn pattern_index(&self, id: i32) -> Option<&PatternIndex> {
+    pub(crate) fn vinschema_and_pattern_index(
+        &self,
+        id: i32,
+    ) -> Option<(&ArchivedVinSchema, &PatternIndex)> {
         let schemas = self.a().vinschema.as_slice();
         let i = self.schema_position(id)?;
         let indexes = self
             .pattern_indexes
             .get_or_init(|| (0..schemas.len()).map(|_| OnceLock::new()).collect());
-        Some(indexes[i].get_or_init(|| {
+        let index = indexes[i].get_or_init(|| {
             let (start, end) = self.pattern_range(id);
             let patterns = self.patterns();
             PatternIndex::build(self, start as u32, &patterns[start..end])
-        }))
+        });
+        Some((&schemas[i], index))
+    }
+
+    pub(crate) fn pattern_index(&self, id: i32) -> Option<&PatternIndex> {
+        self.vinschema_and_pattern_index(id).map(|(_, index)| index)
     }
 
     /// `wmi` is the row returned by this database's WMI lookup. Row positions

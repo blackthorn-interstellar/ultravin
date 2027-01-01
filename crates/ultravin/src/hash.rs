@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::mem::MaybeUninit;
 
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
@@ -132,34 +133,41 @@ impl FromIterator<i32> for ElementSet {
     }
 }
 
-/// Best item index per element. `u16::MAX` marks an empty slot and
-/// `u16::MAX - 1` marks a slot whose index lives in `other`, keeping the
-/// inline table at 512 bytes instead of 2 KiB. Larger or negative element ids
-/// use the fallback rather than aliasing a slot.
+/// Best item index per element. A 32-byte `present` bitmap guards the
+/// uninitialized 256-slot table so creating an index clears 32 bytes instead of
+/// 512. `u16::MAX` marks a slot whose index lives in `other`. Larger or
+/// negative element ids use the fallback rather than aliasing a slot.
 pub(crate) struct ElementIndex {
-    slots: [u16; 256],
+    present: [u64; 4],
+    slots: [MaybeUninit<u16>; 256],
     other: IntMap<i32, usize>,
 }
 
 impl Default for ElementIndex {
+    #[inline]
     fn default() -> Self {
         Self {
-            slots: [Self::EMPTY; 256],
+            present: [0; 4],
+            slots: [const { MaybeUninit::uninit() }; 256],
             other: IntMap::default(),
         }
     }
 }
 
 impl ElementIndex {
-    const EMPTY: u16 = u16::MAX;
-    const OVERFLOW: u16 = u16::MAX - 1;
+    const OVERFLOW: u16 = u16::MAX;
 
     #[inline]
     pub(crate) fn get(&self, id: &i32) -> Option<usize> {
-        if let Some(&slot) = self.slots.get(*id as usize) {
-            if slot == Self::EMPTY {
-                None
-            } else if slot == Self::OVERFLOW {
+        let idx = *id as usize;
+        if let Some(&word) = self.present.get(idx / 64) {
+            if word & (1u64 << (idx % 64)) == 0 {
+                return None;
+            }
+            // SAFETY: bit `idx` is set in `self.present`, so `self.slots[idx]`
+            // was initialized by `insert`.
+            let slot = unsafe { self.slots[idx].assume_init() };
+            if slot == Self::OVERFLOW {
                 self.other.get(id).copied()
             } else {
                 Some(usize::from(slot))
@@ -171,14 +179,22 @@ impl ElementIndex {
 
     #[inline]
     pub(crate) fn insert(&mut self, id: i32, index: usize) {
-        if let Some(slot) = self.slots.get_mut(id as usize) {
+        let idx = id as usize;
+        if let Some(word) = self.present.get_mut(idx / 64) {
+            let mask = 1u64 << (idx % 64);
+            let was_present = *word & mask != 0;
+            *word |= mask;
             if index < usize::from(Self::OVERFLOW) {
-                if *slot == Self::OVERFLOW {
-                    self.other.remove(&id);
+                if was_present {
+                    // SAFETY: `was_present` means `self.slots[idx]` was
+                    // initialized by an earlier `insert`.
+                    if unsafe { self.slots[idx].assume_init() } == Self::OVERFLOW {
+                        self.other.remove(&id);
+                    }
                 }
-                *slot = index as u16;
+                self.slots[idx].write(index as u16);
             } else {
-                *slot = Self::OVERFLOW;
+                self.slots[idx].write(Self::OVERFLOW);
                 self.other.insert(id, index);
             }
         } else {
@@ -187,10 +203,22 @@ impl ElementIndex {
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = usize> + '_ {
-        self.slots
-            .iter()
-            .copied()
-            .filter(|&i| i < Self::OVERFLOW)
+        (0..4)
+            .flat_map(move |word_idx| {
+                let mut bits = self.present[word_idx];
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let idx = word_idx * 64 + tz;
+                    // SAFETY: bit `idx` is set in `self.present`, so
+                    // `self.slots[idx]` was initialized by `insert`.
+                    Some(unsafe { self.slots[idx].assume_init() })
+                })
+            })
+            .filter(|&slot| slot != Self::OVERFLOW)
             .map(usize::from)
             .chain(self.other.values().copied())
     }

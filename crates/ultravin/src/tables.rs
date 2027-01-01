@@ -17,9 +17,24 @@ pub const NULL_I64: i64 = i64::MIN;
 /// Element ids exempt from per-element dedup (kept even when duplicated).
 pub const EXEMPT_ELEMENTS: [i32; 8] = [114, 121, 129, 150, 154, 155, 169, 186];
 
+const EXEMPT_BASE: i32 = 114;
+const EXEMPT_MASK: u128 = {
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < EXEMPT_ELEMENTS.len() {
+        let shift = (EXEMPT_ELEMENTS[i] - EXEMPT_BASE) as u32;
+        assert!(EXEMPT_ELEMENTS[i] >= EXEMPT_BASE && shift < 128);
+        mask |= 1u128 << shift;
+        i += 1;
+    }
+    mask
+};
+
 /// `true` if `element_id` skips the dedup pass.
-pub fn is_exempt(element_id: i32) -> bool {
-    EXEMPT_ELEMENTS.contains(&element_id)
+#[inline]
+pub const fn is_exempt(element_id: i32) -> bool {
+    let shift = (element_id as u32).wrapping_sub(EXEMPT_BASE as u32);
+    shift < 128 && (EXEMPT_MASK & (1u128 << shift)) != 0
 }
 
 /// Passenger car or MPV (vehicle type 2 or 7): the 2-argument form used where the
@@ -896,5 +911,20 @@ mod provenance_tests {
             artifact_blake3_hex(&bytes),
             compute_artifact_blake3_hex(&bytes)
         );
+    }
+
+    #[test]
+    fn is_exempt_bitmask_matches_exempt_elements() {
+        for id in [i32::MIN, i32::MIN + 114, -1000, -1]
+            .into_iter()
+            .chain(0..=512)
+            .chain([i32::MAX - 1, i32::MAX])
+        {
+            assert_eq!(
+                is_exempt(id),
+                EXEMPT_ELEMENTS.contains(&id),
+                "mismatch for element id {id}"
+            );
+        }
     }
 }
