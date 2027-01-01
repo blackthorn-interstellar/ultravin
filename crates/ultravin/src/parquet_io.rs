@@ -4822,6 +4822,165 @@ fn decompress_snappy_fast(
 }
 
 #[cfg(unix)]
+#[inline(never)]
+fn decode_v2_plain_strings_batch(
+    payload: &[u8],
+    pos: &mut usize,
+    take: usize,
+    values: &mut Vec<u8>,
+    offsets: &mut Vec<i32>,
+) -> Result<(), ParquetError> {
+    let p_len = payload.len();
+    let p_ptr = payload.as_ptr();
+    let mut cur_pos = *pos;
+    offsets.reserve(take);
+    values.reserve(p_len.saturating_sub(cur_pos).min(take * 21));
+    let mut v_len = values.len();
+    let mut v_cap = values.capacity();
+    let mut v_ptr = values.as_mut_ptr();
+    let mut o_len = offsets.len();
+    let o_ptr = offsets.as_mut_ptr();
+    for _ in 0..take {
+        if p_len.saturating_sub(cur_pos) < 4 {
+            // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+            unsafe {
+                values.set_len(v_len);
+                offsets.set_len(o_len);
+            }
+            *pos = cur_pos;
+            return Err(ParquetError::Io("truncated PLAIN string length".to_string()));
+        }
+        // SAFETY: `cur_pos + 4 <= p_len`.
+        let slen =
+            u32::from_le(unsafe { p_ptr.add(cur_pos).cast::<u32>().read_unaligned() }) as usize;
+        cur_pos += 4;
+        if p_len - cur_pos < slen {
+            // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+            unsafe {
+                values.set_len(v_len);
+                offsets.set_len(o_len);
+            }
+            *pos = cur_pos;
+            return Err(ParquetError::Io("truncated PLAIN string bytes".to_string()));
+        }
+        let Some(new_vlen) = v_len.checked_add(slen).filter(|&n| n <= i32::MAX as usize) else {
+            // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+            unsafe {
+                values.set_len(v_len);
+                offsets.set_len(o_len);
+            }
+            *pos = cur_pos;
+            return Err(ParquetError::Io(
+                "VIN batch exceeds 2 GiB offset limit".to_string(),
+            ));
+        };
+        if new_vlen > v_cap {
+            // SAFETY: `values[..v_len]` is initialized.
+            unsafe { values.set_len(v_len) };
+            values.reserve(slen);
+            v_ptr = values.as_mut_ptr();
+            v_cap = values.capacity();
+        }
+        // SAFETY: `cur_pos + slen <= p_len`, `new_vlen <= v_cap`,
+        // and `o_len < offsets.capacity()`.
+        unsafe {
+            let src_s = p_ptr.add(cur_pos);
+            let dst_s = v_ptr.add(v_len);
+            if slen == 17 {
+                dst_s
+                    .cast::<u128>()
+                    .write_unaligned(src_s.cast::<u128>().read_unaligned());
+                *dst_s.add(16) = *src_s.add(16);
+            } else {
+                std::ptr::copy_nonoverlapping(src_s, dst_s, slen);
+            }
+            o_ptr.add(o_len).write(new_vlen as i32);
+        }
+        cur_pos += slen;
+        v_len = new_vlen;
+        o_len += 1;
+    }
+    // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+    unsafe {
+        values.set_len(v_len);
+        offsets.set_len(o_len);
+    }
+    *pos = cur_pos;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[inline(never)]
+fn decode_v2_dict_strings_batch(
+    indices: &[u32],
+    dict_bytes: &[u8],
+    dict_offs: &[(u32, u32)],
+    values: &mut Vec<u8>,
+    offsets: &mut Vec<i32>,
+) -> Result<(), ParquetError> {
+    let take = indices.len();
+    offsets.reserve(take);
+    values.reserve(take.saturating_mul(17));
+    let mut v_len = values.len();
+    let mut v_cap = values.capacity();
+    let mut v_ptr = values.as_mut_ptr();
+    let mut o_len = offsets.len();
+    let o_ptr = offsets.as_mut_ptr();
+    let db_ptr = dict_bytes.as_ptr();
+    let db_len = dict_bytes.len();
+    let do_ptr = dict_offs.as_ptr();
+    let do_len = dict_offs.len();
+    for &idx in indices {
+        debug_assert!((idx as usize) < do_len);
+        // SAFETY: `decode_rle_bp_indices` verified every `idx < dict_offs.len()`.
+        let (s, l) = unsafe { *do_ptr.add(idx as usize) };
+        let start = s as usize;
+        let slen = l as usize;
+        debug_assert!(start.saturating_add(slen) <= db_len);
+        let Some(new_vlen) = v_len.checked_add(slen).filter(|&n| n <= i32::MAX as usize) else {
+            // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+            unsafe {
+                values.set_len(v_len);
+                offsets.set_len(o_len);
+            }
+            return Err(ParquetError::Io(
+                "VIN batch exceeds 2 GiB offset limit".to_string(),
+            ));
+        };
+        if new_vlen > v_cap {
+            // SAFETY: `values[..v_len]` is initialized.
+            unsafe { values.set_len(v_len) };
+            values.reserve(slen);
+            v_ptr = values.as_mut_ptr();
+            v_cap = values.capacity();
+        }
+        // SAFETY: `start + slen <= db_len` from Pass 1 dict validation,
+        // `new_vlen <= v_cap`, and `o_len < offsets.capacity()`.
+        unsafe {
+            let src_s = db_ptr.add(start);
+            let dst_s = v_ptr.add(v_len);
+            if slen == 17 {
+                dst_s
+                    .cast::<u128>()
+                    .write_unaligned(src_s.cast::<u128>().read_unaligned());
+                *dst_s.add(16) = *src_s.add(16);
+            } else {
+                std::ptr::copy_nonoverlapping(src_s, dst_s, slen);
+            }
+            o_ptr.add(o_len).write(new_vlen as i32);
+        }
+        v_len = new_vlen;
+        o_len += 1;
+    }
+    // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
+    unsafe {
+        values.set_len(v_len);
+        offsets.set_len(o_len);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn try_stream_rg_v2_strings(
     file: &File,
     metadata: &ArrowReaderMetadata,
@@ -5057,8 +5216,6 @@ fn try_stream_rg_v2_strings(
                     // PLAIN BYTE_ARRAY
                     let mut pos = 0usize;
                     let mut rem = *num_values;
-                    let p_len = payload.len();
-                    let p_ptr = payload.as_ptr();
                     while rem > 0 {
                         if cur_rows == batch_size
                             && !flush_chunk(&mut values, &mut offsets, &mut cur_rows)?
@@ -5066,82 +5223,13 @@ fn try_stream_rg_v2_strings(
                             return Ok(true);
                         }
                         let take = rem.min(batch_size - cur_rows);
-                        offsets.reserve(take);
-                        values.reserve(p_len.saturating_sub(pos).min(take * 21));
-                        let mut v_len = values.len();
-                        let mut v_cap = values.capacity();
-                        let mut v_ptr = values.as_mut_ptr();
-                        let mut o_len = offsets.len();
-                        let o_ptr = offsets.as_mut_ptr();
-                        for _ in 0..take {
-                            if p_len.saturating_sub(pos) < 4 {
-                                // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
-                                unsafe {
-                                    values.set_len(v_len);
-                                    offsets.set_len(o_len);
-                                }
-                                return Err(ParquetError::Io(
-                                    "truncated PLAIN string length".to_string(),
-                                ));
-                            }
-                            // SAFETY: `pos + 4 <= p_len`.
-                            let slen = u32::from_le(unsafe {
-                                p_ptr.add(pos).cast::<u32>().read_unaligned()
-                            }) as usize;
-                            pos += 4;
-                            if p_len - pos < slen {
-                                // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
-                                unsafe {
-                                    values.set_len(v_len);
-                                    offsets.set_len(o_len);
-                                }
-                                return Err(ParquetError::Io(
-                                    "truncated PLAIN string bytes".to_string(),
-                                ));
-                            }
-                            let Some(new_vlen) =
-                                v_len.checked_add(slen).filter(|&n| n <= i32::MAX as usize)
-                            else {
-                                // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
-                                unsafe {
-                                    values.set_len(v_len);
-                                    offsets.set_len(o_len);
-                                }
-                                return Err(ParquetError::Io(
-                                    "VIN batch exceeds 2 GiB offset limit".to_string(),
-                                ));
-                            };
-                            if new_vlen > v_cap {
-                                // SAFETY: `values[..v_len]` is initialized.
-                                unsafe { values.set_len(v_len) };
-                                values.reserve(slen);
-                                v_ptr = values.as_mut_ptr();
-                                v_cap = values.capacity();
-                            }
-                            // SAFETY: `pos + slen <= p_len`, `new_vlen <= v_cap`,
-                            // and `o_len < offsets.capacity()`.
-                            unsafe {
-                                let src_s = p_ptr.add(pos);
-                                let dst_s = v_ptr.add(v_len);
-                                if slen == 17 {
-                                    dst_s
-                                        .cast::<u128>()
-                                        .write_unaligned(src_s.cast::<u128>().read_unaligned());
-                                    *dst_s.add(16) = *src_s.add(16);
-                                } else {
-                                    std::ptr::copy_nonoverlapping(src_s, dst_s, slen);
-                                }
-                                o_ptr.add(o_len).write(new_vlen as i32);
-                            }
-                            pos += slen;
-                            v_len = new_vlen;
-                            o_len += 1;
-                        }
-                        // SAFETY: `values[..v_len]` and `offsets[..o_len]` are initialized.
-                        unsafe {
-                            values.set_len(v_len);
-                            offsets.set_len(o_len);
-                        }
+                        decode_v2_plain_strings_batch(
+                            payload,
+                            &mut pos,
+                            take,
+                            &mut values,
+                            &mut offsets,
+                        )?;
                         cur_rows += take;
                         rem -= take;
                     }
@@ -5162,22 +5250,13 @@ fn try_stream_rg_v2_strings(
                             return Ok(true);
                         }
                         let take = (idx_buf.len() - at).min(batch_size - cur_rows);
-                        offsets.reserve(take);
-                        for &idx in &idx_buf[at..at + take] {
-                            let (s, l) = dict_offs[idx as usize];
-                            let slen = l as usize;
-                            if values
-                                .len()
-                                .checked_add(slen)
-                                .is_none_or(|n| n > i32::MAX as usize)
-                            {
-                                return Err(ParquetError::Io(
-                                    "VIN batch exceeds 2 GiB offset limit".to_string(),
-                                ));
-                            }
-                            values.extend_from_slice(&dict_bytes[s as usize..s as usize + slen]);
-                            offsets.push(values.len() as i32);
-                        }
+                        decode_v2_dict_strings_batch(
+                            &idx_buf[at..at + take],
+                            &dict_bytes,
+                            &dict_offs,
+                            &mut values,
+                            &mut offsets,
+                        )?;
                         cur_rows += take;
                         at += take;
                     }
