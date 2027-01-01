@@ -2207,7 +2207,10 @@ fn compress_vins_17_snappy(
                         dst = dst.add(2);
                     }
                     #[cfg(not(target_endian = "little"))]
-                    write_snappy_lit_short(&mut dst, std::slice::from_raw_parts(row_ptr.add(16), 1));
+                    write_snappy_lit_short(
+                        &mut dst,
+                        std::slice::from_raw_parts(row_ptr.add(16), 1),
+                    );
                 } else {
                     #[cfg(target_endian = "little")]
                     {
@@ -2886,28 +2889,16 @@ impl DirectUtf8Dict {
             return true;
         }
         // 1-entry MRU check: pointer match first for immutable strings (0 byte loads).
-        if immutable && src_ptr == self.last_src_ptr && val.len() == self.last_len {
-            if !self.indices.is_empty() {
-                self.indices.push(self.last_idx);
-            }
-            self.total_non_null += 1;
-            return true;
-        }
-        if fast_bytes_eq(
-            val,
-            &self.dict_buf[self.last_start..self.last_start + self.last_len],
-        ) {
-            if immutable {
-                self.last_src_ptr = src_ptr;
-            }
-            if !self.indices.is_empty() {
-                self.indices.push(self.last_idx);
-            }
-            self.total_non_null += 1;
-            return true;
-        }
-        // Direct-mapped pointer cache for immutable strings (Db arena / `'static`).
         let vlen = val.len();
+        if immutable && src_ptr == self.last_src_ptr && vlen == self.last_len {
+            if !self.indices.is_empty() {
+                self.indices.push(self.last_idx);
+            }
+            self.total_non_null += 1;
+            return true;
+        }
+        // Direct-mapped pointer cache for immutable strings (Db arena / `'static`)
+        // before loading cold `dict_buf` bytes on low-locality rows.
         if immutable && !self.ptr_cache.is_empty() && vlen <= u16::MAX as usize {
             let slot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
             let (cp, packed) = self.ptr_cache[slot];
@@ -2922,6 +2913,19 @@ impl DirectUtf8Dict {
                 self.total_non_null += 1;
                 return true;
             }
+        }
+        if fast_bytes_eq(
+            val,
+            &self.dict_buf[self.last_start..self.last_start + self.last_len],
+        ) {
+            if immutable {
+                self.last_src_ptr = src_ptr;
+            }
+            if !self.indices.is_empty() {
+                self.indices.push(self.last_idx);
+            }
+            self.total_non_null += 1;
+            return true;
         }
         self.push_miss(val, immutable)
     }
@@ -2979,9 +2983,9 @@ impl DirectUtf8Dict {
 
     #[cold]
     fn init_table(&mut self) {
-        self.slots.resize(128, 0);
+        self.slots.resize(32, 0);
         let h = fx_hash_bytes(self.entry_bytes(0));
-        self.slots[(h as usize) & 127] = pack_dict_slot(h, 0);
+        self.slots[(h as usize) & 31] = pack_dict_slot(h, 0);
     }
 
     #[cold]
@@ -3366,9 +3370,9 @@ impl<const W: usize> DirectPrimDict<W> {
 
     #[cold]
     fn init_table(&mut self) {
-        self.slots.resize(64, 0);
+        self.slots.resize(16, 0);
         let h = fib_hash_u64(self.vals[0]);
-        self.slots[(h as usize) & 63] = pack_dict_slot(h, 0);
+        self.slots[(h as usize) & 15] = pack_dict_slot(h, 0);
     }
 
     #[cold]
@@ -4167,9 +4171,11 @@ impl TextLines {
 }
 
 /// Coalescing `(is_valid << 31) | count` runs for nullable flat columns
-/// (`max_def_level == 1`). Zero heap allocation when all-null (`Empty`).
+/// (`max_def_level == 1`). Buffers the active run inline so all-valid columns
+/// never allocate `runs`.
 #[derive(Default)]
 struct DefRuns {
+    pending: u32,
     runs: Vec<u32>,
 }
 
@@ -4181,19 +4187,38 @@ impl DefRuns {
         }
         let bit = u32::from(valid) << 31;
         let c = count as u32;
-        if let Some(last) = self.runs.last_mut() {
-            if (*last & 0x8000_0000) == bit {
-                *last += c;
-                return;
-            }
+        if self.pending == 0 {
+            self.pending = bit | c;
+            return;
         }
-        self.runs.push(bit | c);
+        if (self.pending & 0x8000_0000) == bit {
+            self.pending += c;
+            return;
+        }
+        self.runs.push(self.pending);
+        self.pending = bit | c;
+    }
+
+    #[inline(always)]
+    fn push_valid_after_gap(&mut self, gap: usize) {
+        if gap == 0 && (self.pending & 0x8000_0000) != 0 {
+            self.pending += 1;
+            return;
+        }
+        self.push(false, gap);
+        self.push(true, 1);
     }
 
     #[inline]
     fn push_into_rle(&self, def: &mut DefLevelRle) {
         for &r in &self.runs {
             def.push_run((r >> 31) as u16, (r & 0x7FFF_FFFF) as usize);
+        }
+        if self.pending != 0 {
+            def.push_run(
+                (self.pending >> 31) as u16,
+                (self.pending & 0x7FFF_FFFF) as usize,
+            );
         }
     }
 
@@ -4202,6 +4227,13 @@ impl DefRuns {
         for &r in &self.runs {
             let valid = (r >> 31) != 0;
             let count = (r & 0x7FFF_FFFF) as usize;
+            for _ in 0..count {
+                f(valid);
+            }
+        }
+        if self.pending != 0 {
+            let valid = (self.pending >> 31) != 0;
+            let count = (self.pending & 0x7FFF_FFFF) as usize;
             for _ in 0..count {
                 f(valid);
             }
@@ -4217,22 +4249,22 @@ enum VehicleCol {
     Empty {
         dtype: IdsDType,
         dict_eligible: bool,
-        len: usize,
+        len: u32,
     },
     Utf8Dict {
         dict: DirectUtf8Dict,
         def: DefRuns,
-        len: usize,
+        len: u32,
     },
     PrimDict4 {
         dict: DirectPrimDict<4>,
         def: DefRuns,
-        len: usize,
+        len: u32,
     },
     PrimDict8 {
         dict: DirectPrimDict<8>,
         def: DefRuns,
-        len: usize,
+        len: u32,
     },
     /// Parquet PLAIN `[len_u32_le, bytes...]` directly, used for dict-disabled
     /// columns (`Vehicle Descriptor`, id 196).
@@ -4240,23 +4272,23 @@ enum VehicleCol {
         buf: Vec<u8>,
         def: DefRuns,
         non_null: usize,
-        len: usize,
+        len: u32,
     },
     /// Cold overflow when a dictionary column hits entry/byte caps.
     OverflowUtf8 {
         buf: Vec<u8>,
         def: DefRuns,
-        len: usize,
+        len: u32,
     },
     OverflowPrim4 {
         vals: Vec<u64>,
         def: DefRuns,
-        len: usize,
+        len: u32,
     },
     OverflowPrim8 {
         vals: Vec<u64>,
         def: DefRuns,
-        len: usize,
+        len: u32,
     },
 }
 
@@ -4280,19 +4312,19 @@ impl VehicleCol {
             | Self::PlainUtf8 { len, .. }
             | Self::OverflowUtf8 { len, .. }
             | Self::OverflowPrim4 { len, .. }
-            | Self::OverflowPrim8 { len, .. } => *len,
+            | Self::OverflowPrim8 { len, .. } => *len as usize,
         }
     }
 
     #[inline(always)]
     fn finish_rows(&mut self, rows: usize) {
-        let cur = self.len();
-        if rows <= cur {
-            return;
-        }
-        let gap = rows - cur;
+        let rows_u32 = rows as u32;
         match self {
-            Self::Empty { len, .. } => *len = rows,
+            Self::Empty { len, .. } => {
+                if rows_u32 > *len {
+                    *len = rows_u32;
+                }
+            }
             Self::Utf8Dict { def, len, .. }
             | Self::PrimDict4 { def, len, .. }
             | Self::PrimDict8 { def, len, .. }
@@ -4300,8 +4332,10 @@ impl VehicleCol {
             | Self::OverflowUtf8 { def, len, .. }
             | Self::OverflowPrim4 { def, len, .. }
             | Self::OverflowPrim8 { def, len, .. } => {
-                def.push(false, gap);
-                *len = rows;
+                if rows_u32 > *len {
+                    def.push(false, (rows_u32 - *len) as usize);
+                    *len = rows_u32;
+                }
             }
         }
     }
@@ -4317,13 +4351,31 @@ impl VehicleCol {
 
     #[inline(always)]
     fn push_prim4(&mut self, row: usize, key: u64) {
-        let cur = self.len();
-        if cur > row {
-            return;
-        }
-        let gap = row - cur;
+        let row_u32 = row as u32;
+        let next_len = row_u32 + 1;
         match self {
-            Self::Empty { .. } => {
+            Self::PrimDict4 { dict, def, len } => {
+                if *len > row_u32 {
+                    return;
+                }
+                def.push_valid_after_gap((row_u32 - *len) as usize);
+                if dict.push(key) {
+                    *len = next_len;
+                } else {
+                    let mut vals = dict.to_raw_vals();
+                    vals.push(key);
+                    let def = std::mem::take(def);
+                    *self = Self::OverflowPrim4 {
+                        vals,
+                        def,
+                        len: next_len,
+                    };
+                }
+            }
+            Self::Empty { len, .. } => {
+                if *len > row_u32 {
+                    return;
+                }
                 let mut def = DefRuns::default();
                 def.push(false, row);
                 def.push(true, 1);
@@ -4332,37 +4384,23 @@ impl VehicleCol {
                     *self = Self::PrimDict4 {
                         dict,
                         def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 } else {
                     *self = Self::OverflowPrim4 {
                         vals: vec![key],
                         def,
-                        len: row + 1,
-                    };
-                }
-            }
-            Self::PrimDict4 { dict, def, len } => {
-                def.push(false, gap);
-                def.push(true, 1);
-                if dict.push(key) {
-                    *len = row + 1;
-                } else {
-                    let mut vals = dict.to_raw_vals();
-                    vals.push(key);
-                    let def = std::mem::take(def);
-                    *self = Self::OverflowPrim4 {
-                        vals,
-                        def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 }
             }
             Self::OverflowPrim4 { vals, def, len } => {
-                def.push(false, gap);
-                def.push(true, 1);
+                if *len > row_u32 {
+                    return;
+                }
+                def.push_valid_after_gap((row_u32 - *len) as usize);
                 vals.push(key);
-                *len = row + 1;
+                *len = next_len;
             }
             _ => unreachable!("push_prim4 on non-i32 VehicleCol"),
         }
@@ -4376,17 +4414,16 @@ impl VehicleCol {
 
     #[inline(always)]
     fn push_str_inner(&mut self, row: usize, value: &str, hint: usize, immutable: bool) {
-        let cur = self.len();
-        if cur > row {
-            return;
-        }
-        let gap = row - cur;
+        let row_u32 = row as u32;
+        let next_len = row_u32 + 1;
         match self {
             Self::Utf8Dict { dict, def, len } => {
-                def.push(false, gap);
-                def.push(true, 1);
+                if *len > row_u32 {
+                    return;
+                }
+                def.push_valid_after_gap((row_u32 - *len) as usize);
                 if dict.push_inner(value.as_bytes(), immutable) {
-                    *len = row + 1;
+                    *len = next_len;
                 } else {
                     let mut buf = dict.to_plain_bytes();
                     let b = value.as_bytes();
@@ -4396,7 +4433,7 @@ impl VehicleCol {
                     *self = Self::OverflowUtf8 {
                         buf,
                         def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 }
             }
@@ -4406,20 +4443,25 @@ impl VehicleCol {
                 non_null,
                 len,
             } => {
-                def.push(false, gap);
-                def.push(true, 1);
+                if *len > row_u32 {
+                    return;
+                }
+                def.push_valid_after_gap((row_u32 - *len) as usize);
                 let b = value.as_bytes();
                 buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
                 buf.extend_from_slice(b);
                 *non_null += 1;
-                *len = row + 1;
+                *len = next_len;
             }
             Self::PrimDict8 { dict, def, len } => {
+                if *len > row_u32 {
+                    return;
+                }
+                let gap = (row_u32 - *len) as usize;
                 if let Some(key) = parse_prim8_key(value, false) {
-                    def.push(false, gap);
-                    def.push(true, 1);
+                    def.push_valid_after_gap(gap);
                     if dict.push(key) {
-                        *len = row + 1;
+                        *len = next_len;
                     } else {
                         let mut vals = dict.to_raw_vals();
                         vals.push(key);
@@ -4427,33 +4469,43 @@ impl VehicleCol {
                         *self = Self::OverflowPrim8 {
                             vals,
                             def,
-                            len: row + 1,
+                            len: next_len,
                         };
                     }
                 } else {
                     def.push(false, gap + 1);
-                    *len = row + 1;
+                    *len = next_len;
                 }
             }
             Self::OverflowUtf8 { buf, def, len } => {
-                def.push(false, gap);
-                def.push(true, 1);
+                if *len > row_u32 {
+                    return;
+                }
+                def.push_valid_after_gap((row_u32 - *len) as usize);
                 let b = value.as_bytes();
                 buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
                 buf.extend_from_slice(b);
-                *len = row + 1;
+                *len = next_len;
             }
             Self::OverflowPrim8 { vals, def, len } => {
+                if *len > row_u32 {
+                    return;
+                }
+                let gap = (row_u32 - *len) as usize;
                 if let Some(key) = parse_prim8_key(value, false) {
-                    def.push(false, gap);
-                    def.push(true, 1);
+                    def.push_valid_after_gap(gap);
                     vals.push(key);
                 } else {
                     def.push(false, gap + 1);
                 }
-                *len = row + 1;
+                *len = next_len;
             }
-            Self::Empty { .. } => self.push_str_cold(row, value, hint),
+            Self::Empty { len, .. } => {
+                if *len > row_u32 {
+                    return;
+                }
+                self.push_str_cold(row, value, hint, immutable);
+            }
             _ => self.push_str_typed_cold(row, value),
         }
     }
@@ -4478,40 +4530,36 @@ impl VehicleCol {
 
     #[inline(always)]
     fn push_int(&mut self, row: usize, value: &str) {
-        let cur = self.len();
-        if cur > row {
-            return;
+        let row_u32 = row as u32;
+        if let Ok(n) = value.parse::<i64>() {
+            self.push_prim8(row, n as u64);
+        } else {
+            self.finish_rows((row_u32 + 1) as usize);
         }
-        let Ok(n) = value.parse::<i64>() else {
-            self.finish_rows(row + 1);
-            return;
-        };
-        self.push_prim8(row, n as u64);
     }
 
     #[inline(always)]
     fn push_float(&mut self, row: usize, value: &str) {
-        let cur = self.len();
-        if cur > row {
-            return;
+        let row_u32 = row as u32;
+        if let Ok(n) = value.parse::<f64>() {
+            self.push_prim8(row, n.to_bits());
+        } else {
+            self.finish_rows((row_u32 + 1) as usize);
         }
-        let Ok(n) = value.parse::<f64>() else {
-            self.finish_rows(row + 1);
-            return;
-        };
-        self.push_prim8(row, n.to_bits());
     }
 
     #[inline(always)]
     fn push_prim8(&mut self, row: usize, key: u64) {
-        let cur = self.len();
-        let gap = row - cur;
+        let row_u32 = row as u32;
+        let next_len = row_u32 + 1;
         match self {
             Self::PrimDict8 { dict, def, len } => {
-                def.push(false, gap);
-                def.push(true, 1);
+                if *len > row_u32 {
+                    return;
+                }
+                def.push_valid_after_gap((row_u32 - *len) as usize);
                 if dict.push(key) {
-                    *len = row + 1;
+                    *len = next_len;
                 } else {
                     let mut vals = dict.to_raw_vals();
                     vals.push(key);
@@ -4519,17 +4567,22 @@ impl VehicleCol {
                     *self = Self::OverflowPrim8 {
                         vals,
                         def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 }
             }
             Self::OverflowPrim8 { vals, def, len } => {
-                def.push(false, gap);
-                def.push(true, 1);
+                if *len > row_u32 {
+                    return;
+                }
+                def.push_valid_after_gap((row_u32 - *len) as usize);
                 vals.push(key);
-                *len = row + 1;
+                *len = next_len;
             }
-            Self::Empty { .. } => {
+            Self::Empty { len, .. } => {
+                if *len > row_u32 {
+                    return;
+                }
                 let mut def = DefRuns::default();
                 def.push(false, row);
                 def.push(true, 1);
@@ -4538,13 +4591,13 @@ impl VehicleCol {
                     *self = Self::PrimDict8 {
                         dict,
                         def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 } else {
                     *self = Self::OverflowPrim8 {
                         vals: vec![key],
                         def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 }
             }
@@ -4553,7 +4606,7 @@ impl VehicleCol {
     }
 
     #[cold]
-    fn push_str_cold(&mut self, row: usize, value: &str, hint: usize) {
+    fn push_str_cold(&mut self, row: usize, value: &str, hint: usize, immutable: bool) {
         let Self::Empty {
             dtype,
             dict_eligible,
@@ -4562,17 +4615,18 @@ impl VehicleCol {
         else {
             unreachable!();
         };
+        let next_len = (row as u32) + 1;
         match dtype {
             IdsDType::Str if dict_eligible => {
                 let mut def = DefRuns::default();
                 def.push(false, row);
                 def.push(true, 1);
                 let mut dict = DirectUtf8Dict::new(hint, DIRECT_DICT_MAX_BYTES);
-                if dict.push(value.as_bytes()) {
+                if dict.push_inner(value.as_bytes(), immutable) {
                     *self = Self::Utf8Dict {
                         dict,
                         def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 } else {
                     let b = value.as_bytes();
@@ -4582,7 +4636,7 @@ impl VehicleCol {
                     *self = Self::OverflowUtf8 {
                         buf,
                         def,
-                        len: row + 1,
+                        len: next_len,
                     };
                 }
             }
@@ -4598,7 +4652,7 @@ impl VehicleCol {
                     buf,
                     def,
                     non_null: 1,
-                    len: row + 1,
+                    len: next_len,
                 };
             }
             IdsDType::Int => self.push_int(row, value),
@@ -5004,7 +5058,7 @@ fn encode_direct_vehicle_col(
         let mut def = DefLevelRle::new(16usize.saturating_add(plain_len));
         for c in &cols {
             match c {
-                VehicleCol::Empty { len, .. } => def.push_run(0, *len),
+                VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
                 VehicleCol::PlainUtf8 { def: r, .. } => r.push_into_rle(&mut def),
                 _ => return Ok(None),
             }
@@ -5031,7 +5085,7 @@ fn encode_direct_vehicle_col(
         let mut def = DefLevelRle::new(64);
         for c in &cols {
             match c {
-                VehicleCol::Empty { len, .. } => def.push_run(0, *len),
+                VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
                 VehicleCol::Utf8Dict { def: r, .. }
                 | VehicleCol::PrimDict4 { def: r, .. }
                 | VehicleCol::PrimDict8 { def: r, .. } => r.push_into_rle(&mut def),
@@ -5157,7 +5211,7 @@ fn encode_direct_vehicle_col(
             let mut def = DefLevelRle::new(total_nn / 16 + 64);
             for c in &cols {
                 match c {
-                    VehicleCol::Empty { len, .. } => def.push_run(0, *len),
+                    VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
                     VehicleCol::Utf8Dict { def: r, .. } => r.push_into_rle(&mut def),
                     _ => unreachable!(),
                 }
@@ -5265,7 +5319,7 @@ fn merge_prim_dict_batches<const W: usize>(
     let mut def = DefLevelRle::new(total_nn / 16 + 64);
     for c in cols {
         match c {
-            VehicleCol::Empty { len, .. } => def.push_run(0, *len),
+            VehicleCol::Empty { len, .. } => def.push_run(0, *len as usize),
             _ => get_prim_dict::<W>(c)
                 .expect("checked above")
                 .1
@@ -8567,7 +8621,7 @@ mod tests {
         assert!(dict.push(b"first"));
         assert!(dict.slots.is_empty());
         assert!(dict.push(b"second"));
-        assert_eq!(dict.slots.len(), 128);
+        assert_eq!(dict.slots.len(), 32);
         assert_eq!(dict.indices, vec![0, 0, 1]);
 
         for &slot in &dict.slots {
@@ -9376,7 +9430,7 @@ mod tests {
         assert!(dict.slots.is_empty());
         assert!(dict.indices.is_empty());
         assert!(dict.push(2.0_f64.to_bits()));
-        assert_eq!(dict.slots.len(), 64);
+        assert_eq!(dict.slots.len(), 16);
         assert_eq!(dict.indices, vec![0, 0, 1]);
         for k in 0..300u64 {
             assert!(dict.push(((1u64 << (k % 52)) as f64).to_bits() ^ k));
