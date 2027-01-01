@@ -213,7 +213,8 @@ struct BitsetIndex {
     len_masks: Box<[u64]>,
     /// `active_positions.len() * NUM_CLASSES * words` masks.
     pos_masks: Box<[u64]>,
-    /// `(row_start, row_len)` per bitset group, 8 B/entry instead of 64 B `KeyGroup`.
+    /// `(row_or_start, row_len)` per bitset group, 8 B/entry instead of 64 B `KeyGroup`.
+    /// When `row_len == 1`, the first element stores `rows[row_start]` directly.
     spans: Box<[(u32, u32)]>,
     /// Non-VIN/long/fallback groups split out so schemas stay on the bitset path.
     overflow: Box<[KeyGroup]>,
@@ -248,22 +249,30 @@ unsafe fn emit_bitset_mask(
         let gi = base_gi + mask.trailing_zeros() as usize;
         mask &= mask - 1;
         debug_assert!(gi < spans.len());
-        let (start, span_len) = *spans.get_unchecked(gi);
-        let start = start as usize;
+        let (start_or_row, span_len) = *spans.get_unchecked(gi);
         let n = span_len as usize;
-        debug_assert!(start.checked_add(n).is_some_and(|end| end <= rows.len()));
         if n > cap - len {
             (ptr, cap) = grow_hits(hits, len, n);
         }
-        // SAFETY: `grow_hits` ensures `n <= cap - len`, and `BitsetIndex::try_build`
-        // validated `start + n <= rows.len()`. `src` borrows `rows` and `dst`
-        // writes into `hits`'s spare capacity, so they cannot overlap.
-        let src = rows.get_unchecked(start..start + n);
+        // SAFETY: `grow_hits` ensures `n <= cap - len`. For `n == 1`,
+        // `BitsetIndex::try_build` stored `rows[row_start]` inline in
+        // `start_or_row`. For `n >= 2`, `try_build` validated
+        // `start + n <= rows.len()`. `src` borrows `rows` and `dst` writes
+        // into `hits`'s spare capacity, so they cannot overlap.
         let dst = ptr.add(len);
         if n == 1 {
-            dst.write(*src.get_unchecked(0));
+            dst.write(start_or_row);
         } else {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+            let start = start_or_row as usize;
+            debug_assert!(start.checked_add(n).is_some_and(|end| end <= rows.len()));
+            if n <= 4 {
+                let src = rows.get_unchecked(start..);
+                for i in 0..n {
+                    dst.add(i).write(*src.get_unchecked(i));
+                }
+            } else {
+                std::ptr::copy_nonoverlapping(rows.as_ptr().add(start), dst, n);
+            }
         }
         len += n;
     }
@@ -271,14 +280,14 @@ unsafe fn emit_bitset_mask(
 }
 
 impl BitsetIndex {
-    fn try_build(groups: &[KeyGroup], rows_len: usize) -> Option<Self> {
+    fn try_build(groups: &[KeyGroup], rows: &[u32]) -> Option<Self> {
         let mut active = [false; 14];
         let mut bitset_groups: Vec<&KeyGroup> = Vec::new();
         let mut overflow_groups: Vec<KeyGroup> = Vec::new();
         for group in groups {
             let start = usize::try_from(group.row_start).ok()?;
             let len = usize::try_from(group.row_len).ok()?;
-            if start.checked_add(len).is_none_or(|end| end > rows_len) {
+            if start.checked_add(len).is_none_or(|end| end > rows.len()) {
                 return None;
             }
             let mut candidate_active = active;
@@ -366,7 +375,14 @@ impl BitsetIndex {
         }
         let spans: Box<[(u32, u32)]> = bitset_groups
             .iter()
-            .map(|g| (g.row_start, g.row_len))
+            .map(|g| {
+                let first = if g.row_len == 1 {
+                    rows[g.row_start as usize]
+                } else {
+                    g.row_start
+                };
+                (first, g.row_len)
+            })
             .collect();
         let overflow_requires_non_vin = !overflow_groups.is_empty()
             && overflow_groups
@@ -750,7 +766,7 @@ impl PatternIndex {
         }
         #[cfg_attr(test, allow(unused_mut))]
         let mut groups = groups;
-        let plan = if let Some(bitset) = BitsetIndex::try_build(&groups, rows.len()) {
+        let plan = if let Some(bitset) = BitsetIndex::try_build(&groups, &rows) {
             #[cfg(not(test))]
             {
                 groups = Vec::new();
@@ -1601,13 +1617,13 @@ mod tests {
                 };
                 groups.push(g);
             }
-            let built = BitsetIndex::try_build(&groups, groups.len());
+            let rows: Vec<u32> = (0..count as u32).collect();
+            let built = BitsetIndex::try_build(&groups, &rows);
             if count > MAX_BITSET_GROUPS {
                 assert!(built.is_none());
                 continue;
             }
             let bitset = built.expect("should build bitset index");
-            let rows: Vec<u32> = (0..count as u32).collect();
             let mut hits = Vec::new();
             for &key in &probes {
                 hits.clear();
@@ -1632,16 +1648,16 @@ mod tests {
             }
         }
         // Non-VIN literal rejects BitsetIndex cleanly.
-        assert!(BitsetIndex::try_build(&[make_plain("AB-C*", 0)], 1).is_none());
-        assert!(BitsetIndex::try_build(&[], 0).is_none());
+        assert!(BitsetIndex::try_build(&[make_plain("AB-C*", 0)], &[0]).is_none());
+        assert!(BitsetIndex::try_build(&[], &[]).is_none());
         // Out-of-bounds spans (and overflowing start + len) are rejected at build time.
-        assert!(BitsetIndex::try_build(&[make_plain("AB*", 0)], 0).is_none());
+        assert!(BitsetIndex::try_build(&[make_plain("AB*", 0)], &[]).is_none());
         let overflow_span = KeyGroup {
             matcher: GroupMatcher::compile_plain(0, b"AB*"),
             row_start: u32::MAX,
             row_len: 1,
         };
-        assert!(BitsetIndex::try_build(&[overflow_span], 4).is_none());
+        assert!(BitsetIndex::try_build(&[overflow_span], &[0, 1, 2, 3]).is_none());
         // Check a broad slice of real schemas in the embedded DB.
         let mut checked_schemas = 0usize;
         let real_keys = [
@@ -1722,10 +1738,10 @@ mod tests {
                 row_len: 1,
             },
         ];
-        let bitset = BitsetIndex::try_build(&groups, 3).expect("splits into bitset + overflow");
+        let rows = [10u32, 20, 30];
+        let bitset = BitsetIndex::try_build(&groups, &rows).expect("splits into bitset + overflow");
         assert_eq!(bitset.overflow.len(), 2);
         assert!(bitset.overflow_requires_non_vin);
-        let rows = [10u32, 20, 30];
         let mut hits = Vec::new();
         for (key, expected) in [
             ("AB12|34", vec![10]),
@@ -1736,6 +1752,59 @@ mod tests {
             hits.clear();
             bitset.hits_into(db, key, &rows, key.as_bytes(), &mut hits);
             hits.sort_unstable();
+            assert_eq!(hits, expected, "key={key:?}");
+        }
+    }
+
+    #[test]
+    fn bitset_emit_inline_and_short_and_long_spans() {
+        let Some(db) = Db::try_embedded() else { return };
+        let rows: Vec<u32> = (0..15).map(|i| 100 + i).collect();
+        let groups = vec![
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"AA"),
+                row_start: 0,
+                row_len: 1,
+            },
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"BB"),
+                row_start: 1,
+                row_len: 2,
+            },
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"CC"),
+                row_start: 3,
+                row_len: 3,
+            },
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"DD"),
+                row_start: 6,
+                row_len: 4,
+            },
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"EE"),
+                row_start: 10,
+                row_len: 5,
+            },
+            KeyGroup {
+                matcher: GroupMatcher::compile_plain(0, b"FF"),
+                row_start: 15,
+                row_len: 0,
+            },
+        ];
+        let bitset = BitsetIndex::try_build(&groups, &rows).expect("builds bitset index");
+        assert_eq!(bitset.spans[0], (100, 1));
+        let mut hits = Vec::new();
+        for (key, expected) in [
+            ("AA", vec![100]),
+            ("BB", vec![101, 102]),
+            ("CC", vec![103, 104, 105]),
+            ("DD", vec![106, 107, 108, 109]),
+            ("EE", vec![110, 111, 112, 113, 114]),
+            ("FF", vec![]),
+        ] {
+            hits.clear();
+            bitset.hits_into(db, key, &rows, key.as_bytes(), &mut hits);
             assert_eq!(hits, expected, "key={key:?}");
         }
     }

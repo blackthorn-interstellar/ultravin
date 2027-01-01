@@ -1485,6 +1485,12 @@ impl ErrorCodes {
             .filter(|bit| self.0 & (1 << bit) != 0)
             .map(|bit| if bit == 15 { 400 } else { bit })
     }
+
+    #[inline(always)]
+    fn should_insert_clean_zero(&self) -> bool {
+        const SPECIAL_OR_14: u16 = (1 << 9) | (1 << 10) | (1 << 12) | (1 << 14);
+        (self.0 & !SPECIAL_OR_14) == 0
+    }
 }
 
 /// Compute the full error state for a decode pass (the `spvindecode_core` error
@@ -1722,19 +1728,10 @@ pub(crate) fn compute_errors_with_context(
         }
     }
 
-    // C8: code 0 (clean), then code 14 (clean but no Model element). `raw` is a
-    // unique set, so one scan replaces the throwaway `remaining` BTreeSet: clean
-    // means no codes outside {9,10,12}, or exactly {14} among them.
-    let mut non_special = 0usize;
-    let mut has_14 = false;
-    for c in raw.iter() {
-        if matches!(c, 9 | 10 | 12) {
-            continue;
-        }
-        non_special += 1;
-        has_14 |= c == 14;
-    }
-    if non_special == 0 || (non_special == 1 && has_14) {
+    // C8: code 0 (clean), then code 14 (clean but no Model element). Clean
+    // means no codes outside {9,10,12}, or exactly {14} among them — i.e., no
+    // bit set outside {9, 10, 12, 14}.
+    if raw.should_insert_clean_zero() {
         raw.insert(0);
     }
     if raw.contains(&0) && !has_model {
@@ -1807,6 +1804,24 @@ mod malformed_class_tests {
             for probe in (0..=14).chain([400]) {
                 assert_eq!(actual.contains(&probe), expected.contains(&probe));
             }
+        }
+    }
+
+    #[test]
+    fn clean_zero_bitmask_matches_iter_loop_for_all_u16() {
+        for bits in 0..=u16::MAX {
+            let raw = ErrorCodes(bits);
+            let mut non_special = 0usize;
+            let mut has_14 = false;
+            for c in raw.iter() {
+                if matches!(c, 9 | 10 | 12) {
+                    continue;
+                }
+                non_special += 1;
+                has_14 |= c == 14;
+            }
+            let expected = non_special == 0 || (non_special == 1 && has_14);
+            assert_eq!(raw.should_insert_clean_zero(), expected, "bits={bits:#06x}");
         }
     }
 
