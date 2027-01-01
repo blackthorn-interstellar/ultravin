@@ -1115,10 +1115,17 @@ fn decode_arrays(
     now_micros: i64,
     dictionary: bool,
 ) -> Result<Decoded, ArrowError> {
-    match Repeats::find(vins, years) {
+    if vins.is_empty() {
+        return decode_rows(vins, years, metas, now_micros, dictionary).map(|(decoded, _)| decoded);
+    }
+    // Enter the batch pool once so nested `install_batch_work` calls in
+    // `group_par`, `pick`, `locality_order`, `decode_chunks_at`, `by_col`,
+    // `build_model_year_and_runs_chunked`, and `gather_pair` run inline
+    // without bouncing the caller through `LockLatch::wait_and_reset`.
+    crate::install_batch_work(|| match Repeats::find(vins, years) {
         Some(repeats) => repeats.decode(vins, years, metas, now_micros, dictionary),
         None => decode_rows(vins, years, metas, now_micros, dictionary).map(|(decoded, _)| decoded),
-    }
+    })
 }
 
 /// Batches shorter than this always decode every row.
@@ -1603,10 +1610,11 @@ impl Runs {
     /// `< first_len` and `rest_columns` (when present) for slots `>= first_len`
     /// without concatenating first. All-null columns share one set of zero
     /// buffers (skipping allocation and run iteration for ~two thirds of a wide
-    /// schema). Active columns allocate buffers here and fill them on the
-    /// decoder pool: allocating them on pool threads and freeing them on the
-    /// caller's left each pool thread's allocator holding its own share of old
-    /// batches (+25% peak RSS at 8 workers).
+    /// schema). Active columns fuse exact UTF-8 byte counting, buffer
+    /// allocation, and run filling into a single parallel pass (avoiding a
+    /// separate `utf8_count_bytes` barrier), scheduled using an O(1) work-size
+    /// estimate. When `decode_arrays` runs on `batch_pool`, the outer install
+    /// collapses all nested `install_batch_work` barriers into one.
     fn gather_pair(
         &self,
         columns: &[ArrayRef],
@@ -1623,10 +1631,6 @@ impl Runs {
             .and_then(|rc| rc.first())
             .map_or(0, |c| c.len());
         let decoded_rows = first_len + rest_len;
-        let mut counts = vec![0u32; decoded_rows];
-        for &(s, n) in &self.runs {
-            counts[s as usize] += n;
-        }
         let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let mut null_templates: Option<NullTemplates> = None;
         let mut const_str_owners: [(&str, usize); 32] = [("", 0); 32];
@@ -1636,16 +1640,17 @@ impl Runs {
         let mut const_f64_owners: [(u64, usize); 16] = [(0, 0); 16];
         let mut const_f64_len = 0usize;
         let mut const_followers: Vec<(usize, usize)> = Vec::new();
-        struct PendingCol<'a> {
+        struct ActiveCol<'a> {
             ci: usize,
             has_nulls: bool,
-            utf8_bytes: u64,
+            est_work_bytes: usize,
+            known_utf8_bytes: Option<u64>,
             known_const_str: Option<&'a str>,
             known_const_bits: Option<u64>,
         }
         let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
-        let mut pending: Vec<PendingCol<'_>> = Vec::with_capacity(columns.len());
-        let mut need_utf8_count = 0usize;
+        let mut active: Vec<ActiveCol<'_>> = Vec::with_capacity(columns.len());
+        let mut need_utf8_count = false;
         for (ci, column) in columns.iter().enumerate() {
             let rest = rest_columns.map(|rc| &rc[ci]);
             let total_nulls = column.null_count() + rest.map_or(0, |b| b.null_count());
@@ -1738,76 +1743,52 @@ impl Runs {
                     _ => {}
                 }
             }
-            let utf8_bytes = if let Some(val) = known_const_str {
-                val.len()
+            let (est_work_bytes, known_utf8_bytes) = if let Some(val) = known_const_str {
+                let bytes = val
+                    .len()
                     .checked_mul(self.rows)
                     .expect("a decoded text column holds over 2 GiB in one batch")
-                    as u64
+                    as u64;
+                let est = (bytes.min(usize::MAX as u64) as usize)
+                    .saturating_add(self.rows.saturating_add(1).saturating_mul(4));
+                (est, Some(bytes))
+            } else if !dictionary && column.data_type() == &DataType::Utf8 {
+                need_utf8_count = true;
+                let est = estimate_utf8_work_bytes(
+                    column.as_string::<i32>(),
+                    rest.map(|r| r.as_string::<i32>()),
+                    self.rows,
+                    decoded_rows,
+                );
+                (est, None)
+            } else if dictionary && column.data_type() == &DataType::Utf8 {
+                (self.rows.saturating_mul(4), Some(0))
             } else {
-                if !dictionary && column.data_type() == &DataType::Utf8 {
-                    need_utf8_count += 1;
-                }
-                0
+                (self.rows.saturating_mul(8), Some(0))
             };
-            pending.push(PendingCol {
+            active.push(ActiveCol {
                 ci,
                 has_nulls: total_nulls > 0,
-                utf8_bytes,
+                est_work_bytes,
+                known_utf8_bytes,
                 known_const_str,
                 known_const_bits,
             });
         }
-        if need_utf8_count > 1 {
-            crate::install_batch_work(|| {
-                pending.par_iter_mut().for_each(|p| {
-                    if !dictionary
-                        && columns[p.ci].data_type() == &DataType::Utf8
-                        && p.known_const_str.is_none()
-                    {
-                        let mut bytes = utf8_count_bytes(
-                            columns[p.ci].as_string::<i32>(),
-                            &counts[..first_len],
-                        );
-                        if let Some(rc) = rest_columns {
-                            bytes +=
-                                utf8_count_bytes(rc[p.ci].as_string::<i32>(), &counts[first_len..]);
-                        }
-                        p.utf8_bytes = bytes;
-                    }
-                });
-            });
-        } else if need_utf8_count == 1 {
-            for p in &mut pending {
-                if !dictionary
-                    && columns[p.ci].data_type() == &DataType::Utf8
-                    && p.known_const_str.is_none()
-                {
-                    let mut bytes =
-                        utf8_count_bytes(columns[p.ci].as_string::<i32>(), &counts[..first_len]);
-                    if let Some(rc) = rest_columns {
-                        bytes +=
-                            utf8_count_bytes(rc[p.ci].as_string::<i32>(), &counts[first_len..]);
-                    }
-                    p.utf8_bytes = bytes;
-                    break;
-                }
-            }
-        }
-        type ActiveCol<'a> = (usize, Space, Option<&'a str>, Option<u64>);
-        let mut active: Vec<ActiveCol<'_>> = Vec::with_capacity(pending.len());
-        for p in pending {
-            active.push((
-                p.ci,
-                self.space(&columns[p.ci], p.has_nulls, p.utf8_bytes, dictionary),
-                p.known_const_str,
-                p.known_const_bits,
-            ));
-        }
         if !active.is_empty() {
-            // Sort descending by work bytes and snake-stripe into contiguous
-            // buckets so Rayon's binary split balances heavy string columns
-            // evenly across workers instead of packing them into the left half.
-            active.sort_unstable_by_key(|(_, space, _, _)| std::cmp::Reverse(space.work_bytes()));
+            let counts: Vec<u32> = if need_utf8_count {
+                let mut c = vec![0u32; decoded_rows];
+                for &(s, n) in &self.runs {
+                    c[s as usize] += n;
+                }
+                c
+            } else {
+                Vec::new()
+            };
+            // Sort descending by estimated work bytes and snake-stripe into
+            // contiguous buckets so Rayon's binary split balances heavy string
+            // columns evenly across workers instead of packing them left.
+            active.sort_unstable_by_key(|item| std::cmp::Reverse(item.est_work_bytes));
             let buckets = crate::install_batch_work(rayon::current_num_threads)
                 .clamp(1, 16)
                 .min(active.len());
@@ -1830,11 +1811,33 @@ impl Runs {
             let filled: Vec<(usize, ArrayRef)> = crate::install_batch_work(|| {
                 active
                     .into_par_iter()
-                    .map(|(ci, space, known_const_str, known_const_bits)| {
-                        let rest = rest_columns.map(|rc| &rc[ci]);
+                    .map(|item| {
+                        let col = &columns[item.ci];
+                        let rest = rest_columns.map(|rc| &rc[item.ci]);
+                        let utf8_bytes = match item.known_utf8_bytes {
+                            Some(bytes) => bytes,
+                            None => {
+                                let mut bytes =
+                                    utf8_count_bytes(col.as_string::<i32>(), &counts[..first_len]);
+                                if let Some(r) = rest {
+                                    bytes += utf8_count_bytes(
+                                        r.as_string::<i32>(),
+                                        &counts[first_len..],
+                                    );
+                                }
+                                bytes
+                            }
+                        };
+                        let space = self.space(col, item.has_nulls, utf8_bytes, dictionary);
                         (
-                            ci,
-                            self.fill(&columns[ci], rest, space, known_const_str, known_const_bits),
+                            item.ci,
+                            self.fill(
+                                col,
+                                rest,
+                                space,
+                                item.known_const_str,
+                                item.known_const_bits,
+                            ),
                         )
                     })
                     .collect()
@@ -2328,6 +2331,35 @@ impl Runs {
             )
         }
     }
+}
+
+#[inline]
+fn utf8_slice_bytes(col: &arrow_array::StringArray) -> u64 {
+    let offs = col.value_offsets();
+    let len = col.len();
+    debug_assert!(offs.len() > len);
+    if len == 0 {
+        0
+    } else {
+        u64::from((offs[len] - offs[0]) as u32)
+    }
+}
+
+#[inline]
+fn estimate_utf8_work_bytes(
+    first: &arrow_array::StringArray,
+    rest: Option<&arrow_array::StringArray>,
+    rows: usize,
+    decoded_rows: usize,
+) -> usize {
+    let src_bytes = utf8_slice_bytes(first) + rest.map_or(0, utf8_slice_bytes);
+    let est_bytes = if decoded_rows > 0 {
+        ((u128::from(src_bytes) * rows as u128) / decoded_rows as u128).min(usize::MAX as u128)
+            as usize
+    } else {
+        0
+    };
+    est_bytes.saturating_add(rows.saturating_add(1).saturating_mul(4))
 }
 
 fn utf8_count_bytes(column: &arrow_array::StringArray, counts: &[u32]) -> u64 {
@@ -2912,17 +2944,6 @@ impl NullTemplates {
 struct Space {
     values: Values,
     nulls: Option<Vec<u8>>,
-}
-
-impl Space {
-    fn work_bytes(&self) -> usize {
-        match &self.values {
-            Values::Str(bytes, ends) => bytes.capacity() + ends.capacity() * 4,
-            Values::Dict(keys) => keys.capacity() * 4,
-            Values::Int(v) => v.capacity() * 8,
-            Values::Float(v) => v.capacity() * 8,
-        }
-    }
 }
 
 enum Values {
@@ -6542,5 +6563,74 @@ mod tests {
             ]
         );
         assert!(c2.values().iter().all(|v| v.to_bits() == nan1.to_bits()));
+    }
+
+    #[test]
+    fn estimate_utf8_work_bytes_and_gather_pair_handle_sliced_inputs() {
+        let base_first = arrow_array::StringArray::from(vec![
+            Some("ignored-prefix"),
+            Some("alpha"),
+            None,
+            Some("beta-long"),
+            Some("ignored-suffix"),
+        ]);
+        let base_rest = arrow_array::StringArray::from(vec![
+            Some("skip-me"),
+            Some("gamma"),
+            Some("d"),
+            Some("skip-tail"),
+        ]);
+        let sliced_first = base_first.slice(1, 3);
+        let sliced_rest = base_rest.slice(1, 2);
+        assert_eq!(utf8_slice_bytes(&sliced_first), 14);
+        assert_eq!(utf8_slice_bytes(&sliced_rest), 6);
+        assert_eq!(
+            estimate_utf8_work_bytes(&sliced_first, Some(&sliced_rest), 10, 5),
+            40 + 11 * 4
+        );
+        let empty = arrow_array::StringArray::from(Vec::<Option<&str>>::new());
+        assert_eq!(utf8_slice_bytes(&empty), 0);
+        assert_eq!(estimate_utf8_work_bytes(&empty, None, 0, 0), 4);
+
+        let first_cols: Vec<ArrayRef> = vec![Arc::new(sliced_first.clone())];
+        let rest_cols: Vec<ArrayRef> = vec![Arc::new(sliced_rest.clone())];
+        let joined: Vec<ArrayRef> = vec![concat(&[&sliced_first, &sliced_rest]).expect("concat")];
+        let runner = Runs {
+            runs: vec![(0, 2), (1, 1), (3, 3), (2, 2), (4, 2)],
+            rows: 10,
+            distinct: 5,
+        };
+        for dictionary in [false, true] {
+            let got = runner.gather_pair(&first_cols, Some(&rest_cols), dictionary);
+            let want = runner.gather(&joined, dictionary);
+            got[0].to_data().validate_full().expect("valid array");
+            assert_eq!(got[0].as_ref(), want[0].as_ref(), "dict={dictionary}");
+        }
+
+        if loaded() {
+            let db = Db::try_embedded().expect("embedded db");
+            let metas = resolve_columns(db, &[ColumnSpec::Id(MAKE)]).expect("make");
+            let (empty_my, empty_cols) =
+                decode_arrays(&[], None, &metas, NOW, false).expect("empty decode_arrays");
+            assert!(empty_my.is_empty());
+            assert_eq!(empty_cols.len(), 1);
+            assert_eq!(empty_cols[0].len(), 0);
+
+            let (vins, years, distinct) = mixed_input();
+            let vins: Vec<&str> = vins.iter().map(String::as_str).collect();
+            for range in [0..4_096, distinct] {
+                for dictionary in [false, true] {
+                    let slice_vins = &vins[range.clone()];
+                    let slice_years = &years[range.clone()];
+                    let got = decode_arrays(slice_vins, Some(slice_years), &metas, NOW, dictionary)
+                        .expect("decode_arrays");
+                    let (want, _) =
+                        decode_rows(slice_vins, Some(slice_years), &metas, NOW, dictionary)
+                            .expect("decode_rows");
+                    assert_eq!(got.0, want.0, "model year mismatch for range {range:?}");
+                    assert_eq!(got.1, want.1, "column mismatch for range {range:?}");
+                }
+            }
+        }
     }
 }
