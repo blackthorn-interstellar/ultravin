@@ -1953,6 +1953,122 @@ fn finish_plain_page(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finish_dict_page(
+    dict_buf: Vec<u8>,
+    num_dict_entries: usize,
+    def_encoder: DefLevelRle,
+    total_non_null: usize,
+    indices: &[u16],
+    total_rows: usize,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> WriteResult<EncodedChunk> {
+    let mut page_buf = def_encoder.finish();
+
+    let bit_width = if num_dict_entries <= 1 {
+        0u8
+    } else {
+        (usize::BITS - (num_dict_entries - 1).leading_zeros()) as u8
+    };
+    page_buf.push(bit_width);
+    if num_dict_entries == 1 {
+        push_rle_run(&mut page_buf, 0, 0, total_non_null);
+    } else if num_dict_entries > 1 {
+        encode_rle_indices(&mut page_buf, bit_width, indices);
+    }
+
+    let compression = props.compression(descr.path());
+    let mut snappy = None;
+    let (dict_bytes, dict_uncompressed_size) =
+        compress_page_buf(dict_buf, compression, &mut snappy)?;
+    let (data_bytes, data_uncompressed_size) =
+        compress_page_buf(page_buf, compression, &mut snappy)?;
+
+    let mut tracked = TrackedWrite::new(Vec::with_capacity(
+        dict_bytes
+            .len()
+            .saturating_add(data_bytes.len())
+            .saturating_add(128),
+    ));
+    let (dict_spec, data_spec) = {
+        let mut page_writer = SerializedPageWriter::new(&mut tracked);
+        let dict_page = CompressedPage::new(
+            Page::DictionaryPage {
+                buf: dict_bytes.into(),
+                num_values: num_dict_entries as u32,
+                encoding: Encoding::PLAIN,
+                is_sorted: false,
+            },
+            dict_uncompressed_size,
+        );
+        let dict_spec = page_writer.write_page(dict_page)?;
+        let data_page = CompressedPage::new(
+            Page::DataPage {
+                buf: data_bytes.into(),
+                num_values: total_rows as u32,
+                encoding: Encoding::RLE_DICTIONARY,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+            data_uncompressed_size,
+        );
+        let data_spec = page_writer.write_page(data_page)?;
+        page_writer.close()?;
+        (dict_spec, data_spec)
+    };
+    let bytes = tracked.into_inner()?;
+
+    let total_compressed_size = (dict_spec.compressed_size + data_spec.compressed_size) as i64;
+    let total_uncompressed_size =
+        (dict_spec.uncompressed_size + data_spec.uncompressed_size) as i64;
+    let bytes_written = dict_spec.bytes_written + data_spec.bytes_written;
+    let encodings = [Encoding::RLE_DICTIONARY, Encoding::PLAIN, Encoding::RLE];
+    let metadata = ColumnChunkMetaData::builder(descr.clone())
+        .set_compression(compression)
+        .set_encodings_mask(EncodingMask::new_from_encodings(encodings.iter()))
+        .set_page_encoding_stats(vec![
+            PageEncodingStats {
+                page_type: PageType::DICTIONARY_PAGE,
+                encoding: Encoding::PLAIN,
+                count: 1,
+            },
+            PageEncodingStats {
+                page_type: PageType::DATA_PAGE,
+                encoding: Encoding::RLE_DICTIONARY,
+                count: 1,
+            },
+        ])
+        .set_total_compressed_size(total_compressed_size)
+        .set_total_uncompressed_size(total_uncompressed_size)
+        .set_num_values(total_rows as i64)
+        .set_dictionary_page_offset(Some(dict_spec.offset as i64))
+        .set_data_page_offset(data_spec.offset as i64)
+        .build()?;
+
+    let offset_index = (!props.offset_index_disabled()).then(|| OffsetIndexMetaData {
+        page_locations: vec![PageLocation {
+            offset: data_spec.offset as i64,
+            compressed_page_size: data_spec.compressed_size as i32,
+            first_row_index: 0,
+        }],
+        unencoded_byte_array_data_bytes: None,
+    });
+
+    Ok(EncodedChunk::Raw {
+        bytes,
+        close: ColumnCloseResult {
+            bytes_written,
+            rows_written: total_rows as u64,
+            metadata,
+            bloom_filter: None,
+            column_index: None,
+            offset_index,
+        },
+    })
+}
+
 fn def_level_page_buf(col: &dyn Array, max_def_level: i16, plain_len: usize) -> Vec<u8> {
     if max_def_level == 0 {
         return Vec::with_capacity(plain_len);
@@ -2407,110 +2523,362 @@ fn encode_utf8_dict_direct(
         }
     }
 
-    let mut page_buf = def_encoder.finish();
-
     let num_dict_entries = dict.entries.len();
-    let bit_width = if num_dict_entries <= 1 {
-        0u8
-    } else {
-        (usize::BITS - (num_dict_entries - 1).leading_zeros()) as u8
+    finish_dict_page(
+        dict.dict_buf,
+        num_dict_entries,
+        def_encoder,
+        dict.total_non_null,
+        &dict.indices,
+        total_rows,
+        descr,
+        props,
+    )
+    .map(Some)
+}
+
+fn can_encode_prim_dict_direct(
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> bool {
+    let type_ok = match field.data_type() {
+        DataType::Int32 => {
+            descr.physical_type() == ParquetType::INT32
+                && (descr.logical_type_ref().is_none()
+                    || matches!(
+                        descr.logical_type_ref(),
+                        Some(LogicalType::Integer(int)) if int.bit_width == 32 && int.is_signed
+                    ))
+                && matches!(
+                    descr.converted_type(),
+                    ConvertedType::NONE | ConvertedType::INT_32
+                )
+        }
+        DataType::Int64 => {
+            descr.physical_type() == ParquetType::INT64
+                && (descr.logical_type_ref().is_none()
+                    || matches!(
+                        descr.logical_type_ref(),
+                        Some(LogicalType::Integer(int)) if int.bit_width == 64 && int.is_signed
+                    ))
+                && matches!(
+                    descr.converted_type(),
+                    ConvertedType::NONE | ConvertedType::INT_64
+                )
+        }
+        DataType::Float64 => {
+            descr.physical_type() == ParquetType::DOUBLE
+                && descr.logical_type_ref().is_none()
+                && descr.converted_type() == ConvertedType::NONE
+        }
+        _ => false,
     };
-    page_buf.push(bit_width);
-    if num_dict_entries == 1 {
-        push_rle_run(&mut page_buf, 0, 0, dict.total_non_null);
-    } else if num_dict_entries > 1 {
-        encode_rle_indices(&mut page_buf, bit_width, &dict.indices);
+    type_ok
+        && field.is_nullable()
+        && descr.max_rep_level() == 0
+        && descr.max_def_level() == 1
+        && props.writer_version() == WriterVersion::PARQUET_1_0
+        && props.dictionary_enabled(descr.path())
+        && props.dictionary_page_encoding() == Encoding::PLAIN
+        && props.dictionary_data_page_encoding() == Encoding::RLE_DICTIONARY
+        && props.statistics_enabled(descr.path()) == EnabledStatistics::None
+        && props.bloom_filter_properties(descr.path()).is_none()
+        && matches!(
+            props.compression(descr.path()),
+            Compression::SNAPPY | Compression::UNCOMPRESSED
+        )
+}
+
+#[inline(always)]
+fn fib_hash_u64(key: u64) -> u64 {
+    // Fold high bits down before the single Fibonacci multiply so Float64
+    // values (whose entropy lives in sign/exponent/top mantissa) distribute
+    // across both slot index and 16-bit tag bits alongside Int32/Int64.
+    let h = (key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 32)
+}
+
+/// Compact raw-bit dictionary + open-addressed Fibonacci hash table with a
+/// 1-entry MRU fast path and lazy table/index allocation for fixed-width
+/// primitives (`W = 4` for `Int32`, `W = 8` for `Int64`/`Float64`).
+struct DirectPrimDict<const W: usize> {
+    vals: Vec<u64>,
+    /// Open-addressed table storing `((hash as u32) & 0xFFFF_0000) | (entry_idx + 1)`
+    /// (`0` = empty; valid since `DIRECT_DICT_MAX_ENTRIES == 4096`). Allocated
+    /// lazily when the 2nd distinct value is inserted.
+    slots: Vec<u32>,
+    /// Row indices for non-null values. Allocated lazily when the 2nd distinct
+    /// value is inserted; for 0 or 1 distinct values, `total_non_null` suffices.
+    indices: Vec<u16>,
+    total_non_null: usize,
+    non_null_hint: usize,
+    last_key: u64,
+    last_idx: u16,
+    max_entries: usize,
+}
+
+impl<const W: usize> DirectPrimDict<W> {
+    fn new(non_null_hint: usize, max_dict_bytes: usize) -> Self {
+        Self {
+            vals: Vec::new(),
+            slots: Vec::new(),
+            indices: Vec::new(),
+            total_non_null: 0,
+            non_null_hint,
+            last_key: 0,
+            last_idx: 0,
+            max_entries: DIRECT_DICT_MAX_ENTRIES.min(max_dict_bytes / W),
+        }
     }
 
-    let compression = props.compression(descr.path());
-    let mut snappy = None;
-    let (dict_bytes, dict_uncompressed_size) =
-        compress_page_buf(dict.dict_buf, compression, &mut snappy)?;
-    let (data_bytes, data_uncompressed_size) =
-        compress_page_buf(page_buf, compression, &mut snappy)?;
+    #[inline(always)]
+    fn push(&mut self, key: u64) -> bool {
+        if self.vals.is_empty() {
+            if self.max_entries == 0 {
+                return false;
+            }
+            self.vals.push(key);
+            self.last_key = key;
+            self.last_idx = 0;
+            self.total_non_null += 1;
+            return true;
+        }
+        // 1-entry MRU check: 100% hit rate with 0 hashes on constant columns.
+        if key == self.last_key {
+            if !self.indices.is_empty() {
+                self.indices.push(self.last_idx);
+            }
+            self.total_non_null += 1;
+            return true;
+        }
+        self.push_miss(key)
+    }
 
-    let mut tracked = TrackedWrite::new(Vec::with_capacity(
-        dict_bytes
-            .len()
-            .saturating_add(data_bytes.len())
-            .saturating_add(128),
-    ));
-    let (dict_spec, data_spec) = {
-        let mut page_writer = SerializedPageWriter::new(&mut tracked);
-        let dict_page = CompressedPage::new(
-            Page::DictionaryPage {
-                buf: dict_bytes.into(),
-                num_values: num_dict_entries as u32,
-                encoding: Encoding::PLAIN,
-                is_sorted: false,
-            },
-            dict_uncompressed_size,
-        );
-        let dict_spec = page_writer.write_page(dict_page)?;
-        let data_page = CompressedPage::new(
-            Page::DataPage {
-                buf: data_bytes.into(),
-                num_values: total_rows as u32,
-                encoding: Encoding::RLE_DICTIONARY,
-                def_level_encoding: Encoding::RLE,
-                rep_level_encoding: Encoding::RLE,
-                statistics: None,
-            },
-            data_uncompressed_size,
-        );
-        let data_spec = page_writer.write_page(data_page)?;
-        page_writer.close()?;
-        (dict_spec, data_spec)
+    fn push_miss(&mut self, key: u64) -> bool {
+        if self.slots.is_empty() {
+            self.init_table();
+        }
+        let hash = fib_hash_u64(key);
+        let tag = (hash as u32) & 0xFFFF_0000;
+        let mask = self.slots.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        let idx = loop {
+            let entry = self.slots[slot];
+            if entry == 0 {
+                if self.vals.len() >= self.max_entries {
+                    return false;
+                }
+                let new_idx = self.vals.len() as u16;
+                self.vals.push(key);
+                self.slots[slot] = pack_dict_slot(hash, new_idx);
+                if self.vals.len() * 4 > self.slots.len() * 3 {
+                    self.grow_table();
+                }
+                break new_idx;
+            }
+            if (entry & 0xFFFF_0000) == tag {
+                let cand = ((entry & 0xFFFF) - 1) as usize;
+                if self.vals[cand] == key {
+                    break cand as u16;
+                }
+            }
+            slot = (slot + 1) & mask;
+        };
+        self.last_key = key;
+        self.last_idx = idx;
+        if self.indices.is_empty() {
+            self.init_indices();
+        }
+        self.indices.push(idx);
+        self.total_non_null += 1;
+        true
+    }
+
+    #[cold]
+    fn init_table(&mut self) {
+        self.slots.resize(64, 0);
+        let h = fib_hash_u64(self.vals[0]);
+        self.slots[(h as usize) & 63] = pack_dict_slot(h, 0);
+    }
+
+    #[cold]
+    fn init_indices(&mut self) {
+        self.indices = Vec::with_capacity(self.non_null_hint.max(self.total_non_null + 1));
+        self.indices.resize(self.total_non_null, 0);
+    }
+
+    fn grow_table(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let mask = new_cap - 1;
+        let mut new_slots = vec![0u32; new_cap];
+        for (i, &val) in self.vals.iter().enumerate() {
+            let h = fib_hash_u64(val);
+            let mut slot = (h as usize) & mask;
+            while new_slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            new_slots[slot] = pack_dict_slot(h, i as u16);
+        }
+        self.slots = new_slots;
+    }
+
+    fn into_dict_bytes(self) -> Vec<u8> {
+        let mut dict_buf = Vec::with_capacity(self.vals.len() * W);
+        for v in self.vals {
+            dict_buf.extend_from_slice(&v.to_le_bytes()[..W]);
+        }
+        dict_buf
+    }
+}
+
+fn fill_prim_dict<T, const W: usize, F>(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    dict: &mut DirectPrimDict<W>,
+    def_encoder: &mut DefLevelRle,
+    key_of: F,
+) -> bool
+where
+    T: arrow_array::types::ArrowPrimitiveType,
+    T::Native: Copy,
+    F: Fn(T::Native) -> u64,
+{
+    for batch in batches {
+        let arr = batch.column(col_idx).as_primitive::<T>();
+        let len = arr.len();
+        if len == 0 {
+            continue;
+        }
+        let null_count = arr.null_count();
+        if null_count == len {
+            def_encoder.push_run(0, len);
+            continue;
+        }
+        let values = arr.values();
+        if null_count == 0 {
+            def_encoder.push_run(1, len);
+            for &v in values.iter() {
+                if !dict.push(key_of(v)) {
+                    return false;
+                }
+            }
+        } else {
+            let nulls = arr.nulls().expect("null_count > 0");
+            let mut pos = 0usize;
+            for (run_start, run_end) in nulls.valid_slices() {
+                if run_start > pos {
+                    def_encoder.push_run(0, run_start - pos);
+                }
+                def_encoder.push_run(1, run_end - run_start);
+                for &v in &values[run_start..run_end] {
+                    if !dict.push(key_of(v)) {
+                        return false;
+                    }
+                }
+                pos = run_end;
+            }
+            if pos < len {
+                def_encoder.push_run(0, len - pos);
+            }
+        }
+    }
+    true
+}
+
+/// Directly encode a flat nullable `Int32`, `Int64`, or `Float64`
+/// dictionary-enabled column as a single dictionary page (`PLAIN`) plus a
+/// single DataPage v1 (`RLE_DICTIONARY`, `RLE` def levels, no statistics).
+/// Returns `Ok(None)` when the column is empty, ineligible, or exceeds the
+/// dictionary entry/byte caps so the caller falls back to [`ArrowColumnWriter`].
+fn encode_prim_dict_direct(
+    batches: &[RecordBatch],
+    col_idx: usize,
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> WriteResult<Option<EncodedChunk>> {
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    let mut total_rows = 0usize;
+    let mut non_null_total = 0usize;
+    for batch in batches {
+        let col = batch.column(col_idx);
+        total_rows = total_rows.saturating_add(col.len());
+        non_null_total = non_null_total.saturating_add(col.len().saturating_sub(col.null_count()));
+    }
+    if total_rows == 0 || u32::try_from(total_rows).is_err() {
+        return Ok(None);
+    }
+
+    let max_dict_bytes = props
+        .dictionary_page_size_limit()
+        .min(DIRECT_DICT_MAX_BYTES);
+    let mut def_encoder = DefLevelRle::new(64);
+    let (dict_buf, num_dict_entries, total_non_null, indices) = match field.data_type() {
+        DataType::Int32 => {
+            let mut dict = DirectPrimDict::<4>::new(non_null_total, max_dict_bytes);
+            if !fill_prim_dict::<Int32Type, 4, _>(
+                batches,
+                col_idx,
+                &mut dict,
+                &mut def_encoder,
+                |v| v as u32 as u64,
+            ) {
+                return Ok(None);
+            }
+            let n = dict.vals.len();
+            let total_non_null = dict.total_non_null;
+            let indices = std::mem::take(&mut dict.indices);
+            (dict.into_dict_bytes(), n, total_non_null, indices)
+        }
+        DataType::Int64 => {
+            let mut dict = DirectPrimDict::<8>::new(non_null_total, max_dict_bytes);
+            if !fill_prim_dict::<arrow_array::types::Int64Type, 8, _>(
+                batches,
+                col_idx,
+                &mut dict,
+                &mut def_encoder,
+                |v| v as u64,
+            ) {
+                return Ok(None);
+            }
+            let n = dict.vals.len();
+            let total_non_null = dict.total_non_null;
+            let indices = std::mem::take(&mut dict.indices);
+            (dict.into_dict_bytes(), n, total_non_null, indices)
+        }
+        DataType::Float64 => {
+            let mut dict = DirectPrimDict::<8>::new(non_null_total, max_dict_bytes);
+            if !fill_prim_dict::<arrow_array::types::Float64Type, 8, _>(
+                batches,
+                col_idx,
+                &mut dict,
+                &mut def_encoder,
+                f64::to_bits,
+            ) {
+                return Ok(None);
+            }
+            let n = dict.vals.len();
+            let total_non_null = dict.total_non_null;
+            let indices = std::mem::take(&mut dict.indices);
+            (dict.into_dict_bytes(), n, total_non_null, indices)
+        }
+        _ => return Ok(None),
     };
-    let bytes = tracked.into_inner()?;
 
-    let total_compressed_size = (dict_spec.compressed_size + data_spec.compressed_size) as i64;
-    let total_uncompressed_size =
-        (dict_spec.uncompressed_size + data_spec.uncompressed_size) as i64;
-    let bytes_written = dict_spec.bytes_written + data_spec.bytes_written;
-    let encodings = [Encoding::RLE_DICTIONARY, Encoding::PLAIN, Encoding::RLE];
-    let metadata = ColumnChunkMetaData::builder(descr.clone())
-        .set_compression(compression)
-        .set_encodings_mask(EncodingMask::new_from_encodings(encodings.iter()))
-        .set_page_encoding_stats(vec![
-            PageEncodingStats {
-                page_type: PageType::DICTIONARY_PAGE,
-                encoding: Encoding::PLAIN,
-                count: 1,
-            },
-            PageEncodingStats {
-                page_type: PageType::DATA_PAGE,
-                encoding: Encoding::RLE_DICTIONARY,
-                count: 1,
-            },
-        ])
-        .set_total_compressed_size(total_compressed_size)
-        .set_total_uncompressed_size(total_uncompressed_size)
-        .set_num_values(total_rows as i64)
-        .set_dictionary_page_offset(Some(dict_spec.offset as i64))
-        .set_data_page_offset(data_spec.offset as i64)
-        .build()?;
-
-    let offset_index = (!props.offset_index_disabled()).then(|| OffsetIndexMetaData {
-        page_locations: vec![PageLocation {
-            offset: data_spec.offset as i64,
-            compressed_page_size: data_spec.compressed_size as i32,
-            first_row_index: 0,
-        }],
-        unencoded_byte_array_data_bytes: None,
-    });
-
-    Ok(Some(EncodedChunk::Raw {
-        bytes,
-        close: ColumnCloseResult {
-            bytes_written,
-            rows_written: total_rows as u64,
-            metadata,
-            bloom_filter: None,
-            column_index: None,
-            offset_index,
-        },
-    }))
+    finish_dict_page(
+        dict_buf,
+        num_dict_entries,
+        def_encoder,
+        total_non_null,
+        &indices,
+        total_rows,
+        descr,
+        props,
+    )
+    .map(Some)
 }
 
 /// Encode column `i` of every batch with `writers[i]` on `encoders`, using
@@ -2552,13 +2920,18 @@ fn encode_columns(
         active.into_iter().map(|(_, i, w)| (i, w)).collect();
     let encode = |(i, mut writer): (usize, ArrowColumnWriter)| {
         let descr = parquet_schema.column(i);
-        if can_encode_utf8_dict_direct(schema.field(i), &descr, props) {
+        let field = schema.field(i);
+        if can_encode_utf8_dict_direct(field, &descr, props) {
             if let Some(chunk) = encode_utf8_dict_direct(batches, i, &descr, props)? {
+                return Ok((i, chunk));
+            }
+        } else if can_encode_prim_dict_direct(field, &descr, props) {
+            if let Some(chunk) = encode_prim_dict_direct(batches, i, field, &descr, props)? {
                 return Ok((i, chunk));
             }
         }
         for batch in batches {
-            for leaf in compute_leaves(schema.field(i), batch.column(i))? {
+            for leaf in compute_leaves(field, batch.column(i))? {
                 writer.write(&leaf)?;
             }
         }
@@ -6226,6 +6599,535 @@ mod tests {
             }
             flush(&mut expected, &mut bp_bytes, &mut bp_groups);
             assert_eq!(got, expected, "encode_rle_indices mismatch for bw={bw}");
+        }
+    }
+
+    #[test]
+    fn encode_prim_dict_direct_matches_arrow_writer_and_metadata() {
+        use arrow_array::types::Float64Type;
+        use arrow_array::{Float64Array, Int64Array};
+        use parquet::file::writer::SerializedFileWriter;
+
+        let make_props = |compression: Compression| {
+            WriterProperties::builder()
+                .set_compression(compression)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .build()
+        };
+
+        let assert_batch_bits_eq = |got: &RecordBatch, want: &RecordBatch| {
+            assert_eq!(got.schema(), want.schema());
+            assert_eq!(got.num_rows(), want.num_rows());
+            for col_idx in 0..got.num_columns() {
+                let g = got.column(col_idx);
+                let w = want.column(col_idx);
+                if g.data_type() == &DataType::Float64 {
+                    let gf = g.as_primitive::<Float64Type>();
+                    let wf = w.as_primitive::<Float64Type>();
+                    assert_eq!(gf.null_count(), wf.null_count());
+                    for r in 0..gf.len() {
+                        assert_eq!(gf.is_null(r), wf.is_null(r), "col {col_idx} row {r}");
+                        if !gf.is_null(r) {
+                            assert_eq!(
+                                gf.value(r).to_bits(),
+                                wf.value(r).to_bits(),
+                                "f64 bits mismatch col {col_idx} row {r}: {:016x} vs {:016x}",
+                                gf.value(r).to_bits(),
+                                wf.value(r).to_bits()
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(g.as_ref(), w.as_ref(), "col {col_idx} mismatch");
+                }
+            }
+        };
+
+        let write_direct_vs_arrow = |batches: &[RecordBatch],
+                                     compression: Compression|
+         -> Vec<bool> {
+            let schema = batches[0].schema();
+            let props = make_props(compression);
+            let dir = Scratch::new();
+
+            let ref_path = dir.join("ref_prim.parquet");
+            {
+                let mut w = ArrowWriter::try_new(
+                    File::create(&ref_path).unwrap(),
+                    schema.clone(),
+                    Some(props.clone()),
+                )
+                .unwrap();
+                for b in batches {
+                    w.write(b).unwrap();
+                }
+                w.close().unwrap();
+            }
+
+            let direct_path = dir.join("direct_prim.parquet");
+            let mut used_direct = Vec::new();
+            {
+                let arrow = ArrowWriter::try_new(
+                    File::create(&direct_path).unwrap(),
+                    schema.clone(),
+                    Some(props.clone()),
+                )
+                .unwrap();
+                let (mut file, factory): (SerializedFileWriter<File>, _) =
+                    arrow.into_serialized_writer().unwrap();
+                let writers = factory.create_column_writers(0).unwrap();
+                let descrs: Vec<_> = (0..writers.len())
+                    .map(|i| file.schema_descr().column(i))
+                    .collect();
+                let mut group = file.next_row_group().unwrap();
+                for (i, mut writer) in writers.into_iter().enumerate() {
+                    let descr = &descrs[i];
+                    let field = schema.field(i);
+                    assert!(can_encode_prim_dict_direct(field, descr, &props));
+                    let chunk =
+                        match encode_prim_dict_direct(batches, i, field, descr, &props).unwrap() {
+                            Some(raw) => {
+                                used_direct.push(true);
+                                raw
+                            }
+                            None => {
+                                used_direct.push(false);
+                                for b in batches {
+                                    for leaf in compute_leaves(field, b.column(i)).unwrap() {
+                                        writer.write(&leaf).unwrap();
+                                    }
+                                }
+                                EncodedChunk::Arrow(writer.close().unwrap())
+                            }
+                        };
+                    chunk.append_to_row_group(&mut group).unwrap();
+                }
+                group.close().unwrap();
+                file.close().unwrap();
+            }
+
+            let reader_opts = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+            let ref_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                File::open(&ref_path).unwrap(),
+                reader_opts.clone(),
+            )
+            .unwrap();
+            let direct_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                File::open(&direct_path).unwrap(),
+                reader_opts,
+            )
+            .unwrap();
+            assert_eq!(ref_builder.schema(), direct_builder.schema());
+            assert_eq!(
+                ref_builder.metadata().num_row_groups(),
+                direct_builder.metadata().num_row_groups()
+            );
+
+            let ref_rg = ref_builder.metadata().row_group(0);
+            let direct_rg = direct_builder.metadata().row_group(0);
+            assert_eq!(ref_rg.num_rows(), direct_rg.num_rows());
+            for (i, &was_direct) in used_direct.iter().enumerate() {
+                let dm = direct_rg.column(i);
+                assert_eq!(dm.num_values(), ref_rg.column(i).num_values());
+                assert!(dm.statistics().is_none());
+                if was_direct {
+                    assert_eq!(dm.compression(), compression);
+                    assert!(dm.dictionary_page_offset().is_some());
+                    assert!(dm.data_page_offset() > dm.dictionary_page_offset().unwrap());
+                    let encs: Vec<Encoding> = dm.encodings().collect();
+                    assert!(encs.contains(&Encoding::RLE_DICTIONARY), "{encs:?}");
+                    assert!(encs.contains(&Encoding::PLAIN), "{encs:?}");
+                    assert!(encs.contains(&Encoding::RLE), "{encs:?}");
+                    let oi = direct_builder
+                        .metadata()
+                        .offset_index()
+                        .expect("offset index");
+                    assert_eq!(oi[0][i].page_locations.len(), 1);
+                    let loc = &oi[0][i].page_locations[0];
+                    assert_eq!(loc.offset, dm.data_page_offset());
+                    assert_eq!(loc.first_row_index, 0);
+                    assert!(loc.compressed_page_size > 0);
+                }
+            }
+
+            let got = read_all(&direct_path);
+            let want = read_all(&ref_path);
+            assert_batch_bits_eq(&got, &want);
+            used_direct
+        };
+
+        let nan_a = f64::from_bits(0x7FF8_0000_0000_0001);
+        let nan_b = f64::from_bits(0x7FF8_0000_0000_1234);
+        let neg_nan = f64::from_bits(0xFFF8_0000_0000_0001);
+
+        for compression in [Compression::SNAPPY, Compression::UNCOMPRESSED] {
+            let n = 250usize;
+            let cols: Vec<(Field, ArrayRef)> = vec![
+                // Int32: all-null, constant, const+nulls, 2, 16, 200 distinct.
+                (
+                    Field::new("i32_all_null", DataType::Int32, true),
+                    Arc::new(Int32Array::from(vec![None::<i32>; n])),
+                ),
+                (
+                    Field::new("i32_const", DataType::Int32, true),
+                    Arc::new(Int32Array::from(vec![Some(2024); n])),
+                ),
+                (
+                    Field::new("i32_const_nulls", DataType::Int32, true),
+                    Arc::new(Int32Array::from(
+                        (0..n)
+                            .map(|i| (i % 4 != 0).then_some(-2025))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("i32_two", DataType::Int32, true),
+                    Arc::new(Int32Array::from(
+                        (0..n)
+                            .map(|i| Some(if i % 3 == 0 { i32::MIN } else { i32::MAX }))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("i32_16", DataType::Int32, true),
+                    Arc::new(Int32Array::from(
+                        (0..n)
+                            .map(|i| Some((i % 16) as i32 - 8))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("i32_200", DataType::Int32, true),
+                    Arc::new(Int32Array::from(
+                        (0..n)
+                            .map(|i| (i % 11 != 0).then_some((i % 200) as i32 - 100))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                // Int64: all-null, constant, const+nulls, 2, 16, 200 distinct.
+                (
+                    Field::new("i64_all_null", DataType::Int64, true),
+                    Arc::new(Int64Array::from(vec![None::<i64>; n])),
+                ),
+                (
+                    Field::new("i64_const", DataType::Int64, true),
+                    Arc::new(Int64Array::from(vec![Some(42_000_000_000i64); n])),
+                ),
+                (
+                    Field::new("i64_const_nulls", DataType::Int64, true),
+                    Arc::new(Int64Array::from(
+                        (0..n)
+                            .map(|i| (i % 5 != 0).then_some(-9_000_000_000i64))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("i64_two", DataType::Int64, true),
+                    Arc::new(Int64Array::from(
+                        (0..n)
+                            .map(|i| Some(if i % 2 == 0 { i64::MIN } else { i64::MAX }))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("i64_16", DataType::Int64, true),
+                    Arc::new(Int64Array::from(
+                        (0..n)
+                            .map(|i| Some(((i % 16) as i64) * 1_000_000_000 - 1))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("i64_200", DataType::Int64, true),
+                    Arc::new(Int64Array::from(
+                        (0..n)
+                            .map(|i| (i % 13 != 0).then_some(((i % 200) as i64) << 33 | i as i64))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                // Float64: all-null, constant, const+nulls, 2, 16, 200 distinct, -0.0/+0.0/NaNs.
+                (
+                    Field::new("f64_all_null", DataType::Float64, true),
+                    Arc::new(Float64Array::from(vec![None::<f64>; n])),
+                ),
+                (
+                    Field::new("f64_const", DataType::Float64, true),
+                    Arc::new(Float64Array::from(vec![Some(3.5); n])),
+                ),
+                (
+                    Field::new("f64_const_nulls", DataType::Float64, true),
+                    Arc::new(Float64Array::from(
+                        (0..n)
+                            .map(|i| (i % 3 != 0).then_some(-0.0))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("f64_two", DataType::Float64, true),
+                    Arc::new(Float64Array::from(
+                        (0..n)
+                            .map(|i| Some(if i % 2 == 0 { 0.0 } else { -0.0 }))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("f64_16", DataType::Float64, true),
+                    Arc::new(Float64Array::from(
+                        (0..n)
+                            .map(|i| Some((1u64 << (i % 16)) as f64))
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("f64_200", DataType::Float64, true),
+                    Arc::new(Float64Array::from(
+                        (0..n)
+                            .map(|i| {
+                                if i % 11 == 0 {
+                                    None
+                                } else {
+                                    Some((i % 200) as f64 * 0.25)
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    Field::new("f64_special", DataType::Float64, true),
+                    Arc::new(Float64Array::from(
+                        (0..n)
+                            .map(|i| match i % 7 {
+                                0 => None,
+                                1 => Some(0.0),
+                                2 => Some(-0.0),
+                                3 => Some(nan_a),
+                                4 => Some(nan_b),
+                                5 => Some(neg_nan),
+                                _ => Some(f64::NEG_INFINITY),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                ),
+            ];
+            let schema = Arc::new(Schema::new(
+                cols.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(),
+            ));
+            let batch =
+                RecordBatch::try_new(schema, cols.into_iter().map(|(_, a)| a).collect()).unwrap();
+            let used = write_direct_vs_arrow(&[batch], compression);
+            assert!(used.iter().all(|&u| u), "expected all direct: {used:?}");
+
+            // Multi-batch sliced arrays with non-zero offsets.
+            let b_schema = Arc::new(Schema::new(vec![
+                Field::new("s_i32", DataType::Int32, true),
+                Field::new("s_i64", DataType::Int64, true),
+                Field::new("s_f64", DataType::Float64, true),
+            ]));
+            let i32_1 =
+                Int32Array::from(vec![Some(99), Some(1), None, Some(1), Some(-2), Some(88)]);
+            let i32_2 = Int32Array::from(vec![Some(77), None, None, Some(3), Some(1), Some(-2)]);
+            let i64_1 = Int64Array::from(vec![
+                Some(99),
+                Some(10),
+                None,
+                Some(10),
+                Some(-20),
+                Some(88),
+            ]);
+            let i64_2 = Int64Array::from(vec![
+                Some(77),
+                None,
+                None,
+                Some(i64::MAX),
+                Some(10),
+                Some(i64::MIN),
+            ]);
+            let f64_1 = Float64Array::from(vec![
+                Some(9.0),
+                Some(0.0),
+                None,
+                Some(-0.0),
+                Some(nan_a),
+                Some(8.0),
+            ]);
+            let f64_2 = Float64Array::from(vec![
+                Some(7.0),
+                None,
+                None,
+                Some(nan_b),
+                Some(0.0),
+                Some(neg_nan),
+            ]);
+            let b1 = RecordBatch::try_new(
+                b_schema.clone(),
+                vec![
+                    Arc::new(i32_1.slice(1, 4)) as ArrayRef,
+                    Arc::new(i64_1.slice(1, 4)) as ArrayRef,
+                    Arc::new(f64_1.slice(1, 4)) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let b2 = RecordBatch::try_new(
+                b_schema,
+                vec![
+                    Arc::new(i32_2.slice(2, 4)) as ArrayRef,
+                    Arc::new(i64_2.slice(2, 4)) as ArrayRef,
+                    Arc::new(f64_2.slice(2, 4)) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let used = write_direct_vs_arrow(&[b1, b2], compression);
+            assert!(used.iter().all(|&u| u), "expected all direct: {used:?}");
+
+            // > 4096 distinct values must cleanly fall back to ArrowColumnWriter.
+            let high_schema = Arc::new(Schema::new(vec![
+                Field::new("h_i32", DataType::Int32, true),
+                Field::new("h_i64", DataType::Int64, true),
+                Field::new("h_f64", DataType::Float64, true),
+            ]));
+            let high_batch = RecordBatch::try_new(
+                high_schema,
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..4100i32)) as ArrayRef,
+                    Arc::new(Int64Array::from_iter_values(0..4100i64)) as ArrayRef,
+                    Arc::new(Float64Array::from_iter_values((0..4100).map(|i| i as f64)))
+                        as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let used = write_direct_vs_arrow(&[high_batch], compression);
+            assert_eq!(used, vec![false, false, false]);
+        }
+
+        // Empty batch returns None; tiny dictionary_page_size_limit falls back cleanly.
+        let dir = Scratch::new();
+        let tiny_props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_dictionary_page_size_limit(16)
+            .build();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("big_i32", DataType::Int32, true),
+            Field::new("big_i64", DataType::Int64, true),
+            Field::new("big_f64", DataType::Float64, true),
+        ]));
+        let arrow = ArrowWriter::try_new(
+            File::create(dir.join("tmp_prim.parquet")).unwrap(),
+            schema.clone(),
+            Some(tiny_props.clone()),
+        )
+        .unwrap();
+        let (file, _) = arrow.into_serialized_writer().unwrap();
+        let empty = RecordBatch::new_empty(schema.clone());
+        let big = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..5)) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values(0..5)) as ArrayRef,
+                Arc::new(Float64Array::from_iter_values((0..5).map(|i| i as f64))) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        for i in 0..3 {
+            let descr = file.schema_descr().column(i);
+            let field = schema.field(i);
+            assert!(encode_prim_dict_direct(
+                std::slice::from_ref(&empty),
+                i,
+                field,
+                &descr,
+                &tiny_props
+            )
+            .unwrap()
+            .is_none());
+            assert!(encode_prim_dict_direct(
+                &[if i == 0 { big.clone() } else { big.slice(0, 3) }],
+                i,
+                field,
+                &descr,
+                &tiny_props
+            )
+            .unwrap()
+            .is_none());
+        }
+
+        // Ineligible columns.
+        let check_ineligible = |field: Field, props: WriterProperties| {
+            let s = Arc::new(Schema::new(vec![field.clone()]));
+            let a = ArrowWriter::try_new(
+                File::create(dir.join("inelig_prim.parquet")).unwrap(),
+                s,
+                Some(props.clone()),
+            )
+            .unwrap();
+            let (f, _) = a.into_serialized_writer().unwrap();
+            let descr = f.schema_descr().column(0);
+            assert!(!can_encode_prim_dict_direct(&field, &descr, &props));
+        };
+        let base = make_props(Compression::SNAPPY);
+        check_ineligible(Field::new("nn", DataType::Int32, false), base.clone());
+        check_ineligible(Field::new("u64", DataType::UInt64, true), base.clone());
+        check_ineligible(Field::new("f32", DataType::Float32, true), base.clone());
+        check_ineligible(Field::new("s", DataType::Utf8, true), base);
+        check_ineligible(
+            Field::new("nodict", DataType::Int64, true),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_column_dictionary_enabled(ColumnPath::from("nodict"), false)
+                .build(),
+        );
+        check_ineligible(
+            Field::new("lz4", DataType::Float64, true),
+            make_props(Compression::LZ4_RAW),
+        );
+        check_ineligible(
+            Field::new("v2", DataType::Int32, true),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_writer_version(WriterVersion::PARQUET_2_0)
+                .build(),
+        );
+        check_ineligible(
+            Field::new("stats", DataType::Int64, true),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::Chunk)
+                .build(),
+        );
+        check_ineligible(
+            Field::new("bf", DataType::Float64, true),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_column_bloom_filter_enabled(ColumnPath::from("bf"), true)
+                .build(),
+        );
+
+        // Verify lazy table/index allocation and slot tag invariants across table growth.
+        let mut dict = DirectPrimDict::<8>::new(2048, DIRECT_DICT_MAX_BYTES);
+        assert!(dict.push(1.0_f64.to_bits()));
+        assert!(dict.slots.is_empty());
+        assert!(dict.indices.is_empty());
+        assert!(dict.push(1.0_f64.to_bits()));
+        assert!(dict.slots.is_empty());
+        assert!(dict.indices.is_empty());
+        assert!(dict.push(2.0_f64.to_bits()));
+        assert_eq!(dict.slots.len(), 64);
+        assert_eq!(dict.indices, vec![0, 0, 1]);
+        for k in 0..300u64 {
+            assert!(dict.push(((1u64 << (k % 52)) as f64).to_bits() ^ k));
+        }
+        assert!(dict.slots.len() > 64);
+        for &slot in &dict.slots {
+            if slot != 0 {
+                let idx = ((slot & 0xFFFF) - 1) as usize;
+                let h = fib_hash_u64(dict.vals[idx]);
+                assert_eq!(slot & 0xFFFF_0000, (h as u32) & 0xFFFF_0000);
+            }
         }
     }
 }
