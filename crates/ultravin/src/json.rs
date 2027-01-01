@@ -2818,6 +2818,12 @@ pub(crate) unsafe fn copy_large_json_bytes(src: *const u8, dst: *mut u8, len: us
     if len >= 128 {
         let d_end128 = dst.add(len - 128);
         while d < d_end128 {
+            #[cfg(target_arch = "aarch64")]
+            std::arch::asm!(
+                "prfm pldl1strm, [{p}]",
+                p = in(reg) s.wrapping_add(256),
+                options(nostack, readonly, preserves_flags),
+            );
             copy_64_bytes(s, d);
             copy_64_bytes(s.add(64), d.add(64));
             s = s.add(128);
