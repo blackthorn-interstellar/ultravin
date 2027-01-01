@@ -2421,7 +2421,14 @@ fn compress_vins_17_snappy(
                     }
                     let matched = 4 + n;
                     let rem_len = 17 - n; // 9..=17
-                    write_snappy_copy(&mut dst, matched, use_offset);
+                    if use_offset == 21 {
+                        debug_assert!((4..=11).contains(&matched));
+                        dst.cast::<u16>()
+                            .write_unaligned(u16::from_le_bytes([0x01 | ((n as u8) << 2), 21]));
+                        dst = dst.add(2);
+                    } else {
+                        write_snappy_copy(&mut dst, matched, use_offset);
+                    }
                     dst.write(((rem_len - 1) as u8) << 2);
                     if n == 8 {
                         dst.add(1).cast::<u64>().write_unaligned(cur_hi.to_le());
@@ -2502,18 +2509,24 @@ fn compress_u64_snappy(raw: &[u8], len: usize, _scratch: &mut SnappyScratch) -> 
             if (diff >> 8) == 0 {
                 dst.write(0); // 1-byte literal tag
                 dst.add(1).write(*cur_ptr);
-                dst = dst.add(2);
-                write_snappy_copy(&mut dst, 7, 8);
+                dst.add(2)
+                    .cast::<u16>()
+                    .write_unaligned(u16::from_le_bytes([0x0d, 0x08]));
+                dst = dst.add(4);
             } else if (diff >> 16) == 0 {
                 dst.write(1u8 << 2); // 2-byte literal tag
                 dst.add(1).cast::<u16>().write_unaligned(cur as u16);
-                dst = dst.add(3);
-                write_snappy_copy(&mut dst, 6, 8);
+                dst.add(3)
+                    .cast::<u16>()
+                    .write_unaligned(u16::from_le_bytes([0x09, 0x08]));
+                dst = dst.add(5);
             } else if (diff >> 24) == 0 {
                 dst.write(2u8 << 2); // 3-byte literal tag
                 std::ptr::copy_nonoverlapping(cur_ptr, dst.add(1), 3);
-                dst = dst.add(4);
-                write_snappy_copy(&mut dst, 5, 8);
+                dst.add(4)
+                    .cast::<u16>()
+                    .write_unaligned(u16::from_le_bytes([0x05, 0x08]));
+                dst = dst.add(6);
             } else {
                 dst.write(7u8 << 2); // 8-byte literal tag
                 dst.add(1).cast::<u64>().write_unaligned(cur);
