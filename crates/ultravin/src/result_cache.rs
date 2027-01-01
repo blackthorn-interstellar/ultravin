@@ -30,11 +30,13 @@
 //! car flag, which differs only for a letter at position 13: a car WMI makes
 //! that letter invalid (code 400), so no such result is ever stored to hit.
 //!
-//! An entry never changes once published. Each slot is an [`ArcSwapOption`]:
-//! a probe borrows the entry through a thread-local debt, so a hit writes no
-//! shared cache line, and a store swaps in a fresh entry; the one it displaces
-//! is freed when its last reader lets go. Two workers missing the same key
-//! both decode and both store, and the last one wins.
+//! An entry never changes once published. Each slot is an [`AtomicPtr`]
+//! managed by a 3-epoch EBR scheme: a probe pins its worker's epoch slot and
+//! reads the pointer with `Acquire`, and a store swaps in a fresh `Arc<Entry>`
+//! and pushes the displaced pointer into the worker's retirement batch (64
+//! entries per reclaim pass) rather than synchronously walking every thread's
+//! debt list. Two workers missing the same key both decode and both store, and
+//! the last one wins.
 //!
 //! A store shares the decoded row's element list with the entry instead of
 //! copying it, and a hit hands the row that list ([`Elements`] is either an
@@ -47,15 +49,12 @@
 //! id hold equal results apart from `vin`. Ids are unique in the process.
 //! Workers take them in blocks from one counter, so they are not dense.
 
-#[cfg(any(feature = "parquet", test))]
+use std::cell::UnsafeCell;
 use std::sync::atomic::{
-    fence,
-    Ordering::{Acquire, Release},
+    fence, AtomicBool, AtomicPtr, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
-
-use arc_swap::{ArcSwapOption, Guard};
+use std::sync::Arc;
 
 use crate::{Db, DecodeResult, DecodedElement, Elements};
 
@@ -154,14 +153,59 @@ pub(crate) struct Entry<'a> {
     result: DecodeResult<'a>,
 }
 
+/// Sentinel stored in [`ReaderSlot::epoch`] when a worker is not reading a slot.
+const INACTIVE: u64 = u64::MAX;
+/// Retired entries buffered per worker before attempting epoch advancement.
+const RETIRE_BATCH: usize = 64;
+
+static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+/// `'static` per-reader state shared via `Arc` between a table's [`EpochNode`]
+/// and the owning [`Worker`] so `Worker::drop` never touches a freed [`Table`].
+#[repr(align(64))]
+struct ReaderSlot {
+    epoch: AtomicU64,
+    in_use: AtomicBool,
+}
+
+impl ReaderSlot {
+    fn new(in_use: bool) -> Self {
+        Self {
+            epoch: AtomicU64::new(INACTIVE),
+            in_use: AtomicBool::new(in_use),
+        }
+    }
+}
+
+/// Append-only node in a table's reader list; freed only in `Table::drop`.
+struct EpochNode<'a> {
+    header: Arc<ReaderSlot>,
+    /// Mutated exclusively by the single worker that holds `header.in_use`, or
+    /// by `Table::drop(&mut self)`.
+    retired: UnsafeCell<Vec<(u64, *mut Entry<'a>)>>,
+    next: AtomicPtr<EpochNode<'a>>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Entry<'_>>();
+};
+
 /// One stream's results, shared by its workers; disabled at capacity 0. It
 /// holds for one database and one clock, so it must not outlive the stream.
 pub(crate) struct Table<'a> {
-    /// A slot's `ArcSwapOption` is made by its first store: dropping one
-    /// waits out `arc-swap`'s readers, a walk of every thread's debt list,
-    /// so a table costs that once per slot ever stored, not once per slot.
-    slots: OnceLock<Box<[OnceLock<ArcSwapOption<Entry<'a>>>]>>,
-    capacity: usize,
+    /// Monotonic id avoiding pointer-reuse ABA in `Worker::sync_table`.
+    table_id: u64,
+    /// Power-of-two direct-mapped slots of `Arc::into_raw(Entry)` pointers;
+    /// `None` when disabled.
+    slots: Option<Box<[AtomicPtr<Entry<'a>>]>>,
+    /// Monotonic global epoch counter, cache-line isolated from slots.
+    global_epoch: AlignedAtomicU64,
+    /// Append-only linked list of reader nodes, freed only in `Table::drop`.
+    readers: AtomicPtr<EpochNode<'a>>,
     /// First worker id to probe this table (`0` before any probe).
     first_worker: AtomicU64,
     /// Set once a second distinct worker touches this table; single-worker
@@ -169,16 +213,28 @@ pub(crate) struct Table<'a> {
     multi_worker: AtomicBool,
 }
 
+// SAFETY: `slots` stores `Arc::into_raw` pointers to immutable `Entry<'a>` values
+// (asserted `Send + Sync` above), reclaimed only after at least two full epochs
+// have passed since unlinking. `EpochNode::retired` is accessed exclusively by
+// the unique worker holding `header.in_use`, or by `Table::drop(&mut self)`.
+unsafe impl Send for Table<'_> {}
+unsafe impl Sync for Table<'_> {}
+
 impl<'a> Table<'a> {
-    /// `entries` rounds up to a power of two; slots allocate on first use.
+    /// `entries` rounds up to a power of two; capacity `0` disables caching.
     pub(crate) fn new(entries: usize) -> Self {
+        let slots = (entries != 0).then(|| {
+            let capacity = entries.next_power_of_two();
+            (0..capacity)
+                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
         Self {
-            slots: OnceLock::new(),
-            capacity: if entries == 0 {
-                0
-            } else {
-                entries.next_power_of_two()
-            },
+            table_id: NEXT_TABLE_ID.fetch_add(1, Relaxed),
+            slots,
+            global_epoch: AlignedAtomicU64(AtomicU64::new(0)),
+            readers: AtomicPtr::new(std::ptr::null_mut()),
             first_worker: AtomicU64::new(0),
             multi_worker: AtomicBool::new(false),
         }
@@ -200,34 +256,200 @@ impl<'a> Table<'a> {
         self.multi_worker.load(Relaxed)
     }
 
-    fn slot(&self, index: usize) -> &OnceLock<ArcSwapOption<Entry<'a>>> {
-        &self
-            .slots
-            .get_or_init(|| (0..self.capacity).map(|_| OnceLock::new()).collect())[index]
+    /// Acquire an idle reader node (recycling across chunks) or append a new one.
+    fn acquire_reader(&self) -> (Arc<ReaderSlot>, *mut EpochNode<'a>) {
+        let mut cur = self.readers.load(Acquire);
+        while !cur.is_null() {
+            // SAFETY: nodes in `self.readers` are never freed until `Table::drop(&mut self)`.
+            let node = unsafe { &*cur };
+            if node
+                .header
+                .in_use
+                .compare_exchange(false, true, Acquire, Relaxed)
+                .is_ok()
+            {
+                debug_assert_eq!(node.header.epoch.load(Relaxed), INACTIVE);
+                return (Arc::clone(&node.header), cur);
+            }
+            cur = node.next.load(Relaxed);
+        }
+        let header = Arc::new(ReaderSlot::new(true));
+        let node = Box::into_raw(Box::new(EpochNode {
+            header: Arc::clone(&header),
+            retired: UnsafeCell::new(Vec::new()),
+            next: AtomicPtr::new(std::ptr::null_mut()),
+        }));
+        let mut head = self.readers.load(Relaxed);
+        loop {
+            // SAFETY: `node` is exclusively owned until the CAS publishes it.
+            unsafe {
+                (*node).next.store(head, Relaxed);
+            }
+            match self
+                .readers
+                .compare_exchange_weak(head, node, Release, Relaxed)
+            {
+                Ok(_) => return (header, node),
+                Err(actual) => head = actual,
+            }
+        }
+    }
+
+    /// Pin `reader` at the current global epoch, looping if the epoch advances
+    /// concurrently so `global_epoch == g` holds at the `SeqCst` fence.
+    #[inline(always)]
+    fn pin(&self, reader: &ReaderSlot) {
+        loop {
+            let g = self.global_epoch.0.load(Relaxed);
+            reader.epoch.store(g, Release);
+            fence(SeqCst);
+            if self.global_epoch.0.load(Relaxed) == g {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn unpin(reader: &ReaderSlot) {
+        reader.epoch.store(INACTIVE, Release);
+    }
+
+    /// Attempt to advance `global_epoch` once; returns `true` if zero active
+    /// readers were observed.
+    fn try_advance_once(&self) -> bool {
+        let g = self.global_epoch.0.load(Relaxed);
+        fence(SeqCst);
+        let mut active = 0usize;
+        let mut cur = self.readers.load(Acquire);
+        while !cur.is_null() {
+            // SAFETY: nodes remain allocated until `Table::drop(&mut self)`.
+            let node = unsafe { &*cur };
+            let epoch = node.header.epoch.load(Acquire);
+            if epoch != INACTIVE {
+                active += 1;
+                if epoch < g {
+                    return false;
+                }
+            }
+            cur = node.next.load(Relaxed);
+        }
+        let _ = self
+            .global_epoch
+            .0
+            .compare_exchange(g, g + 1, Release, Relaxed);
+        active == 0
+    }
+
+    /// Advance epochs (twice when uncontended so batches drain immediately) and
+    /// drop every retired entry older than two epochs.
+    #[cold]
+    #[inline(never)]
+    fn try_reclaim(&self, retired: &mut Vec<(u64, *mut Entry<'a>)>) {
+        if self.try_advance_once() {
+            let _ = self.try_advance_once();
+        }
+        let g_now = self.global_epoch.0.load(Acquire);
+        let mut i = 0;
+        while i < retired.len() {
+            if g_now.saturating_sub(retired[i].0) >= 2 {
+                let (_, ptr) = retired.swap_remove(i);
+                // SAFETY: `ptr` came from `Arc::into_raw` when swapped out of `slots`,
+                // and at least two full epochs have elapsed since it was stamped.
+                unsafe {
+                    drop(Arc::from_raw(ptr));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Retire a non-null pointer just swapped out of `slots`.
+    ///
+    /// # Safety
+    /// `node` must belong to `self` and be exclusively owned by the calling
+    /// worker via `header.in_use`. `old` must be a non-null pointer produced by
+    /// `Arc::into_raw` and no longer reachable in `slots`.
+    #[inline]
+    unsafe fn retire(&self, node: *mut EpochNode<'a>, old: *mut Entry<'a>) {
+        // Stamp after unlinking so no reader observing the new epoch and then
+        // loading `old` can be reclaimed fewer than two full epochs later.
+        fence(SeqCst);
+        let g_r = self.global_epoch.0.load(Relaxed);
+        let retired = unsafe { &mut *(*node).retired.get() };
+        retired.push((g_r, old));
+        if retired.len() >= RETIRE_BATCH {
+            self.try_reclaim(retired);
+        }
     }
 }
 
 impl Drop for Table<'_> {
     fn drop(&mut self) {
         use rayon::prelude::*;
-        let Some(slots) = self.slots.take() else {
-            return;
-        };
-        if slots.len() >= 256
-            && !std::thread::panicking()
-            && crate::batch_pool().current_thread_index().is_none()
-        {
-            let slots = slots.into_vec();
-            crate::install_batch_work(|| {
-                slots.into_par_iter().for_each(drop);
-            });
+        if let Some(slots) = self.slots.take() {
+            let ptrs: Vec<usize> = slots
+                .into_vec()
+                .into_iter()
+                .filter_map(|slot| {
+                    let ptr = slot.into_inner();
+                    (!ptr.is_null()).then_some(ptr as usize)
+                })
+                .collect();
+            if ptrs.len() >= 256
+                && !std::thread::panicking()
+                && crate::batch_pool().current_thread_index().is_none()
+            {
+                crate::install_batch_work(|| {
+                    ptrs.into_par_iter().for_each(|addr| {
+                        // SAFETY: `&mut self` guarantees exclusive access; each
+                        // non-null slot holds one `Arc::into_raw` reference.
+                        unsafe {
+                            drop(Arc::from_raw(addr as *mut Entry<'_>));
+                        }
+                    });
+                });
+            } else {
+                for addr in ptrs {
+                    // SAFETY: same as above.
+                    unsafe {
+                        drop(Arc::from_raw(addr as *mut Entry<'_>));
+                    }
+                }
+            }
         }
+        let mut cur = *self.readers.get_mut();
+        while !cur.is_null() {
+            // SAFETY: `&mut self` guarantees no worker holds a reference to
+            // `self.readers` or any `EpochNode<'_>`. Each node came from `Box::into_raw`.
+            let mut node = unsafe { Box::from_raw(cur) };
+            cur = *node.next.get_mut();
+            for (_, ptr) in node.retired.get_mut().drain(..) {
+                // SAFETY: each retired pointer came from `Arc::into_raw` on eviction.
+                unsafe {
+                    drop(Arc::from_raw(ptr));
+                }
+            }
+        }
+    }
+}
+
+/// Shared hit guard that unpins the worker's reader slot on drop.
+pub(crate) struct EpochHit<'t, 'a> {
+    entry: &'t Entry<'a>,
+    reader: &'t ReaderSlot,
+}
+
+impl Drop for EpochHit<'_, '_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        Table::unpin(self.reader);
     }
 }
 
 /// A probe's answer: either a borrowed shared entry or a worker-private L1 entry.
 pub(crate) enum Hit<'w, 'a> {
-    Shared(Guard<Option<Arc<Entry<'a>>>>),
+    Shared(EpochHit<'w, 'a>),
     Local(&'w Entry<'a>),
 }
 
@@ -235,7 +457,7 @@ impl<'a> Hit<'_, 'a> {
     #[inline]
     fn entry(&self) -> &Entry<'a> {
         match self {
-            Self::Shared(guard) => guard.as_ref().expect("a hit holds an entry"),
+            Self::Shared(guard) => guard.entry,
             Self::Local(entry) => entry,
         }
     }
@@ -581,7 +803,6 @@ const PROMOTE_AFTER_HITS: u8 = 15;
 
 /// One worker's side of the cache: admission, the WMI depth memo, a lazy
 /// multi-worker private L1 table of hot entries, and counters.
-#[derive(Default)]
 pub(crate) struct Worker<'a> {
     keys: Keys,
     /// Hits and stores over roughly the last few thousand probes.
@@ -595,7 +816,17 @@ pub(crate) struct Worker<'a> {
     pub(crate) uncopied: u64,
     /// Lazily assigned non-zero identity for `Table::register_worker`.
     worker_id: u64,
-    /// Pointer identity of the `Table` that `seen_shared` and `local` belong to.
+    /// Monotonic id of the [`Table`] that `seen_shared`, `local`, and
+    /// `reader_node` belong to (`0` when detached).
+    local_table_id: u64,
+    /// `'static` reader slot for the active [`Table`], so `Worker::drop` never
+    /// dereferences `reader_node`.
+    reader_header: Option<Arc<ReaderSlot>>,
+    /// Pointer into the active [`Table`]'s `readers` list; valid only while
+    /// `local_table_id == table.table_id` and `&Table` is borrowed.
+    reader_node: *mut EpochNode<'a>,
+    /// Pointer identity of the [`IdTable`] that `last_id` and `local_ids` belong to.
+    #[cfg(feature = "parquet")]
     local_table_ptr: usize,
     /// `(shared entry id, hit count)` per `local` slot; lazily allocated only
     /// when a table is shared by multiple workers.
@@ -604,15 +835,47 @@ pub(crate) struct Worker<'a> {
     local: Vec<Option<Entry<'a>>>,
     /// 1-slot MRU `(key, id)` for consecutive identical vehicles in ID-only mode.
     last_id: (Key, u64),
-    /// 1-slot MRU for the most recently stored entry, skipping `arc_swap`
-    /// debt-list loads on consecutive repeats of a freshly decoded vehicle.
+    /// 1-slot MRU for the most recently stored entry, skipping EBR pinning on
+    /// consecutive repeats of a freshly decoded vehicle.
     last_owned: Option<Arc<Entry<'a>>>,
     /// Lazily allocated 256-slot compact L1 `(key, id)` cache for ID-only mode.
     local_ids: Option<Box<[(Key, u64); LOCAL_ID_ENTRIES]>>,
 }
 
+// SAFETY: `reader_node` is only dereferenced while `local_table_id == table.table_id`
+// under a live `&Table<'a>`, and exclusively by the unique `Worker` holding its
+// `header.in_use` flag. `Worker::drop` only touches `reader_header`.
+unsafe impl Send for Worker<'_> {}
+
+impl Default for Worker<'_> {
+    fn default() -> Self {
+        Self {
+            keys: Keys::default(),
+            recent_hits: 0,
+            recent_stores: 0,
+            seen: 0,
+            ids: std::ops::Range::default(),
+            hits: 0,
+            probes: 0,
+            uncopied: 0,
+            worker_id: 0,
+            local_table_id: 0,
+            reader_header: None,
+            reader_node: std::ptr::null_mut(),
+            #[cfg(feature = "parquet")]
+            local_table_ptr: 0,
+            seen_shared: Vec::new(),
+            local: Vec::new(),
+            last_id: (Key([0; 3]), 0),
+            last_owned: None,
+            local_ids: None,
+        }
+    }
+}
+
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
+        self.release_reader();
         if self.probes != 0 {
             HITS.fetch_add(self.hits, Relaxed);
             PROBES.fetch_add(self.probes, Relaxed);
@@ -622,22 +885,39 @@ impl Drop for Worker<'_> {
 }
 
 impl<'a> Worker<'a> {
+    #[inline]
+    fn release_reader(&mut self) {
+        if let Some(header) = self.reader_header.take() {
+            header.epoch.store(INACTIVE, Release);
+            header.in_use.store(false, Release);
+        }
+        self.reader_node = std::ptr::null_mut();
+        self.local_table_id = 0;
+    }
+
     #[inline(always)]
     fn sync_table(&mut self, table: &Table<'a>) {
-        let ptr = std::ptr::from_ref(table) as usize;
-        if self.local_table_ptr != ptr {
-            self.sync_table_slow(table, ptr);
+        if self.local_table_id != table.table_id {
+            self.sync_table_slow(table);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn sync_table_slow(&mut self, table: &Table<'a>, ptr: usize) {
+    fn sync_table_slow(&mut self, table: &Table<'a>) {
+        self.release_reader();
         if self.worker_id == 0 {
             self.worker_id = NEXT_WORKER_ID.fetch_add(1, Relaxed);
         }
         table.register_worker(self.worker_id);
-        self.local_table_ptr = ptr;
+        let (header, node) = table.acquire_reader();
+        self.reader_header = Some(header);
+        self.reader_node = node;
+        self.local_table_id = table.table_id;
+        #[cfg(feature = "parquet")]
+        {
+            self.local_table_ptr = 0;
+        }
         if !self.seen_shared.is_empty() {
             self.seen_shared.fill((u64::MAX, 0));
         }
@@ -702,7 +982,7 @@ impl<'a> Worker<'a> {
     /// recent stores paid off, only every 64th VIN is probed (and stored on a
     /// miss): enough to notice when the input starts repeating.
     pub(crate) fn wants_probe(&mut self, table: &Table<'_>) -> bool {
-        if table.capacity == 0 {
+        if table.slots.is_none() {
             return false;
         }
         self.seen += 1;
@@ -712,11 +992,14 @@ impl<'a> Worker<'a> {
     /// Classify a sanitized VIN and look it up.
     pub(crate) fn probe<'w>(
         &'w mut self,
-        table: &Table<'a>,
+        table: &'w Table<'a>,
         db: &Db,
         vin: &str,
         caller_year: Option<i32>,
     ) -> Probe<'w, 'a> {
+        let Some(slots) = table.slots.as_deref() else {
+            return Probe::Skip;
+        };
         let Some((key, has_exc)) = self.keys.compute_key(db, vin, caller_year) else {
             return Probe::Skip;
         };
@@ -750,16 +1033,21 @@ impl<'a> Worker<'a> {
                 return Probe::Hit(Hit::Local(entry));
             }
         }
-        let index = key.index(table.capacity - 1);
-        match table.slot(index).get().map(ArcSwapOption::load) {
-            Some(entry) if entry.as_ref().is_some_and(|entry| entry.key == key) => {
+        let index = key.index(slots.len() - 1);
+        // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`,
+        // which stays borrowed for `'w`.
+        let reader: &'w ReaderSlot = unsafe { &(*self.reader_node).header };
+        table.pin(reader);
+        let ptr = slots[index].load(Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `ptr` came from `Arc::into_raw` and cannot be reclaimed while
+            // `reader` is pinned; `table` stays borrowed for `'w`.
+            let stored: &'w Entry<'a> = unsafe { &*ptr };
+            if stored.key == key {
                 self.hits += 1;
                 self.recent_hits += 1;
                 if multi {
-                    let (pkey, pid) = {
-                        let stored = entry.as_ref().expect("checked Some");
-                        (stored.key, stored.id)
-                    };
+                    let (pkey, pid) = (stored.key, stored.id);
                     if self.seen_shared.is_empty() {
                         self.seen_shared = vec![(u64::MAX, 0); LOCAL_ENTRIES];
                     }
@@ -770,16 +1058,19 @@ impl<'a> Worker<'a> {
                         *seen = (pid, 1);
                     }
                     if seen.1 > PROMOTE_AFTER_HITS {
-                        let stored = &entry.as_ref().expect("checked Some").result;
-                        return Probe::Hit(Hit::Local(
-                            self.promote_local(local_slot, pkey, pid, stored),
-                        ));
+                        let promoted = self.promote_local(local_slot, pkey, pid, &stored.result);
+                        Table::unpin(reader);
+                        return Probe::Hit(Hit::Local(promoted));
                     }
                 }
-                Probe::Hit(Hit::Shared(entry))
+                return Probe::Hit(Hit::Shared(EpochHit {
+                    entry: stored,
+                    reader,
+                }));
             }
-            _ => Probe::Miss(index, key),
         }
+        Table::unpin(reader);
+        Probe::Miss(index, key)
     }
 
     /// Classify a VIN and look up only its result id, avoiding any `DecodeResult`
@@ -792,6 +1083,9 @@ impl<'a> Worker<'a> {
         vin: &str,
         caller_year: Option<i32>,
     ) -> ProbeId {
+        let Some(slots) = table.slots.as_deref() else {
+            return ProbeId::Skip;
+        };
         let Some((key, has_exc)) = self.keys.compute_key(db, vin, caller_year) else {
             return ProbeId::Skip;
         };
@@ -820,22 +1114,31 @@ impl<'a> Worker<'a> {
                 return ProbeId::Hit(entry.1);
             }
         }
-        let index = key.index(table.capacity - 1);
-        if let Some(entry) = table.slot(index).get().map(ArcSwapOption::load) {
-            if let Some(stored) = entry.as_ref().filter(|e| e.key == key) {
-                let id = stored.id;
-                let local_ids = self.local_ids.get_or_insert_with(|| {
-                    vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]
-                        .into_boxed_slice()
-                        .try_into()
-                        .expect("fixed size")
-                });
-                local_ids[local_slot] = (key, id);
-                self.last_id = (key, id);
-                self.hits += 1;
-                self.recent_hits += 1;
-                return ProbeId::Hit(id);
-            }
+        let index = key.index(slots.len() - 1);
+        // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`.
+        let reader = unsafe { &(*self.reader_node).header };
+        table.pin(reader);
+        let ptr = slots[index].load(Acquire);
+        let hit_id = if !ptr.is_null() {
+            // SAFETY: `ptr` is protected by the pinned reader epoch.
+            let stored = unsafe { &*ptr };
+            (stored.key == key).then_some(stored.id)
+        } else {
+            None
+        };
+        Table::unpin(reader);
+        if let Some(id) = hit_id {
+            let local_ids = self.local_ids.get_or_insert_with(|| {
+                vec![(Key([0; 3]), 0); LOCAL_ID_ENTRIES]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("fixed size")
+            });
+            local_ids[local_slot] = (key, id);
+            self.last_id = (key, id);
+            self.hits += 1;
+            self.recent_hits += 1;
+            return ProbeId::Hit(id);
         }
         ProbeId::Miss(index, key)
     }
@@ -845,6 +1148,7 @@ impl<'a> Worker<'a> {
     fn sync_id_table(&mut self, table: &IdTable) {
         let ptr = std::ptr::from_ref(table) as usize;
         if self.local_table_ptr != ptr {
+            self.release_reader();
             self.local_table_ptr = ptr;
             self.last_id = (Key([0; 3]), 0);
             if let Some(local_ids) = self.local_ids.as_deref_mut() {
@@ -967,16 +1271,35 @@ impl<'a> Worker<'a> {
         });
         local_ids[local_slot] = (key, id);
         self.last_id = (key, id);
-        let slot = table.slot(index).get_or_init(ArcSwapOption::empty);
-        if slot.load().as_ref().is_some_and(|entry| entry.key == key) {
+        let Some(slots) = table.slots.as_deref() else {
+            return;
+        };
+        self.sync_table(table);
+        let node = self.reader_node;
+        // SAFETY: `sync_table` guarantees `node` belongs to `table`.
+        let reader = unsafe { &(*node).header };
+        table.pin(reader);
+        let cur = slots[index].load(Acquire);
+        // SAFETY: `cur` is protected by the pinned reader epoch.
+        let dup = !cur.is_null() && unsafe { &*cur }.key == key;
+        Table::unpin(reader);
+        if dup {
             return;
         }
         self.recent_stores += 1;
-        slot.store(Some(Arc::new(Entry {
+        let entry = Arc::new(Entry {
             key,
             id,
             result: crate::empty_result(),
-        })));
+        });
+        let old = slots[index].swap(Arc::into_raw(entry).cast_mut(), AcqRel);
+        if !old.is_null() {
+            // SAFETY: `node` belongs to `table` and is exclusively owned by this
+            // worker; `old` was just unlinked from `slots[index]`.
+            unsafe {
+                table.retire(node, old);
+            }
+        }
     }
 
     /// Publish a clean result, decoded for the row `id`, for the probed
@@ -996,11 +1319,20 @@ impl<'a> Worker<'a> {
             return None;
         }
         debug_assert!(result.check_digit_valid);
-        let slot = table.slot(index).get_or_init(ArcSwapOption::empty);
+        let slots = table.slots.as_deref()?;
+        self.sync_table(table);
+        let node = self.reader_node;
+        // SAFETY: `sync_table` guarantees `node` belongs to `table`.
+        let reader = unsafe { &(*node).header };
         // When concurrent workers miss the same cold key at once, only the
         // first publishes it; skipping duplicate stores avoids redundant
-        // `DecodeResult` clones and `arc_swap` reader-wait contention.
-        if slot.load().as_ref().is_some_and(|entry| entry.key == key) {
+        // `DecodeResult` clones and retirement traffic.
+        table.pin(reader);
+        let cur = slots[index].load(Acquire);
+        // SAFETY: `cur` is protected by the pinned reader epoch.
+        let dup = !cur.is_null() && unsafe { &*cur }.key == key;
+        Table::unpin(reader);
+        if dup {
             return None;
         }
         self.recent_stores += 1;
@@ -1023,7 +1355,14 @@ impl<'a> Worker<'a> {
         };
         let entry = Arc::new(Entry { key, id, result });
         self.last_owned = Some(Arc::clone(&entry));
-        slot.store(Some(entry));
+        let old = slots[index].swap(Arc::into_raw(entry).cast_mut(), AcqRel);
+        if !old.is_null() {
+            // SAFETY: `node` belongs to `table` and is exclusively owned by this
+            // worker; `old` was just unlinked from `slots[index]`.
+            unsafe {
+                table.retire(node, old);
+            }
+        }
         spare
     }
 }
@@ -1250,19 +1589,21 @@ mod tests {
             panic!("a different key misses");
         };
         worker.store(&table, index, key, 8, &mut decode(&other));
-        assert!(table
-            .slot(index)
-            .get()
-            .expect("stored")
-            .load()
-            .as_ref()
-            .is_some_and(|e| e.key == key));
+        let ptr = table.slots.as_deref().expect("enabled")[index].load(Acquire);
+        assert!(!ptr.is_null());
+        // SAFETY: single-threaded test; `ptr` is live in `table`.
+        assert_eq!(unsafe { &*ptr }.key, key);
         assert_eq!(row, decode(vin));
         assert!(
             row.elements.clone().into_buffer().is_none(),
             "shared by stored"
         );
         drop(stored);
+        // Drain deferred EBR retirement so the evicted entry releases its ref.
+        // SAFETY: single-threaded test; `worker.reader_node` belongs to `table`.
+        unsafe {
+            table.try_reclaim(&mut *(*worker.reader_node).retired.get());
+        }
         let buffer = row.elements.into_buffer().expect("the last holder");
         assert_eq!((buffer.as_ptr(), buffer.len()), (list, 0));
     }
@@ -1423,6 +1764,7 @@ mod tests {
             !local.result.elements.shares(&shared_elems),
             "promoted local entry must own a separate Arc<SharedElements>"
         );
+        drop(hit);
         // Subsequent hit stays local.
         assert!(matches!(
             w2.probe(&table1, db, vin, None),
@@ -1492,5 +1834,164 @@ mod tests {
                 .sum();
             assert!(total_checks > 0, "expected concurrent IdTable hits");
         });
+    }
+
+    #[test]
+    fn ebr_table_reclaims_safely_under_contention_and_drops_before_worker() {
+        let Some(db) = Db::try_embedded() else { return };
+
+        // Disabled table stays inactive.
+        let disabled = Table::new(0);
+        let mut w_disabled = Worker::default();
+        assert!(!w_disabled.wants_probe(&disabled));
+        let key0 = Key([0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00, 42]);
+        w_disabled.store_id_eligible(&disabled, 0, key0, 7);
+        assert!(matches!(
+            w_disabled.probe(&disabled, db, "1HGCM82633A004352", None),
+            Probe::Skip
+        ));
+        assert!(matches!(
+            w_disabled.probe_id(&disabled, db, "1HGCM82633A004352", None),
+            ProbeId::Skip
+        ));
+
+        // 4 writers + 4 readers racing on a 4-slot EBR Table with 16 keys.
+        let table = Table::new(4);
+        let writers = 4usize;
+        let readers = 4usize;
+        let iters = 20_000u64;
+        let make_pair = |slot: u64, gen: u64| {
+            let w0 = (b'1' as u64) | (slot << 8) | (gen << 16);
+            let w1 = slot.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ gen;
+            let w2 = (gen & 0xFF) | ((slot + 1) << 8);
+            let key = Key([w0, w1, w2]);
+            let id = w0 ^ w1 ^ w2;
+            (key, key.index(3), id)
+        };
+        std::thread::scope(|scope| {
+            let mut writer_handles = Vec::with_capacity(writers);
+            for tid in 0..writers as u64 {
+                let table = &table;
+                writer_handles.push(scope.spawn(move || {
+                    let mut worker = Worker::default();
+                    for i in 0..iters {
+                        let slot = (i + tid) % 16;
+                        let (key, idx, id) = make_pair(slot, i % 8);
+                        worker.store_id_eligible(table, idx, key, id);
+                    }
+                }));
+            }
+            let mut reader_handles = Vec::with_capacity(readers);
+            for rid in 0..readers as u64 {
+                let table = &table;
+                reader_handles.push(scope.spawn(move || {
+                    let mut worker = Worker::default();
+                    worker.sync_table(table);
+                    let slots = table.slots.as_deref().expect("enabled");
+                    let mut checks = 0u64;
+                    for i in 0..iters {
+                        let slot = (i + rid) % 16;
+                        let (key, idx, expected) = make_pair(slot, i % 8);
+                        // SAFETY: `sync_table` guarantees `worker.reader_node` belongs to `table`.
+                        let reader = unsafe { &(*worker.reader_node).header };
+                        table.pin(reader);
+                        let ptr = slots[idx].load(Acquire);
+                        if !ptr.is_null() {
+                            // SAFETY: `ptr` is protected by `reader`'s pinned epoch.
+                            let entry = unsafe { &*ptr };
+                            let (k0, k1, k2) = (entry.key.0[0], entry.key.0[1], entry.key.0[2]);
+                            assert_eq!(entry.id, k0 ^ k1 ^ k2, "torn Entry observed under EBR");
+                            if entry.key == key {
+                                assert_eq!(entry.id, expected);
+                                checks += 1;
+                            }
+                        }
+                        Table::unpin(reader);
+                    }
+                    checks
+                }));
+            }
+            for h in writer_handles {
+                h.join().expect("writer thread");
+            }
+            let total_checks: u64 = reader_handles
+                .into_iter()
+                .map(|h| h.join().expect("reader thread"))
+                .sum();
+            assert!(total_checks > 0, "expected concurrent EBR Table hits");
+        });
+
+        // Hold an `EpochHit` across > RETIRE_BATCH overwriting stores on the same slot.
+        let held_table = Table::new(1);
+        let vin = "1HGCM82633A004352";
+        let mut writer = Worker::default();
+        let Probe::Miss(idx, key) = writer.probe(&held_table, db, vin, None) else {
+            panic!("empty table misses");
+        };
+        let mut full = decode_full(db, vin, NOW, current_year_at(NOW), None);
+        writer.store(&held_table, idx, key, 99, &mut full);
+        let mut reader = Worker::default();
+        let Probe::Hit(hit @ Hit::Shared(_)) = reader.probe(&held_table, db, vin, None) else {
+            panic!("expected shared EpochHit");
+        };
+        let epoch_before = held_table.global_epoch.0.load(Acquire);
+        let epoch_after = std::thread::scope(|scope| {
+            let t = &held_table;
+            scope
+                .spawn(move || {
+                    let mut overwriter = Worker::default();
+                    for gen in 1..=(RETIRE_BATCH as u64 * 4) {
+                        let k = Key([b'2' as u64 | (gen << 8), gen, 1]);
+                        overwriter.store_id_eligible(t, 0, k, gen);
+                    }
+                    // `reader` stayed pinned at `epoch_before`, so global epoch can
+                    // advance at most once past `epoch_before`.
+                    let e = t.global_epoch.0.load(Acquire);
+                    assert!(
+                        e <= epoch_before + 1,
+                        "epoch advanced past pinned reader: before={epoch_before}, after={e}"
+                    );
+                    let retired_len = unsafe { (*(*overwriter.reader_node).retired.get()).len() };
+                    assert!(
+                        retired_len > 0,
+                        "expected entries retired during pinned reader to remain queued"
+                    );
+                    e
+                })
+                .join()
+                .expect("overwriter thread")
+        });
+        assert_eq!(hit.id(), 99);
+        let mut out = crate::empty_result();
+        hit.fill(&mut out);
+        out.vin = vin.to_owned();
+        assert_eq!(out, decode_full(db, vin, NOW, current_year_at(NOW), None));
+        drop(hit);
+        // After unpinning, another batch of uncontended stores advances past `epoch_after`
+        // and drains retired entries.
+        let mut drainer = Worker::default();
+        for gen in (RETIRE_BATCH as u64 * 4 + 1)..=(RETIRE_BATCH as u64 * 6) {
+            let k = Key([b'3' as u64 | (gen << 8), gen, 2]);
+            drainer.store_id_eligible(&held_table, 0, k, gen);
+        }
+        assert!(held_table.global_epoch.0.load(Acquire) >= epoch_after + 2);
+
+        // Dropping `Table` before `Worker` must never touch dangling pointers, and
+        // reusing the worker on a fresh `Table` must resync cleanly.
+        let mut orphan_worker = Worker::default();
+        {
+            let short_lived = Table::new(4);
+            let Probe::Miss(i, k) = orphan_worker.probe(&short_lived, db, vin, None) else {
+                panic!("empty short_lived misses");
+            };
+            orphan_worker.store_id_eligible(&short_lived, i, k, 123);
+        }
+        let replacement = Table::new(4);
+        assert!(matches!(
+            orphan_worker.probe(&replacement, db, vin, None),
+            Probe::Miss(..)
+        ));
+        drop(replacement);
+        drop(orphan_worker);
     }
 }

@@ -1879,11 +1879,18 @@ pub(crate) fn decode_full_cached<'a>(
     let out = slot.get_or_insert_with(empty_result);
     if workspace.results.wants_probe(table) {
         if input.len() == 17 {
-            match workspace.results.probe(table, db, input, caller_year) {
+            let probed = match workspace.results.probe(table, db, input, caller_year) {
                 result_cache::Probe::Hit(hit) => {
                     let id = hit.id();
                     let displaced = hit.fill(out);
                     drop(hit);
+                    Ok((id, displaced))
+                }
+                result_cache::Probe::Miss(index, key) => Err(Some((index, key))),
+                result_cache::Probe::Skip => Err(None),
+            };
+            match probed {
+                Ok((id, displaced)) => {
                     // `compute_key` already proved all 17 bytes are uppercase
                     // valid VIN characters, so no `sanitize_into` scan is needed.
                     out.vin.clear();
@@ -1900,7 +1907,7 @@ pub(crate) fn decode_full_cached<'a>(
                     );
                     return (id, false);
                 }
-                result_cache::Probe::Miss(index, key) => {
+                Err(Some((index, key))) => {
                     out.vin.clear();
                     out.vin.push_str(input);
                     return decode_full_cached_miss(
@@ -1915,7 +1922,7 @@ pub(crate) fn decode_full_cached<'a>(
                         Some((index, key)),
                     );
                 }
-                result_cache::Probe::Skip => {}
+                Err(None) => {}
             }
         }
         return decode_full_cached_dirty_or_skip(
@@ -1959,11 +1966,18 @@ fn decode_full_cached_dirty_or_skip<'a>(
     out.vin = sanitize_into(input, std::mem::take(&mut out.vin));
     let mut miss = None;
     if out.vin != input {
-        match workspace.results.probe(table, db, &out.vin, caller_year) {
+        let probed = match workspace.results.probe(table, db, &out.vin, caller_year) {
             result_cache::Probe::Hit(hit) => {
                 let id = hit.id();
                 let displaced = hit.fill(out);
                 drop(hit);
+                Ok((id, displaced))
+            }
+            result_cache::Probe::Miss(index, key) => Err(Some((index, key))),
+            result_cache::Probe::Skip => Err(None),
+        };
+        match probed {
+            Ok((id, displaced)) => {
                 match displaced {
                     Some(displaced) => workspace.park_elements(displaced),
                     None => workspace.results.uncopied += 1,
@@ -1976,8 +1990,7 @@ fn decode_full_cached_dirty_or_skip<'a>(
                 );
                 return (id, false);
             }
-            result_cache::Probe::Miss(index, key) => miss = Some((index, key)),
-            result_cache::Probe::Skip => {}
+            Err(found) => miss = found,
         }
     }
     decode_full_cached_miss(
