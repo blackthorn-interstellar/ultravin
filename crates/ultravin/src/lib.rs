@@ -1048,6 +1048,11 @@ impl Db {
                 .0;
             }
             if !full && !low_locality {
+                if order.is_none() {
+                    return self
+                        .batch_json_flat_direct_at(inputs, years, now_micros, jsonl, false)
+                        .0;
+                }
                 let (batches, _) =
                     self.batch_json_flat_cached_at(inputs, years, now_micros, jsonl, order, false);
                 return json::join(batches, jsonl);
@@ -1089,6 +1094,11 @@ impl Db {
                 return json::into_json_encoding(text, kind);
             }
             if !full && !low_locality {
+                if order.is_none() {
+                    let (text, kind) =
+                        self.batch_json_flat_direct_at(inputs, years, now_micros, jsonl, true);
+                    return json::into_json_encoding(text, kind);
+                }
                 let (batches, kind) =
                     self.batch_json_flat_cached_at(inputs, years, now_micros, jsonl, order, true);
                 let text = json::join(batches, jsonl);
@@ -1102,6 +1112,322 @@ impl Db {
         }
         let batches = self.batch_json_rows_at(inputs, years, now_micros, full, jsonl);
         json::join_for_python(batches, jsonl)
+    }
+
+    /// Encode a contiguous (`order.is_none()`) high-locality flat-JSON batch
+    /// directly into one exact-sized output buffer in two passes over
+    /// `DIRECT_FLAT_PLAN_CHUNK`-row chunks:
+    ///
+    /// - Pass 1 resolves every row via [`result_cache::FlatJsonTable`] without
+    ///   copying clean cache-hit bytes, storing only deduplicated `Arc` tails
+    ///   and encoded bytes for misses/ineligible/sanitized rows.
+    /// - Pass 2 streams each chunk once straight into its disjoint prefix-sum
+    ///   offset in the final `Vec<u8>`.
+    ///
+    /// Returns the serialized JSON and, when `track_encoding` is `true`, the
+    /// exact maximum UTF-8 width (`0` = ASCII, `1` = Latin-1, `2` = wider UTF-8).
+    fn batch_json_flat_direct_at<S: AsRef<str> + Sync>(
+        &self,
+        inputs: &[S],
+        years: Option<&[Option<i32>]>,
+        now_micros: i64,
+        jsonl: bool,
+        track_encoding: bool,
+    ) -> (String, u8) {
+        use rayon::prelude::*;
+
+        struct FlatChunkPlan {
+            tails: Vec<Arc<result_cache::FlatJsonEntry>>,
+            miss_bytes: Vec<u8>,
+            ops: Vec<u32>,
+            total_bytes: usize,
+            max_kind: u8,
+        }
+
+        #[derive(Clone, Copy)]
+        struct RawOutPtr(*mut u8);
+
+        // SAFETY: Pass 2 writes strictly disjoint byte ranges
+        // `[chunk_starts[i] .. chunk_starts[i] + plans[i].total_bytes)` inside
+        // `open..total_len` of one pre-allocated `Vec<u8>`.
+        unsafe impl Send for RawOutPtr {}
+        unsafe impl Sync for RawOutPtr {}
+
+        let total = inputs.len();
+        if total == 0 {
+            return (if jsonl { String::new() } else { "[]".into() }, 0);
+        }
+        let current_year = current_year_at(now_micros);
+        let chunk_size = DIRECT_FLAT_PLAN_CHUNK;
+        let base_delim = if jsonl { b'\n' } else { b',' };
+        let table = result_cache::FlatJsonTable::new(result_cache::configured_entries().min(total));
+
+        // Pass 1: build per-chunk plans with zero copies for clean cache hits.
+        let plans: Vec<FlatChunkPlan> = install_batch_work(|| {
+            inputs
+                .par_chunks(chunk_size)
+                .enumerate()
+                .map_init(
+                    || {
+                        (
+                            DecodeWorkspace::default(),
+                            result_cache::FlatJsonWorker::default(),
+                            String::new(),
+                        )
+                    },
+                    |(workspace, flat_worker, sanitized), (chunk_idx, chunk)| {
+                        let start_index = chunk_idx * chunk_size;
+                        let mut tails: Vec<Arc<result_cache::FlatJsonEntry>> = Vec::new();
+                        let mut miss_bytes: Vec<u8> = Vec::new();
+                        let mut ops: Vec<u32> = Vec::with_capacity(chunk.len());
+                        let mut total_bytes = 0usize;
+                        let mut max_kind = 0u8;
+                        let mut last_tail: Option<(u64, u32)> = None;
+
+                        for (offset, input_s) in chunk.iter().enumerate() {
+                            let input = input_s.as_ref();
+                            let caller_year = year_at(years, start_index + offset);
+                            let mut miss = None;
+                            let mut probed_vin = input;
+                            let mut handled = false;
+
+                            if flat_worker.wants_probe(&table) {
+                                if input.len() == 17 {
+                                    match flat_worker.probe(&table, self, input, caller_year) {
+                                        result_cache::FlatProbe::Hit(hit) => {
+                                            debug_assert!(simd::is_clean_vin_ascii_17(
+                                                input.as_bytes().try_into().expect("17 bytes")
+                                            ));
+                                            let hit_id = hit.id();
+                                            let tail_kind = hit.utf8_kind();
+                                            let tail_len = hit.tail().len();
+                                            let tail_idx = match last_tail {
+                                                Some((id, idx)) if id == hit_id => idx,
+                                                _ => {
+                                                    let idx = tails.len();
+                                                    debug_assert!(
+                                                        idx < FLAT_PLAN_MISS_FLAG as usize
+                                                    );
+                                                    tails.push(hit.clone_arc());
+                                                    let idx_u32 = idx as u32;
+                                                    last_tail = Some((hit_id, idx_u32));
+                                                    idx_u32
+                                                }
+                                            };
+                                            drop(hit);
+                                            ops.push(tail_idx);
+                                            total_bytes = total_bytes
+                                                .checked_add(
+                                                    json::FLAT_VIN_PREFIX_LEN + tail_len + 1,
+                                                )
+                                                .expect("chunk byte length overflow");
+                                            if track_encoding {
+                                                max_kind = max_kind.max(tail_kind);
+                                            }
+                                            handled = true;
+                                        }
+                                        result_cache::FlatProbe::Miss(idx, key) => {
+                                            miss = Some((idx, key));
+                                        }
+                                        result_cache::FlatProbe::Skip => {}
+                                    }
+                                }
+                                if !handled && miss.is_none() {
+                                    let owned = std::mem::take(sanitized);
+                                    *sanitized = sanitize_into(input, owned);
+                                    if sanitized.as_str() != input {
+                                        match flat_worker.probe(
+                                            &table,
+                                            self,
+                                            sanitized.as_str(),
+                                            caller_year,
+                                        ) {
+                                            result_cache::FlatProbe::Hit(hit) => {
+                                                let tail_kind = hit.utf8_kind();
+                                                let row_start = miss_bytes.len();
+                                                json::append_flat_cached_row(
+                                                    &mut miss_bytes,
+                                                    sanitized.as_str(),
+                                                    hit.tail(),
+                                                    None,
+                                                );
+                                                drop(hit);
+                                                let row_len = miss_bytes.len() - row_start;
+                                                assert!(
+                                                    row_len < FLAT_PLAN_MISS_FLAG as usize,
+                                                    "flat JSON row exceeds 2 GiB"
+                                                );
+                                                ops.push(FLAT_PLAN_MISS_FLAG | row_len as u32);
+                                                total_bytes = total_bytes
+                                                    .checked_add(row_len + 1)
+                                                    .expect("chunk byte length overflow");
+                                                if track_encoding {
+                                                    max_kind = max_kind.max(tail_kind);
+                                                }
+                                                handled = true;
+                                            }
+                                            result_cache::FlatProbe::Miss(idx, key) => {
+                                                miss = Some((idx, key));
+                                                probed_vin = sanitized.as_str();
+                                            }
+                                            result_cache::FlatProbe::Skip => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !handled {
+                                let raw = decode_items_with_workspace(
+                                    self,
+                                    input,
+                                    now_micros,
+                                    current_year,
+                                    caller_year,
+                                    workspace,
+                                );
+                                let eligible = miss.is_some()
+                                    && raw.error_codes.as_slice() == [0]
+                                    && raw.corrected_vin.is_empty();
+                                let row_start = miss_bytes.len();
+                                json::encode_raw_flat_into(self, raw, &mut miss_bytes, workspace);
+                                let row_end = miss_bytes.len();
+                                if eligible {
+                                    let (idx, key) = miss.expect("checked is_some");
+                                    debug_assert_eq!(
+                                        &miss_bytes[row_start..row_start + 8],
+                                        b"{\"vin\":\""
+                                    );
+                                    debug_assert_eq!(
+                                        &miss_bytes[row_start + 8..row_start + 25],
+                                        probed_vin.as_bytes()
+                                    );
+                                    debug_assert_eq!(miss_bytes[row_start + 25], b'"');
+                                    let tail =
+                                        &miss_bytes[row_start + json::FLAT_VIN_PREFIX_LEN..row_end];
+                                    let tail_kind = if track_encoding {
+                                        json::classify_utf8(tail)
+                                    } else {
+                                        0
+                                    };
+                                    flat_worker.store(&table, idx, key, tail, tail_kind);
+                                    if track_encoding {
+                                        max_kind = max_kind.max(tail_kind);
+                                    }
+                                } else if track_encoding && max_kind < 2 {
+                                    max_kind = max_kind
+                                        .max(json::classify_utf8(&miss_bytes[row_start..row_end]));
+                                }
+                                let row_len = row_end - row_start;
+                                assert!(
+                                    row_len < FLAT_PLAN_MISS_FLAG as usize,
+                                    "flat JSON row exceeds 2 GiB"
+                                );
+                                ops.push(FLAT_PLAN_MISS_FLAG | row_len as u32);
+                                total_bytes = total_bytes
+                                    .checked_add(row_len + 1)
+                                    .expect("chunk byte length overflow");
+                            }
+                        }
+
+                        FlatChunkPlan {
+                            tails,
+                            miss_bytes,
+                            ops,
+                            total_bytes,
+                            max_kind,
+                        }
+                    },
+                )
+                .collect()
+        });
+
+        drop(table);
+
+        let open = usize::from(!jsonl);
+        let mut chunk_starts = Vec::with_capacity(plans.len());
+        let mut total_len = open;
+        let mut max_kind = 0u8;
+        for plan in &plans {
+            chunk_starts.push(total_len);
+            total_len = total_len
+                .checked_add(plan.total_bytes)
+                .expect("JSON output size overflow");
+            max_kind = max_kind.max(plan.max_kind);
+        }
+
+        let mut out = Vec::<u8>::with_capacity(total_len);
+        if !jsonl {
+            out.spare_capacity_mut()[0].write(b'[');
+        }
+        let out_base = RawOutPtr(out.spare_capacity_mut().as_mut_ptr().cast::<u8>());
+
+        // Pass 2: stream each chunk once straight into its disjoint output slice.
+        install_batch_work(|| {
+            inputs
+                .par_chunks(chunk_size)
+                .zip(plans.into_par_iter())
+                .zip(chunk_starts.into_par_iter())
+                .enumerate()
+                .for_each(|(chunk_idx, ((chunk, plan), chunk_start))| {
+                    let start_index = chunk_idx * chunk_size;
+                    let mut miss_pos = 0usize;
+                    let base_ptr = out_base;
+                    // SAFETY: `chunk_start..chunk_start + plan.total_bytes` is
+                    // disjoint from every other chunk and lies within `open..total_len`.
+                    let mut dst = unsafe { base_ptr.0.add(chunk_start) };
+                    for (offset, (input_s, &op)) in chunk.iter().zip(plan.ops.iter()).enumerate() {
+                        let end_byte = if !jsonl && start_index + offset + 1 == total {
+                            b']'
+                        } else {
+                            base_delim
+                        };
+                        if op & FLAT_PLAN_MISS_FLAG == 0 {
+                            let input = input_s.as_ref();
+                            let tail = plan.tails[op as usize].tail();
+                            // SAFETY: Pass 1 reserved `FLAT_VIN_PREFIX_LEN + tail.len() + 1`
+                            // bytes for this row and verified `input` is a clean 17-byte VIN.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), dst, 8);
+                                simd::copy_short_nonoverlapping(input.as_ptr(), dst.add(8), 17);
+                                *dst.add(25) = b'"';
+                                std::ptr::copy_nonoverlapping(
+                                    tail.as_ptr(),
+                                    dst.add(json::FLAT_VIN_PREFIX_LEN),
+                                    tail.len(),
+                                );
+                                *dst.add(json::FLAT_VIN_PREFIX_LEN + tail.len()) = end_byte;
+                                dst = dst.add(json::FLAT_VIN_PREFIX_LEN + tail.len() + 1);
+                            }
+                        } else {
+                            let row_len = (op & !FLAT_PLAN_MISS_FLAG) as usize;
+                            // SAFETY: Pass 1 reserved `row_len + 1` bytes for this row and
+                            // wrote `row_len` bytes into `plan.miss_bytes[miss_pos..]`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    plan.miss_bytes.as_ptr().add(miss_pos),
+                                    dst,
+                                    row_len,
+                                );
+                                *dst.add(row_len) = end_byte;
+                                dst = dst.add(row_len + 1);
+                            }
+                            miss_pos += row_len;
+                        }
+                    }
+                    debug_assert_eq!(miss_pos, plan.miss_bytes.len());
+                    debug_assert_eq!(
+                        unsafe { dst.offset_from(base_ptr.0.add(chunk_start)) as usize },
+                        plan.total_bytes
+                    );
+                });
+        });
+
+        // SAFETY: every byte in `0..total_len` was initialized above.
+        unsafe { out.set_len(total_len) };
+        debug_assert!(std::str::from_utf8(&out).is_ok());
+        // SAFETY: every row and framing byte is valid UTF-8.
+        let text = unsafe { String::from_utf8_unchecked(out) };
+        (text, max_kind)
     }
 
     /// Encode a high-locality flat-JSON batch directly into chunk buffers using
@@ -1694,6 +2020,8 @@ const STREAM_MIN_ROWS: usize = 8192;
 const FLAT_STREAM_MIN_ROWS: usize = 65_536;
 const DIRECT_FLAT_CHUNK: usize = 1_024;
 const DIRECT_FLAT_CACHED_CHUNK: usize = 512;
+const DIRECT_FLAT_PLAN_CHUNK: usize = 4_096;
+const FLAT_PLAN_MISS_FLAG: u32 = 0x8000_0000;
 const DIRECT_FULL_CHUNK: usize = 256;
 
 /// Sample adjacent 8-byte prefixes in locality order to detect low-repeat
@@ -5541,6 +5869,158 @@ mod tests {
         assert_eq!(
             db.batch_json_slice_at(&high_loc_permuted, None, now, false, false),
             expected_high_loc
+        );
+    }
+
+    #[test]
+    fn batch_json_flat_direct_matches_reference_byte_for_byte() {
+        let Some(db) = Db::try_embedded() else { return };
+        let now = 1_750_000_000_000_000;
+        let exc_vin = db
+            .vinexception_checkdigit_vins_17()
+            .into_iter()
+            .next()
+            .map(str::to_owned);
+
+        // Empty batch handling.
+        assert_eq!(
+            db.batch_json_flat_direct_at(&[] as &[String], None, now, false, true),
+            ("[]".to_owned(), 0)
+        );
+        assert_eq!(
+            db.batch_json_flat_direct_at(&[] as &[String], None, now, true, true),
+            (String::new(), 0)
+        );
+
+        let mut seeds = vec![
+            "1HGCM82633A004352".to_owned(),     // clean seed
+            "  1hgcm82633a004352\t".to_owned(), // dirty/sanitized clean VIN
+            "1HGCM82633A004353".to_owned(),     // bad check digit
+            "1FTFW1ET5DFC10312".to_owned(),     // another clean seed
+            "5YJ3E1EA7KF317000".to_owned(),     // EV seed
+            "INVALID".to_owned(),
+            "".to_owned(),
+            "1HGCM82633A00435é".to_owned(),  // Latin-1
+            "1HGCM82633A00435Ł".to_owned(),  // > 0xFF UTF-8
+            "1HGCM82633A0043521".to_owned(), // too long
+            "1HGCM82633A00435".to_owned(),   // too short
+        ];
+        for serial in 4352u32..4368 {
+            let mut b = *b"1HGCM82603A000000";
+            let s = format!("{serial:06}");
+            b[11..17].copy_from_slice(s.as_bytes());
+            if let Some(d) =
+                checkdigit::check_digit_with_flag(std::str::from_utf8(&b).unwrap(), false)
+                    .filter(|&d| d != '?')
+            {
+                b[8] = d as u8;
+                seeds.push(String::from_utf8(b.to_vec()).unwrap());
+            }
+        }
+        if let Some(exc) = exc_vin {
+            seeds.push(exc);
+        }
+
+        // Build > 2 chunks (9,000+ rows) in sorted high-locality order so both
+        // multi-chunk prefix sums, MRU tail deduplication, sanitized hits,
+        // invalid/unicode rows, and caller years are exercised.
+        let mut inputs: Vec<String> = Vec::with_capacity(seeds.len() * 350);
+        for v in &seeds {
+            for _ in 0..350 {
+                inputs.push(v.clone());
+            }
+        }
+        let years: Vec<Option<i32>> = (0..inputs.len())
+            .map(|i| match i % 5 {
+                0 => None,
+                1 => Some(2003),
+                2 => Some(2015),
+                _ => None,
+            })
+            .collect();
+
+        let ref_jsonl = {
+            let rows = batch_at(db, &inputs, Some(&years), now, |i, r| {
+                let mut buf = Vec::new();
+                let mut ws = DecodeWorkspace::default();
+                json::encode_raw_flat_into(db, r, &mut buf, &mut ws);
+                (i, buf)
+            });
+            json::join(vec![json::BatchRows::from_whole(rows)], true)
+        };
+        let ref_array = format!("[{}]", ref_jsonl.trim_end().replace('\n', ","));
+        let ref_kind = json::classify_utf8(ref_jsonl.as_bytes());
+
+        for jsonl in [false, true] {
+            let expected = if jsonl { &ref_jsonl } else { &ref_array };
+            let (got, got_kind) =
+                db.batch_json_flat_direct_at(&inputs, Some(&years), now, jsonl, true);
+            assert_eq!(got, *expected, "jsonl={jsonl} bytes mismatch");
+            assert_eq!(got_kind, ref_kind, "jsonl={jsonl} utf8_kind mismatch");
+
+            let (got_no_kind, no_kind) =
+                db.batch_json_flat_direct_at(&inputs, Some(&years), now, jsonl, false);
+            assert_eq!(got_no_kind, *expected, "jsonl={jsonl} no-kind mismatch");
+            assert_eq!(
+                no_kind, 0,
+                "jsonl={jsonl} expected 0 when track_encoding=false"
+            );
+        }
+
+        // Also test pure ASCII + Latin-1 encoding classification and exact
+        // equality through the public batch_json_slice_at entry point.
+        let mut ascii_sorted: Vec<String> = Vec::with_capacity(STREAM_MIN_ROWS);
+        for i in 0..STREAM_MIN_ROWS {
+            let serial = 4352u32 + (i as u32 / 1024);
+            let mut b = *b"1HGCM82603A000000";
+            let s = format!("{serial:06}");
+            b[11..17].copy_from_slice(s.as_bytes());
+            if let Some(d) =
+                checkdigit::check_digit_with_flag(std::str::from_utf8(&b).unwrap(), false)
+                    .filter(|&d| d != '?')
+            {
+                b[8] = d as u8;
+            }
+            ascii_sorted.push(String::from_utf8(b.to_vec()).unwrap());
+        }
+        assert!(locality_order(&ascii_sorted).is_none());
+        let expected_ascii = {
+            let rows = batch_at(db, &ascii_sorted, None, now, |i, r| {
+                let mut buf = Vec::new();
+                let mut ws = DecodeWorkspace::default();
+                json::encode_raw_flat_into(db, r, &mut buf, &mut ws);
+                (i, buf)
+            });
+            json::join(vec![json::BatchRows::from_whole(rows)], false)
+        };
+        assert_eq!(
+            db.batch_json_slice_at(&ascii_sorted, None, now, false, false),
+            expected_ascii
+        );
+        match db.batch_json_for_python_at(&ascii_sorted, None, now, false, false) {
+            JsonEncoding::Ascii(text) => assert_eq!(text, expected_ascii),
+            JsonEncoding::Latin1(_) => panic!("expected Ascii, got Latin1"),
+            JsonEncoding::Utf8(_) => panic!("expected Ascii, got Utf8"),
+        }
+
+        // Single dirty row at the end of a sorted high-locality batch.
+        let mut with_dirty = ascii_sorted;
+        with_dirty.push("  1hgcm82633a004352 ".into());
+        let expected_dirty_jsonl = {
+            let rows = batch_at(db, &with_dirty, None, now, |i, r| {
+                let mut buf = Vec::new();
+                let mut ws = DecodeWorkspace::default();
+                json::encode_raw_flat_into(db, r, &mut buf, &mut ws);
+                (i, buf)
+            });
+            json::join(vec![json::BatchRows::from_whole(rows)], true)
+        };
+        let (got_dirty, dirty_kind) =
+            db.batch_json_flat_direct_at(&with_dirty, None, now, true, true);
+        assert_eq!(got_dirty, expected_dirty_jsonl);
+        assert_eq!(
+            dirty_kind,
+            json::classify_utf8(expected_dirty_jsonl.as_bytes())
         );
     }
 

@@ -448,9 +448,23 @@ impl<E: Send + Sync> Drop for EbrTable<E> {
 }
 
 /// Shared hit guard that unpins the worker's reader slot on drop.
+///
+/// Stores the raw `Arc::into_raw` pointer directly so [`FlatHit::clone_arc`]
+/// preserves original allocation provenance across `Arc::increment_strong_count`
+/// and `Arc::from_raw`.
 pub(crate) struct EpochHit<'t, E> {
-    entry: &'t E,
+    entry: *const E,
     reader: &'t ReaderSlot,
+    _marker: std::marker::PhantomData<&'t E>,
+}
+
+impl<E> EpochHit<'_, E> {
+    #[inline(always)]
+    fn as_ref(&self) -> &E {
+        // SAFETY: `self.entry` is non-null and cannot be reclaimed while
+        // `self.reader` remains pinned (until `EpochHit::drop`).
+        unsafe { &*self.entry }
+    }
 }
 
 impl<E> Drop for EpochHit<'_, E> {
@@ -490,19 +504,47 @@ pub(crate) struct FlatJsonEntry {
     tail: Box<[u8]>,
 }
 
+impl FlatJsonEntry {
+    #[inline]
+    pub(crate) fn tail(&self) -> &[u8] {
+        &self.tail
+    }
+}
+
 /// A probe's answer for [`FlatJsonTable`]: either a borrowed shared entry or a
 /// worker-private L1 entry.
 pub(crate) enum FlatHit<'w> {
     Shared(EpochHit<'w, FlatJsonEntry>),
-    Local(&'w FlatJsonEntry),
+    Local(&'w Arc<FlatJsonEntry>),
 }
 
 impl FlatHit<'_> {
     #[inline]
     fn entry(&self) -> &FlatJsonEntry {
         match self {
-            Self::Shared(guard) => guard.entry,
-            Self::Local(entry) => entry,
+            Self::Shared(guard) => guard.as_ref(),
+            Self::Local(entry) => entry.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.entry().id
+    }
+
+    #[inline]
+    pub(crate) fn clone_arc(&self) -> Arc<FlatJsonEntry> {
+        match self {
+            Self::Local(entry) => Arc::clone(entry),
+            Self::Shared(guard) => {
+                // SAFETY: `guard.entry` came from `Arc::into_raw` in
+                // `FlatJsonWorker::store()` and cannot be reclaimed while
+                // `guard.reader` remains pinned (until `EpochHit::drop`).
+                unsafe {
+                    Arc::increment_strong_count(guard.entry);
+                    Arc::from_raw(guard.entry)
+                }
+            }
         }
     }
 
@@ -533,7 +575,7 @@ impl<'a> Hit<'_, 'a> {
     #[inline]
     fn entry(&self) -> &Entry<'a> {
         match self {
-            Self::Shared(guard) => guard.entry,
+            Self::Shared(guard) => guard.as_ref(),
             Self::Local(entry) => entry,
         }
     }
@@ -1149,8 +1191,9 @@ impl<'a> Worker<'a> {
                     }
                 }
                 return Probe::Hit(Hit::Shared(EpochHit {
-                    entry: stored,
+                    entry: ptr,
                     reader,
+                    _marker: std::marker::PhantomData,
                 }));
             }
         }
@@ -1461,7 +1504,7 @@ pub(crate) struct FlatJsonWorker {
     reader_header: Option<Arc<ReaderSlot>>,
     reader_node: *mut EpochNode<FlatJsonEntry>,
     seen_shared: Vec<(u64, u8)>,
-    local: Vec<Option<FlatJsonEntry>>,
+    local: Vec<Option<Arc<FlatJsonEntry>>>,
     last_owned: Option<Arc<FlatJsonEntry>>,
 }
 
@@ -1552,16 +1595,15 @@ impl FlatJsonWorker {
 
     #[cold]
     #[inline(never)]
-    fn promote_local(&mut self, local_slot: usize, stored: &FlatJsonEntry) -> &FlatJsonEntry {
+    fn promote_local(
+        &mut self,
+        local_slot: usize,
+        entry: Arc<FlatJsonEntry>,
+    ) -> &Arc<FlatJsonEntry> {
         if self.local.is_empty() {
             self.local = (0..LOCAL_ENTRIES).map(|_| None).collect();
         }
-        self.local[local_slot] = Some(FlatJsonEntry {
-            key: stored.key,
-            id: stored.id,
-            utf8_kind: stored.utf8_kind,
-            tail: stored.tail.clone(),
-        });
+        self.local[local_slot] = Some(entry);
         self.local[local_slot].as_ref().expect("just inserted")
     }
 
@@ -1603,7 +1645,7 @@ impl FlatJsonWorker {
         if self.last_owned.as_deref().is_some_and(|e| e.key == key) {
             self.hits += 1;
             self.recent_hits += 1;
-            let entry = self.last_owned.as_deref().expect("checked last_owned hit");
+            let entry = self.last_owned.as_ref().expect("checked last_owned hit");
             return FlatProbe::Hit(FlatHit::Local(entry));
         }
         let multi = table.is_multi_worker();
@@ -1646,14 +1688,21 @@ impl FlatJsonWorker {
                         *seen = (pid, 1);
                     }
                     if seen.1 > PROMOTE_AFTER_HITS {
-                        let promoted = self.promote_local(local_slot, stored);
+                        // SAFETY: `ptr` came from `Arc::into_raw` in `store()`
+                        // and cannot be reclaimed while `reader` is pinned.
+                        let cloned = unsafe {
+                            Arc::increment_strong_count(ptr);
+                            Arc::from_raw(ptr)
+                        };
+                        let promoted = self.promote_local(local_slot, cloned);
                         FlatJsonTable::unpin(reader);
                         return FlatProbe::Hit(FlatHit::Local(promoted));
                     }
                 }
                 return FlatProbe::Hit(FlatHit::Shared(EpochHit {
-                    entry: stored,
+                    entry: ptr,
                     reader,
+                    _marker: std::marker::PhantomData,
                 }));
             }
         }
