@@ -58,6 +58,7 @@ pub(crate) fn felement_attribute_value_with_lookup<'a>(
 }
 
 /// Resolve and scrub an item already known to carry the `"XXX"` sentinel.
+#[cfg(feature = "parquet")]
 #[inline(always)]
 pub(crate) fn resolve_xxx_value<'a, 'b>(
     lookup: &crate::db::LookupResolver<'a>,
