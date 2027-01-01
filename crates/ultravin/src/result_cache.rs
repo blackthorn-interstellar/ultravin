@@ -447,6 +447,26 @@ impl Drop for EpochHit<'_, '_> {
     }
 }
 
+/// Copy a short string (up to 16 bytes) into an existing buffer with inline
+/// loads/stores when it already fits, avoiding `_platform_memmove`.
+#[inline]
+fn copy_short_str(dst: &mut String, src: &str) {
+    let len = src.len();
+    dst.clear();
+    if len <= 16 && dst.capacity() >= len {
+        // SAFETY: `src` and `dst` are disjoint (`&str` vs `&mut String`),
+        // `len <= 16`, `dst.capacity() >= len`, and copying all bytes of a
+        // valid `&str` preserves UTF-8 validity.
+        unsafe {
+            let bytes = dst.as_mut_vec();
+            crate::simd::copy_short_nonoverlapping(src.as_ptr(), bytes.as_mut_ptr(), len);
+            bytes.set_len(len);
+        }
+    } else {
+        dst.push_str(src);
+    }
+}
+
 /// A probe's answer: either a borrowed shared entry or a worker-private L1 entry.
 pub(crate) enum Hit<'w, 'a> {
     Shared(EpochHit<'w, 'a>),
@@ -476,10 +496,19 @@ impl<'a> Hit<'_, 'a> {
         if out.elements.shares(&stored.elements) {
             return None;
         }
-        out.wmi.clone_from(&stored.wmi);
-        out.descriptor.clone_from(&stored.descriptor);
+        copy_short_str(&mut out.wmi, &stored.wmi);
+        copy_short_str(&mut out.descriptor, &stored.descriptor);
         out.model_year = stored.model_year;
-        out.error_codes.clone_from(&stored.error_codes);
+        if stored.error_codes.as_slice() == [0] {
+            if let Some(first) = out.error_codes.first_mut() {
+                *first = 0;
+                out.error_codes.truncate(1);
+            } else {
+                out.error_codes.push(0);
+            }
+        } else {
+            out.error_codes.clone_from(&stored.error_codes);
+        }
         out.check_digit_valid = stored.check_digit_valid;
         out.corrected_vin.clear();
         Some(std::mem::replace(
