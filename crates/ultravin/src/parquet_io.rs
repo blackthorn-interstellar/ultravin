@@ -3031,7 +3031,7 @@ impl DirectUtf8Dict {
         let tag = (hash as u32) & 0xFFFF_0000;
         let mask = self.slots.len() - 1;
         let mut slot = (hash as usize) & mask;
-        let idx = loop {
+        let (idx, start, len) = loop {
             let entry = self.slots[slot];
             if entry == 0 {
                 let Some(new_idx) = self.append_entry(val) else {
@@ -3041,28 +3041,28 @@ impl DirectUtf8Dict {
                 if self.entries.len() * 4 > self.slots.len() * 3 {
                     self.grow_table();
                 }
-                break new_idx;
+                break (new_idx, self.last_start, self.last_len);
             }
             if (entry & 0xFFFF_0000) == tag {
                 let cand = ((entry & 0xFFFF) - 1) as usize;
-                if fast_bytes_eq(self.entry_bytes(cand), val) {
-                    break cand as u16;
+                let (s, l) = self.entries[cand];
+                if fast_bytes_eq(&self.dict_buf[s as usize..s as usize + l as usize], val) {
+                    break (cand as u16, s as usize, l as usize);
                 }
             }
             slot = (slot + 1) & mask;
         };
-        let (start, len) = self.entries[idx as usize];
         self.last_idx = idx;
-        self.last_start = start as usize;
-        self.last_len = len as usize;
-        if immutable && len as usize <= u16::MAX as usize {
+        self.last_start = start;
+        self.last_len = len;
+        if immutable && len <= u16::MAX as usize {
             let src_ptr = val.as_ptr() as usize;
             self.last_src_ptr = src_ptr;
             if self.ptr_cache.is_empty() {
                 self.ptr_cache.resize(64, (0, 0));
             }
             let pslot = ((src_ptr >> 2).wrapping_mul(0x9E37_79B9) >> 26) & 63;
-            self.ptr_cache[pslot] = (src_ptr, ((len) << 16) | (u32::from(idx) + 1));
+            self.ptr_cache[pslot] = (src_ptr, ((len as u32) << 16) | (u32::from(idx) + 1));
         } else {
             self.last_src_ptr = 0;
         }
@@ -3101,11 +3101,12 @@ impl DirectUtf8Dict {
         }
         let idx = self.entries.len() as u16;
         let len_u32 = val.len() as u32;
+        self.dict_buf.reserve(4 + val.len());
+        let start = self.dict_buf.len() + 4;
         self.dict_buf.extend_from_slice(&len_u32.to_le_bytes());
-        let start = self.dict_buf.len() as u32;
         self.dict_buf.extend_from_slice(val);
-        self.entries.push((start, len_u32));
-        self.last_start = start as usize;
+        self.entries.push((start as u32, len_u32));
+        self.last_start = start;
         self.last_len = val.len();
         Some(idx)
     }
@@ -4530,6 +4531,15 @@ impl VehicleCol {
                     };
                 }
             }
+            _ => self.push_str_non_dict(row, value, hint, immutable),
+        }
+    }
+
+    #[inline(never)]
+    fn push_str_non_dict(&mut self, row: usize, value: &str, hint: usize, immutable: bool) {
+        let row_u32 = row as u32;
+        let next_len = row_u32 + 1;
+        match self {
             Self::PlainUtf8 {
                 buf,
                 def,
@@ -4664,6 +4674,15 @@ impl VehicleCol {
                     };
                 }
             }
+            _ => self.push_prim8_non_dict(row, key),
+        }
+    }
+
+    #[inline(never)]
+    fn push_prim8_non_dict(&mut self, row: usize, key: u64) {
+        let row_u32 = row as u32;
+        let next_len = row_u32 + 1;
+        match self {
             Self::OverflowPrim8 { vals, def, len } => {
                 if *len > row_u32 {
                     return;
