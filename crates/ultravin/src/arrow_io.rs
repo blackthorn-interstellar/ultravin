@@ -501,6 +501,17 @@ impl RawStringColumn {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_and_set_null_bit(bits: &mut Vec<u8>, row: usize) {
+        let byte_idx = row >> 3;
+        let need = byte_idx + 1;
+        if bits.len() < need {
+            bits.resize(need, 0);
+        }
+        bits[byte_idx] |= 1 << (row & 7);
+    }
+
     fn push(&mut self, row: usize, value: &str) {
         let gap = row - self.len;
         if gap > 0 {
@@ -511,11 +522,16 @@ impl RawStringColumn {
             self.len = row;
         }
         if let Some(bits) = &mut self.nulls {
-            let need = (row >> 3) + 1;
-            if bits.len() < need {
-                bits.resize(need, 0);
+            let byte_idx = row >> 3;
+            debug_assert!(row >= self.capacity || byte_idx < bits.len());
+            if byte_idx < bits.len() {
+                // SAFETY: guarded by `byte_idx < bits.len()`.
+                unsafe {
+                    *bits.get_unchecked_mut(byte_idx) |= 1 << (row & 7);
+                }
+            } else {
+                Self::grow_and_set_null_bit(bits, row);
             }
-            bits[row >> 3] |= 1 << (row & 7);
         }
         let bytes = value.as_bytes();
         let next_len = i32::try_from(self.values.len() + bytes.len())
@@ -2192,81 +2208,259 @@ fn chunks_to_dict(
     }
 }
 
+#[derive(Clone, Copy)]
+enum StrChunkView<'a> {
+    Empty,
+    Const(&'a [u8]),
+    Str {
+        vals: *const u8,
+        offs: *const i32,
+        nulls: *const u8,
+        #[cfg(debug_assertions)]
+        vals_len: usize,
+        #[cfg(debug_assertions)]
+        offs_len: usize,
+        #[cfg(debug_assertions)]
+        nulls_len: usize,
+        _marker: std::marker::PhantomData<&'a ()>,
+    },
+}
+
+#[inline(always)]
+fn split_chunk_pos<const POW2: bool>(
+    pos: usize,
+    shift: u32,
+    mask: usize,
+    chunk_rows: usize,
+) -> (usize, usize) {
+    if POW2 {
+        (pos >> shift, pos & mask)
+    } else {
+        (pos / chunk_rows, pos % chunk_rows)
+    }
+}
+
+#[inline(always)]
+unsafe fn resolve_str_row<const HAS_NULLS: bool>(
+    view: StrChunkView<'_>,
+    local: usize,
+) -> (bool, *const u8, usize) {
+    match view {
+        StrChunkView::Const(bytes) => (true, bytes.as_ptr(), bytes.len()),
+        StrChunkView::Str {
+            vals,
+            offs,
+            nulls,
+            #[cfg(debug_assertions)]
+            vals_len,
+            #[cfg(debug_assertions)]
+            offs_len,
+            #[cfg(debug_assertions)]
+            nulls_len,
+            ..
+        } => {
+            if HAS_NULLS && !nulls.is_null() {
+                #[cfg(debug_assertions)]
+                debug_assert!((local >> 3) < nulls_len);
+                if (*nulls.add(local >> 3) >> (local & 7)) & 1 == 0 {
+                    return (false, std::ptr::NonNull::dangling().as_ptr(), 0);
+                }
+            }
+            #[cfg(debug_assertions)]
+            debug_assert!(local + 1 < offs_len);
+            let lo = *offs.add(local) as usize;
+            let hi = *offs.add(local + 1) as usize;
+            #[cfg(debug_assertions)]
+            debug_assert!(lo <= hi && hi <= vals_len);
+            (true, vals.add(lo), hi - lo)
+        }
+        StrChunkView::Empty => {
+            debug_assert!(HAS_NULLS, "non-empty Empty chunk when !any_nulls");
+            (false, std::ptr::NonNull::dangling().as_ptr(), 0)
+        }
+    }
+}
+
+/// Gathers string rows from `views` into `values`, `offsets`, and (when
+/// `HAS_NULLS`) `bits` using `inv`. Resolves byte-aligned 8-row groups before
+/// copying so validity bytes are written once and chunk lookups run without
+/// waiting on `v_pos`.
+///
+/// # Safety
+/// - `values` must have capacity for all gathered bytes (`<= total_bytes <= i32::MAX`).
+/// - `offsets` must have capacity for `inv.len() + 1` elements with slot 0 initialized to 0.
+/// - When `HAS_NULLS`, `bits` must have length `inv.len().div_ceil(8)`.
+/// - Every `pos` in `inv` must map via `chunk_rows` to a valid `(chunk_idx, local)` entry in `views`.
+unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool>(
+    views: &[StrChunkView<'_>],
+    inv: &[u32],
+    chunk_rows: usize,
+    total_bytes: usize,
+    values: &mut Vec<u8>,
+    offsets: &mut Vec<i32>,
+    bits: &mut [u8],
+) -> usize {
+    let shift = chunk_rows.trailing_zeros();
+    let mask = chunk_rows.saturating_sub(1);
+    let total_rows = inv.len();
+    debug_assert!(offsets.capacity() > total_rows);
+    debug_assert!(values.capacity() >= total_bytes);
+    if HAS_NULLS {
+        debug_assert_eq!(bits.len(), total_rows.div_ceil(8));
+    }
+    let v_base = values.as_mut_ptr();
+    let o_base = offsets.as_mut_ptr();
+    let b_base = bits.as_mut_ptr();
+    let dangling: *const u8 = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    let mut v_pos = 0usize;
+    let mut valid_count = 0usize;
+    let (chunks8, rem) = inv.as_chunks::<8>();
+    let mut orig_idx = 0usize;
+    for chunk8 in chunks8 {
+        let mut resolved = [(dangling, 0usize); 8];
+        let mut valid_byte = 0u8;
+        for (k, (&pos, slot)) in chunk8.iter().zip(resolved.iter_mut()).enumerate() {
+            let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
+            debug_assert!(ci < views.len());
+            let (valid, src_ptr, vlen) =
+                resolve_str_row::<HAS_NULLS>(*views.get_unchecked(ci), local);
+            if HAS_NULLS {
+                valid_byte |= (valid as u8) << k;
+            }
+            *slot = (src_ptr, vlen);
+        }
+        if HAS_NULLS {
+            debug_assert!((orig_idx >> 3) < bits.len());
+            *b_base.add(orig_idx >> 3) = valid_byte;
+            valid_count += valid_byte.count_ones() as usize;
+        }
+        for (k, &(src_ptr, vlen)) in resolved.iter().enumerate() {
+            if vlen != 0 {
+                debug_assert!(v_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(v_pos), vlen);
+                v_pos += vlen;
+            }
+            debug_assert!(orig_idx + 1 + k <= total_rows);
+            *o_base.add(orig_idx + 1 + k) = v_pos as i32;
+        }
+        orig_idx += 8;
+    }
+    if !rem.is_empty() {
+        let mut valid_byte = 0u8;
+        for (k, &pos) in rem.iter().enumerate() {
+            let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
+            debug_assert!(ci < views.len());
+            let (valid, src_ptr, vlen) =
+                resolve_str_row::<HAS_NULLS>(*views.get_unchecked(ci), local);
+            if HAS_NULLS {
+                valid_byte |= (valid as u8) << k;
+            }
+            if vlen != 0 {
+                debug_assert!(v_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(v_pos), vlen);
+                v_pos += vlen;
+            }
+            debug_assert!(orig_idx + 1 + k <= total_rows);
+            *o_base.add(orig_idx + 1 + k) = v_pos as i32;
+        }
+        if HAS_NULLS {
+            debug_assert!((orig_idx >> 3) < bits.len());
+            *b_base.add(orig_idx >> 3) = valid_byte;
+            valid_count += valid_byte.count_ones() as usize;
+        }
+    }
+    if HAS_NULLS {
+        debug_assert!(v_pos <= total_bytes);
+        debug_assert!(valid_count <= total_rows);
+    } else {
+        debug_assert_eq!(v_pos, total_bytes);
+        valid_count = total_rows;
+    }
+    values.set_len(v_pos);
+    offsets.set_len(total_rows + 1);
+    valid_count
+}
+
 fn fused_gather_strings(
-    mut col_chunks: Vec<ArrowColumn>,
+    col_chunks: Vec<ArrowColumn>,
     total_rows: usize,
     chunk_rows: usize,
     inv: &[u32],
     col_name: &str,
 ) -> Result<ArrayRef, ArrowError> {
     assert_eq!(inv.len(), total_rows);
-    for chunk in &mut col_chunks {
-        if let ArrowColumn::ConstStr { value, rows, .. } = *chunk {
-            *chunk = ArrowColumn::Str(RawStringColumn::new_repeated(rows, rows, value));
-        }
-    }
     let any_nulls = col_chunks.iter().any(|c| match c {
         ArrowColumn::Empty { rows, .. } => *rows > 0,
+        ArrowColumn::ConstStr { .. } => false,
         ArrowColumn::Str(s) => s.nulls.is_some(),
         _ => unreachable!("string column chunk"),
     });
     let total_bytes: usize = col_chunks
         .iter()
+        .try_fold(0usize, |acc, c| {
+            let len = match c {
+                ArrowColumn::Str(s) => s.values.len(),
+                ArrowColumn::ConstStr { value, rows, .. } => value.len().checked_mul(*rows)?,
+                ArrowColumn::Empty { .. } => 0,
+                _ => unreachable!("string column chunk"),
+            };
+            acc.checked_add(len)
+        })
+        .filter(|&n| i32::try_from(n).is_ok())
+        .ok_or_else(|| {
+            ArrowError::Io(format!(
+                "decoded column {col_name} exceeds 2 GiB in one batch"
+            ))
+        })?;
+    let views: Vec<StrChunkView<'_>> = col_chunks
+        .iter()
         .map(|c| match c {
-            ArrowColumn::Str(s) => s.values.len(),
-            ArrowColumn::Empty { .. } => 0,
+            ArrowColumn::ConstStr { value, .. } => StrChunkView::Const(value.as_bytes()),
+            ArrowColumn::Str(s) => StrChunkView::Str {
+                vals: s.values.as_ptr(),
+                offs: s.offsets.as_ptr(),
+                nulls: s.nulls.as_deref().map_or(std::ptr::null(), <[u8]>::as_ptr),
+                #[cfg(debug_assertions)]
+                vals_len: s.values.len(),
+                #[cfg(debug_assertions)]
+                offs_len: s.offsets.len(),
+                #[cfg(debug_assertions)]
+                nulls_len: s.nulls.as_deref().map_or(0, <[u8]>::len),
+                _marker: std::marker::PhantomData,
+            },
+            ArrowColumn::Empty { .. } => StrChunkView::Empty,
             _ => unreachable!("string column chunk"),
         })
-        .sum();
-    if i32::try_from(total_bytes).is_err() {
-        return Err(ArrowError::Io(format!(
-            "decoded column {col_name} exceeds 2 GiB in one batch"
-        )));
-    }
+        .collect();
     let mut values = Vec::<u8>::with_capacity(total_bytes);
     let mut offsets = Vec::<i32>::with_capacity(total_rows + 1);
     offsets.push(0);
     let is_pow2 = chunk_rows.is_power_of_two();
-    let shift = chunk_rows.trailing_zeros();
-    let mask = chunk_rows.saturating_sub(1);
     if !any_nulls {
-        let slices: Vec<(&[u8], &[i32])> = col_chunks
-            .iter()
-            .map(|c| match c {
-                ArrowColumn::Str(s) => (s.values.as_slice(), s.offsets.as_slice()),
-                _ => (&[][..], &[0i32][..]),
-            })
-            .collect();
         // SAFETY: `values` holds exact `total_bytes`, `offsets` holds `total_rows + 1`,
         // and `inv` is a bijection onto valid `(chunk_idx, local)` entries.
         unsafe {
-            let v_base = values.as_mut_ptr();
-            let o_base = offsets.as_mut_ptr();
-            let mut v_pos = 0usize;
-            for (orig_idx, &pos) in inv.iter().enumerate() {
-                let pos = pos as usize;
-                let (ci, local) = if is_pow2 {
-                    (pos >> shift, pos & mask)
-                } else {
-                    (pos / chunk_rows, pos % chunk_rows)
-                };
-                let (src_vals, src_offs) = *slices.get_unchecked(ci);
-                let lo = *src_offs.get_unchecked(local) as usize;
-                let hi = *src_offs.get_unchecked(local + 1) as usize;
-                let vlen = hi - lo;
-                if vlen != 0 {
-                    crate::simd::copy_short_nonoverlapping(
-                        src_vals.as_ptr().add(lo),
-                        v_base.add(v_pos),
-                        vlen,
-                    );
-                    v_pos += vlen;
-                }
-                *o_base.add(orig_idx + 1) = v_pos as i32;
+            if is_pow2 {
+                gather_str_rows::<true, false>(
+                    &views,
+                    inv,
+                    chunk_rows,
+                    total_bytes,
+                    &mut values,
+                    &mut offsets,
+                    &mut [],
+                );
+            } else {
+                gather_str_rows::<false, false>(
+                    &views,
+                    inv,
+                    chunk_rows,
+                    total_bytes,
+                    &mut values,
+                    &mut offsets,
+                    &mut [],
+                );
             }
-            debug_assert_eq!(v_pos, total_bytes);
-            values.set_len(v_pos);
-            offsets.set_len(total_rows + 1);
             return Ok(Arc::new(arrow_array::StringArray::new_unchecked(
                 arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
                 values.into(),
@@ -2274,59 +2468,31 @@ fn fused_gather_strings(
             )));
         }
     }
-    type StrChunkView<'a> = (&'a [u8], &'a [i32], Option<&'a [u8]>);
-    let slices: Vec<Option<StrChunkView<'_>>> = col_chunks
-        .iter()
-        .map(|c| match c {
-            ArrowColumn::Str(s) => Some((
-                s.values.as_slice(),
-                s.offsets.as_slice(),
-                s.nulls.as_deref(),
-            )),
-            ArrowColumn::Empty { .. } => None,
-            _ => unreachable!("string column chunk"),
-        })
-        .collect();
     let mut bits = vec![0u8; total_rows.div_ceil(8)];
-    let mut valid_count = 0usize;
     // SAFETY: `values` holds exact `total_bytes`, `offsets` holds `total_rows + 1`,
     // `bits` holds `total_rows.div_ceil(8)` zeroed bytes, and `inv` is a bijection.
     unsafe {
-        let v_base = values.as_mut_ptr();
-        let o_base = offsets.as_mut_ptr();
-        let b_base = bits.as_mut_ptr();
-        let mut v_pos = 0usize;
-        for (orig_idx, &pos) in inv.iter().enumerate() {
-            let pos = pos as usize;
-            let (ci, local) = if is_pow2 {
-                (pos >> shift, pos & mask)
-            } else {
-                (pos / chunk_rows, pos % chunk_rows)
-            };
-            if let Some((src_vals, src_offs, src_nulls)) = *slices.get_unchecked(ci) {
-                let valid = src_nulls
-                    .is_none_or(|nb| (*nb.get_unchecked(local >> 3) >> (local & 7)) & 1 != 0);
-                if valid {
-                    *b_base.add(orig_idx >> 3) |= 1 << (orig_idx & 7);
-                    valid_count += 1;
-                    let lo = *src_offs.get_unchecked(local) as usize;
-                    let hi = *src_offs.get_unchecked(local + 1) as usize;
-                    let vlen = hi - lo;
-                    if vlen != 0 {
-                        crate::simd::copy_short_nonoverlapping(
-                            src_vals.as_ptr().add(lo),
-                            v_base.add(v_pos),
-                            vlen,
-                        );
-                        v_pos += vlen;
-                    }
-                }
-            }
-            *o_base.add(orig_idx + 1) = v_pos as i32;
-        }
-        debug_assert!(v_pos <= total_bytes);
-        values.set_len(v_pos);
-        offsets.set_len(total_rows + 1);
+        let valid_count = if is_pow2 {
+            gather_str_rows::<true, true>(
+                &views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            )
+        } else {
+            gather_str_rows::<false, true>(
+                &views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            )
+        };
         let nulls = arrow_buffer::NullBuffer::new_unchecked(
             arrow_buffer::BooleanBuffer::new(arrow_buffer::Buffer::from_vec(bits), 0, total_rows),
             total_rows - valid_count,
@@ -3616,6 +3782,183 @@ mod tests {
         assert_eq!(arr.value(5), "hello");
         assert_eq!(arr.value(6), "");
         assert_eq!(arr.value(11), "past-capacity");
+
+        // Lazy null bitmap creation followed by sequential pushes across
+        // multiple bitmap byte boundaries past initial capacity.
+        let mut grown = RawStringColumn::new(3, 0, "head");
+        grown.push(1, "one");
+        grown.push(3, "gap3");
+        for row in 4..20 {
+            grown.push(row, if row % 3 == 0 { "" } else { "v" });
+        }
+        let arr = grown.finish();
+        let expected_vals: Vec<Option<&str>> = (0..20)
+            .map(|row| match row {
+                0 => Some("head"),
+                1 => Some("one"),
+                2 => None,
+                3 => Some("gap3"),
+                r if r % 3 == 0 => Some(""),
+                _ => Some("v"),
+            })
+            .collect();
+        let expected = StringArray::from(expected_vals);
+        assert_eq!(arr.values().as_slice(), expected.values().as_slice());
+        assert_eq!(arr.offsets().as_ref(), expected.offsets().as_ref());
+        assert_eq!(arr.null_count(), expected.null_count());
+        assert_eq!(
+            arr.nulls().unwrap().buffer().as_slice(),
+            expected.nulls().unwrap().buffer().as_slice()
+        );
+    }
+
+    #[test]
+    fn fused_gather_strings_exact_layout_across_chunk_shapes_and_tails() {
+        let make_const = |value: &'static str, rows: usize| ArrowColumn::ConstStr {
+            value,
+            capacity: rows,
+            rows,
+        };
+        let make_empty = |rows: usize| ArrowColumn::Empty {
+            dtype: IdsDType::Str,
+            capacity: rows,
+            rows,
+        };
+        let make_str = |vals: &[Option<&str>]| {
+            let mut col: Option<RawStringColumn> = None;
+            for (i, v) in vals.iter().enumerate() {
+                if let Some(s) = v {
+                    match &mut col {
+                        Some(c) => c.push(i, s),
+                        None => col = Some(RawStringColumn::new(vals.len(), i, s)),
+                    }
+                }
+            }
+            let mut c = col.expect("at least one non-null value");
+            c.finish_rows(vals.len());
+            ArrowColumn::Str(c)
+        };
+        let assert_exact = |got_arr: ArrayRef, expected_vals: &[Option<&str>]| {
+            let got = got_arr.as_string::<i32>();
+            let want = StringArray::from(expected_vals.to_vec());
+            assert_eq!(got.len(), want.len());
+            assert_eq!(got.values().as_slice(), want.values().as_slice());
+            assert_eq!(got.offsets().as_ref(), want.offsets().as_ref());
+            assert_eq!(got.null_count(), want.null_count());
+            match (got.nulls(), want.nulls()) {
+                (Some(gn), Some(wn)) => {
+                    assert_eq!(gn.buffer().as_slice(), wn.buffer().as_slice());
+                }
+                (None, None) => {}
+                (g, w) => panic!("null buffer presence mismatch: got={g:?} want={w:?}"),
+            }
+        };
+
+        // Test both power-of-2 and non-power-of-2 chunk sizes, with tails covering
+        // 0..=7 mod 8, mixing ConstStr, empty ConstStr, dense Str, sparse Str, and Empty.
+        for chunk_rows in [1usize, 3, 4, 5, 7, 8, 9, 13, 16] {
+            for tail_rows in [0usize, 1, 2, 3, 4, 5, 6, 7] {
+                if tail_rows > chunk_rows {
+                    continue;
+                }
+                let mut chunks = Vec::new();
+                let mut flat: Vec<Option<&str>> = Vec::new();
+                // Chunk 0: non-empty ConstStr
+                chunks.push(make_const("HONDA", chunk_rows));
+                flat.extend(std::iter::repeat_n(Some("HONDA"), chunk_rows));
+                // Chunk 1: dense Str (no nulls, includes empty string)
+                let dense_src: Vec<Option<&str>> = (0..chunk_rows)
+                    .map(|i| Some(if i % 3 == 0 { "" } else { "FORD" }))
+                    .collect();
+                chunks.push(make_str(&dense_src));
+                flat.extend(dense_src);
+                // Chunk 2: empty-string ConstStr
+                chunks.push(make_const("", chunk_rows));
+                flat.extend(std::iter::repeat_n(Some(""), chunk_rows));
+                // Chunk 3: all-null Empty
+                chunks.push(make_empty(chunk_rows));
+                flat.extend(std::iter::repeat_n(None, chunk_rows));
+                // Chunk 4: sparse Str with nulls and multi-length strings
+                let sparse_src: Vec<Option<&str>> = (0..chunk_rows)
+                    .map(|i| match i % 4 {
+                        0 => Some("A"),
+                        1 => None,
+                        2 => Some("LONG_STRING_OVER_SIXTEEN_BYTES"),
+                        _ => Some(""),
+                    })
+                    .collect();
+                chunks.push(make_str(&sparse_src));
+                flat.extend(sparse_src);
+                // Optional short trailing chunk
+                if tail_rows > 0 {
+                    let tail_src: Vec<Option<&str>> = (0..tail_rows)
+                        .map(|i| (i % 2 == 0).then_some("TAIL"))
+                        .collect();
+                    chunks.push(make_str(&tail_src));
+                    flat.extend(tail_src);
+                }
+
+                let total = flat.len();
+                // Deterministic bijection scrambling across chunks so each 8-row group mixes kinds.
+                let stride_perm: Vec<u32> =
+                    (0..total).map(|i| ((i * 7 + 3) % total) as u32).collect();
+                let is_bijection = stride_perm
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == total;
+                let inv: Vec<u32> = if is_bijection {
+                    stride_perm
+                } else {
+                    (0..total).rev().map(|i| i as u32).collect()
+                };
+                let expected: Vec<Option<&str>> = inv.iter().map(|&p| flat[p as usize]).collect();
+                let got = fused_gather_strings(chunks, total, chunk_rows, &inv, "mixed")
+                    .expect("gather mixed");
+                assert_exact(got, &expected);
+            }
+        }
+
+        // Dense (!any_nulls) path with ConstStr + Str across pow2 and non-pow2 chunk_rows
+        // and total_rows not divisible by 8 (tails of 1, 3, 7, plus exact multiple 0 and 8).
+        for (chunk_rows, tail_rows) in [(4usize, 0usize), (4, 1), (4, 3), (5, 2), (7, 4), (8, 7)] {
+            let mut chunks = vec![
+                make_const("ALPHA", chunk_rows),
+                make_const("BETA_VALUE", chunk_rows),
+            ];
+            let mut flat = vec![Some("ALPHA"); chunk_rows];
+            flat.extend(std::iter::repeat_n(Some("BETA_VALUE"), chunk_rows));
+            if tail_rows > 0 {
+                let tail_src: Vec<Option<&str>> = (0..tail_rows)
+                    .map(|i| Some(if i % 2 == 0 { "Z" } else { "" }))
+                    .collect();
+                chunks.push(make_str(&tail_src));
+                flat.extend(tail_src);
+            }
+            let total = flat.len();
+            let inv: Vec<u32> = (0..total).rev().map(|i| i as u32).collect();
+            let expected: Vec<Option<&str>> = inv.iter().map(|&p| flat[p as usize]).collect();
+            let got = fused_gather_strings(chunks, total, chunk_rows, &inv, "dense")
+                .expect("gather dense");
+            assert_exact(got, &expected);
+        }
+
+        // Empty batch (total_rows == 0).
+        let empty =
+            fused_gather_strings(vec![make_empty(0)], 0, 0, &[], "empty").expect("gather empty");
+        assert_exact(empty, &[]);
+
+        // Exact 0-row tail when mixing ConstStr and Empty, checking overflow guard without allocation.
+        let err = fused_gather_strings(
+            vec![make_const("abcd", (i32::MAX as usize / 4) + 1)],
+            0,
+            1,
+            &[],
+            "huge",
+        )
+        .expect_err("must reject > 2 GiB ConstStr");
+        assert!(err.to_string().contains("exceeds 2 GiB"), "err={err}");
     }
 
     #[test]
