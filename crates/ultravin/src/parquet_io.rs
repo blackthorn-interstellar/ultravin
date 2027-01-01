@@ -1111,7 +1111,12 @@ impl ParquetSink {
             }
             rows += total;
             let schema = batch.schema();
+            let parquet_schema = file.schema_descr();
+            let props = file.properties();
             let num_cols = schema.fields().len();
+            let direct_eligible: Vec<bool> = (0..num_cols)
+                .map(|i| can_encode_plain_direct(schema.field(i), &parquet_schema.column(i), props))
+                .collect();
             let n_slices = total.div_ceil(step);
             let mut slices = Vec::with_capacity(n_slices);
             let mut tasks = Vec::with_capacity(n_slices * num_cols);
@@ -1131,23 +1136,35 @@ impl ParquetSink {
                     tasks.push((slice_idx, col_idx, writer));
                 }
             }
-            let encoded: Vec<(usize, usize, ArrowColumnChunk)> = encoders
+            let encoded: Vec<(usize, usize, EncodedChunk)> = encoders
                 .install(|| {
                     tasks
                         .into_par_iter()
                         .map(|(slice_idx, col_idx, mut writer)| {
                             let slice = &slices[slice_idx];
-                            for leaf in
-                                compute_leaves(schema.field(col_idx), slice.column(col_idx))?
-                            {
+                            let field = schema.field(col_idx);
+                            if direct_eligible[col_idx] {
+                                let descr = parquet_schema.column(col_idx);
+                                if let Some(chunk) = encode_plain_direct(
+                                    slice.column(col_idx),
+                                    field,
+                                    &descr,
+                                    props,
+                                )? {
+                                    return Ok((slice_idx, col_idx, chunk));
+                                }
+                            }
+                            for leaf in compute_leaves(field, slice.column(col_idx))? {
                                 writer.write(&leaf)?;
                             }
-                            writer.close().map(|chunk| (slice_idx, col_idx, chunk))
+                            writer
+                                .close()
+                                .map(|chunk| (slice_idx, col_idx, EncodedChunk::Arrow(chunk)))
                         })
                         .collect::<Result<_, _>>()
                 })
                 .map_err(|e| ParquetError::Io(format!("encoding column: {e}")))?;
-            let mut ordered: Vec<Vec<Option<ArrowColumnChunk>>> = (0..n_slices)
+            let mut ordered: Vec<Vec<Option<EncodedChunk>>> = (0..n_slices)
                 .map(|_| (0..num_cols).map(|_| None).collect())
                 .collect();
             for (slice_idx, col_idx, chunk) in encoded {
@@ -1748,18 +1765,60 @@ fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
     flush_bit_packed(buf, &mut bp_bytes, &mut bp_groups);
 }
 
-fn compress_page_buf(
-    buf: Vec<u8>,
+/// Upper bound on uncompressed bytes for a single direct `PLAIN` DataPage v1
+/// so Snappy worst-case output (`32 + n + n / 6`) stays well under `i32::MAX`
+/// for `PageLocation::compressed_page_size`.
+const DIRECT_PLAIN_MAX_BYTES: usize = 1024 * 1024 * 1024;
+
+fn can_encode_plain_direct(field: &Field, descr: &ColumnDescPtr, props: &WriterProperties) -> bool {
+    let type_ok = match field.data_type() {
+        DataType::Utf8 => {
+            descr.physical_type() == ParquetType::BYTE_ARRAY
+                && (descr.logical_type_ref() == Some(&LogicalType::String)
+                    || descr.converted_type() == ConvertedType::UTF8)
+        }
+        DataType::UInt64 => {
+            descr.physical_type() == ParquetType::INT64
+                && (matches!(
+                    descr.logical_type_ref(),
+                    Some(LogicalType::Integer(int)) if int.bit_width == 64 && !int.is_signed
+                ) || descr.converted_type() == ConvertedType::UINT_64)
+        }
+        _ => false,
+    };
+    let def_ok = if field.is_nullable() {
+        descr.max_def_level() == 1
+    } else {
+        descr.max_def_level() == 0
+    };
+    type_ok
+        && def_ok
+        && descr.max_rep_level() == 0
+        && props.writer_version() == WriterVersion::PARQUET_1_0
+        && !props.dictionary_enabled(descr.path())
+        && props
+            .encoding(descr.path())
+            .is_none_or(|e| e == Encoding::PLAIN)
+        && props.statistics_enabled(descr.path()) == EnabledStatistics::None
+        && props.bloom_filter_properties(descr.path()).is_none()
+        && matches!(
+            props.compression(descr.path()),
+            Compression::SNAPPY | Compression::UNCOMPRESSED
+        )
+}
+
+fn compress_page_slice(
+    buf: &[u8],
     compression: Compression,
     encoder: &mut Option<snap::raw::Encoder>,
 ) -> WriteResult<(Vec<u8>, usize)> {
     let uncompressed_size = buf.len();
     match compression {
-        Compression::UNCOMPRESSED => Ok((buf, uncompressed_size)),
+        Compression::UNCOMPRESSED => Ok((buf.to_vec(), uncompressed_size)),
         Compression::SNAPPY => {
             let enc = encoder.get_or_insert_with(snap::raw::Encoder::new);
             let out = enc
-                .compress_vec(&buf)
+                .compress_vec(buf)
                 .map_err(|e| parquet::errors::ParquetError::General(format!("snappy: {e}")))?;
             Ok((out, uncompressed_size))
         }
@@ -1767,6 +1826,253 @@ fn compress_page_buf(
             "unsupported direct compression codec: {other}"
         ))),
     }
+}
+
+fn compress_page_buf(
+    buf: Vec<u8>,
+    compression: Compression,
+    encoder: &mut Option<snap::raw::Encoder>,
+) -> WriteResult<(Vec<u8>, usize)> {
+    if compression == Compression::UNCOMPRESSED {
+        let uncompressed_size = buf.len();
+        return Ok((buf, uncompressed_size));
+    }
+    compress_page_slice(&buf, compression, encoder)
+}
+
+fn finish_plain_page(
+    data_bytes: Vec<u8>,
+    uncompressed_size: usize,
+    total_rows: usize,
+    compression: Compression,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> WriteResult<EncodedChunk> {
+    let mut tracked = TrackedWrite::new(Vec::new());
+    let data_spec = {
+        let mut page_writer = SerializedPageWriter::new(&mut tracked);
+        let data_page = CompressedPage::new(
+            Page::DataPage {
+                buf: data_bytes.into(),
+                num_values: total_rows as u32,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+            uncompressed_size,
+        );
+        let data_spec = page_writer.write_page(data_page)?;
+        page_writer.close()?;
+        data_spec
+    };
+    let bytes = tracked.into_inner()?;
+    let encodings = [Encoding::PLAIN, Encoding::RLE];
+    let metadata = ColumnChunkMetaData::builder(descr.clone())
+        .set_compression(compression)
+        .set_encodings_mask(EncodingMask::new_from_encodings(encodings.iter()))
+        .set_page_encoding_stats(vec![PageEncodingStats {
+            page_type: PageType::DATA_PAGE,
+            encoding: Encoding::PLAIN,
+            count: 1,
+        }])
+        .set_total_compressed_size(data_spec.compressed_size as i64)
+        .set_total_uncompressed_size(data_spec.uncompressed_size as i64)
+        .set_num_values(total_rows as i64)
+        .set_data_page_offset(data_spec.offset as i64)
+        .build()?;
+    let offset_index = (!props.offset_index_disabled()).then(|| OffsetIndexMetaData {
+        page_locations: vec![PageLocation {
+            offset: data_spec.offset as i64,
+            compressed_page_size: data_spec.compressed_size as i32,
+            first_row_index: 0,
+        }],
+        unencoded_byte_array_data_bytes: None,
+    });
+    Ok(EncodedChunk::Raw {
+        bytes,
+        close: ColumnCloseResult {
+            bytes_written: data_spec.bytes_written,
+            rows_written: total_rows as u64,
+            metadata,
+            bloom_filter: None,
+            column_index: None,
+            offset_index,
+        },
+    })
+}
+
+fn def_level_page_buf(col: &dyn Array, max_def_level: i16, plain_len: usize) -> Vec<u8> {
+    if max_def_level == 0 {
+        return Vec::with_capacity(plain_len);
+    }
+    let len = col.len();
+    let null_count = col.null_count();
+    let mut def = DefLevelRle::new(16usize.saturating_add(plain_len));
+    if null_count == 0 {
+        def.push_run(1, len);
+    } else if null_count == len {
+        def.push_run(0, len);
+    } else {
+        let nulls = col.nulls().expect("null_count > 0");
+        let mut pos = 0usize;
+        for (run_start, run_end) in nulls.valid_slices() {
+            if run_start > pos {
+                def.push_run(0, run_start - pos);
+            }
+            def.push_run(1, run_end - run_start);
+            pos = run_end;
+        }
+        if pos < len {
+            def.push_run(0, len - pos);
+        }
+    }
+    def.finish()
+}
+
+/// Directly encode a flat `Utf8` or `UInt64` column with dictionary encoding
+/// disabled as a single DataPage v1 (`PLAIN`, optional `RLE` def levels, no
+/// statistics). Returns `Ok(None)` when the column is empty, ineligible, or
+/// exceeds [`DIRECT_PLAIN_MAX_BYTES`] so the caller falls back to
+/// [`ArrowColumnWriter`].
+fn encode_plain_direct(
+    col: &ArrayRef,
+    field: &Field,
+    descr: &ColumnDescPtr,
+    props: &WriterProperties,
+) -> WriteResult<Option<EncodedChunk>> {
+    let len = col.len();
+    if len == 0 || u32::try_from(len).is_err() {
+        return Ok(None);
+    }
+    let max_def_level = descr.max_def_level();
+    let null_count = col.null_count();
+    if max_def_level == 0 && null_count != 0 {
+        return Ok(None);
+    }
+    let compression = props.compression(descr.path());
+    let mut snappy = None;
+
+    let (data_bytes, uncompressed_size) = match field.data_type() {
+        DataType::Utf8 => {
+            let arr = col.as_string::<i32>();
+            let offsets = arr.value_offsets();
+            let data = arr.value_data();
+            let data_bytes_len = if null_count == 0 {
+                (offsets[len] as usize) - (offsets[0] as usize)
+            } else if null_count == len {
+                0
+            } else {
+                let nulls = arr.nulls().expect("null_count > 0");
+                let mut sum = 0usize;
+                for (run_start, run_end) in nulls.valid_slices() {
+                    sum += (offsets[run_end] as usize) - (offsets[run_start] as usize);
+                }
+                sum
+            };
+            let non_null = len - null_count;
+            let Some(plain_len) = non_null
+                .checked_mul(4)
+                .and_then(|prefix| prefix.checked_add(data_bytes_len))
+            else {
+                return Ok(None);
+            };
+            if plain_len > DIRECT_PLAIN_MAX_BYTES {
+                return Ok(None);
+            }
+            let mut page_buf = def_level_page_buf(arr, max_def_level, plain_len);
+            if null_count == 0 {
+                let mut start = offsets[0] as usize;
+                for &end_i32 in &offsets[1..=len] {
+                    let end = end_i32 as usize;
+                    let s_len = (end - start) as u32;
+                    page_buf.extend_from_slice(&s_len.to_le_bytes());
+                    page_buf.extend_from_slice(&data[start..end]);
+                    start = end;
+                }
+            } else if null_count < len {
+                let nulls = arr.nulls().expect("null_count > 0");
+                for (run_start, run_end) in nulls.valid_slices() {
+                    let mut start = offsets[run_start] as usize;
+                    for &end_i32 in &offsets[run_start + 1..=run_end] {
+                        let end = end_i32 as usize;
+                        let s_len = (end - start) as u32;
+                        page_buf.extend_from_slice(&s_len.to_le_bytes());
+                        page_buf.extend_from_slice(&data[start..end]);
+                        start = end;
+                    }
+                }
+            }
+            if page_buf.len() > DIRECT_PLAIN_MAX_BYTES {
+                return Ok(None);
+            }
+            compress_page_buf(page_buf, compression, &mut snappy)?
+        }
+        DataType::UInt64 => {
+            let arr = col.as_primitive::<arrow_array::types::UInt64Type>();
+            let values = arr.values();
+            let non_null = len - null_count;
+            let Some(plain_len) = non_null.checked_mul(std::mem::size_of::<u64>()) else {
+                return Ok(None);
+            };
+            if plain_len > DIRECT_PLAIN_MAX_BYTES {
+                return Ok(None);
+            }
+            // Fast path: non-nullable little-endian values compress straight
+            // from the Arrow buffer with zero intermediate copy.
+            #[cfg(target_endian = "little")]
+            if max_def_level == 0 && null_count == 0 {
+                let raw = &values.inner().as_slice()[..plain_len];
+                compress_page_slice(raw, compression, &mut snappy)?
+            } else {
+                let mut page_buf = def_level_page_buf(arr, max_def_level, plain_len);
+                let raw = &values.inner().as_slice()[..len * std::mem::size_of::<u64>()];
+                if null_count == 0 {
+                    page_buf.extend_from_slice(raw);
+                } else if null_count < len {
+                    let nulls = arr.nulls().expect("null_count > 0");
+                    for (run_start, run_end) in nulls.valid_slices() {
+                        page_buf.extend_from_slice(&raw[run_start * 8..run_end * 8]);
+                    }
+                }
+                if page_buf.len() > DIRECT_PLAIN_MAX_BYTES {
+                    return Ok(None);
+                }
+                compress_page_buf(page_buf, compression, &mut snappy)?
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let mut page_buf = def_level_page_buf(arr, max_def_level, plain_len);
+                if null_count == 0 {
+                    for &v in values.iter() {
+                        page_buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                } else if null_count < len {
+                    let nulls = arr.nulls().expect("null_count > 0");
+                    for (run_start, run_end) in nulls.valid_slices() {
+                        for &v in &values[run_start..run_end] {
+                            page_buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                if page_buf.len() > DIRECT_PLAIN_MAX_BYTES {
+                    return Ok(None);
+                }
+                compress_page_buf(page_buf, compression, &mut snappy)?
+            }
+        }
+        _ => return Ok(None),
+    };
+
+    finish_plain_page(
+        data_bytes,
+        uncompressed_size,
+        len,
+        compression,
+        descr,
+        props,
+    )
+    .map(Some)
 }
 
 /// Compact PLAIN-layout dictionary + open-addressed FxHash table with a 1-entry
@@ -4938,6 +5244,369 @@ mod tests {
             WriterProperties::builder()
                 .set_compression(Compression::SNAPPY)
                 .set_statistics_enabled(EnabledStatistics::Chunk)
+                .build(),
+        );
+    }
+
+    #[test]
+    fn encode_plain_direct_matches_arrow_writer_and_metadata() {
+        use parquet::file::writer::SerializedFileWriter;
+
+        let make_props = |compression: Compression, offset_index_disabled: bool| {
+            let mut b = WriterProperties::builder()
+                .set_compression(compression)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .set_offset_index_disabled(offset_index_disabled);
+            for name in ["vin", VEHICLE_ID, "vin_nn", "id_null"] {
+                b = b.set_column_dictionary_enabled(ColumnPath::from(name), false);
+            }
+            b.build()
+        };
+
+        let check_batches = |batches: &[RecordBatch],
+                             sub_row_group: usize,
+                             compression: Compression,
+                             offset_index_disabled: bool| {
+            let schema = batches[0].schema();
+            let props = make_props(compression, offset_index_disabled);
+            let dir = Scratch::new();
+
+            // Reference file via ArrowWriter with the same row-group slicing.
+            let ref_path = dir.join("ref.parquet");
+            let mut expected_rg_rows = Vec::new();
+            {
+                let mut w = ArrowWriter::try_new(
+                    File::create(&ref_path).unwrap(),
+                    schema.clone(),
+                    Some(props.clone()),
+                )
+                .unwrap();
+                for b in batches {
+                    let mut off = 0;
+                    while off < b.num_rows() {
+                        let len = sub_row_group.min(b.num_rows() - off);
+                        let slice = b.slice(off, len);
+                        expected_rg_rows.push(len as i64);
+                        w.write(&slice).unwrap();
+                        w.flush().unwrap();
+                        off += len;
+                    }
+                }
+                w.close().unwrap();
+            }
+
+            // Direct file via write_chunked_parallel (which uses encode_plain_direct).
+            let direct_path = dir.join("direct.parquet");
+            let encoders = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("pool");
+            let sink =
+                ParquetSink::with_props(schema.clone(), &direct_path, props.clone(), None).unwrap();
+            let expected_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            let (written_rows, written) = sink
+                .write_chunked_parallel(batches.iter().cloned().map(Ok), sub_row_group, &encoders)
+                .expect("write");
+            assert_eq!(written_rows, expected_rows);
+            written.install().expect("install");
+
+            let reader_opts = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+            let ref_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                File::open(&ref_path).unwrap(),
+                reader_opts.clone(),
+            )
+            .unwrap();
+            let direct_builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                File::open(&direct_path).unwrap(),
+                reader_opts,
+            )
+            .unwrap();
+            assert_eq!(ref_builder.schema(), direct_builder.schema());
+            let ref_meta = ref_builder.metadata();
+            let direct_meta = direct_builder.metadata();
+            assert_eq!(direct_meta.num_row_groups(), expected_rg_rows.len());
+            assert_eq!(ref_meta.num_row_groups(), direct_meta.num_row_groups());
+
+            for (rg_idx, &rg_rows) in expected_rg_rows.iter().enumerate() {
+                let ref_rg = ref_meta.row_group(rg_idx);
+                let direct_rg = direct_meta.row_group(rg_idx);
+                assert_eq!(direct_rg.num_rows(), rg_rows);
+                assert_eq!(ref_rg.num_rows(), direct_rg.num_rows());
+                for col_idx in 0..schema.fields().len() {
+                    let dm = direct_rg.column(col_idx);
+                    let rm = ref_rg.column(col_idx);
+                    assert_eq!(dm.num_values(), rm.num_values());
+                    assert_eq!(dm.compression(), compression);
+                    assert!(dm.statistics().is_none());
+                    assert!(dm.dictionary_page_offset().is_none());
+                    assert!(dm.data_page_offset() >= 0);
+                    let encs: Vec<Encoding> = dm.encodings().collect();
+                    assert!(encs.contains(&Encoding::PLAIN), "{encs:?}");
+                    assert!(encs.contains(&Encoding::RLE), "{encs:?}");
+                    assert!(!encs.contains(&Encoding::RLE_DICTIONARY), "{encs:?}");
+                }
+            }
+
+            if offset_index_disabled || direct_meta.num_row_groups() == 0 {
+                assert_eq!(
+                    direct_meta.offset_index().is_some(),
+                    ref_meta.offset_index().is_some()
+                );
+                if offset_index_disabled {
+                    assert!(direct_meta.offset_index().is_none());
+                }
+            } else {
+                let oi = direct_meta.offset_index().expect("offset index");
+                assert_eq!(oi.len(), direct_meta.num_row_groups());
+                for (rg_idx, cols) in oi.iter().enumerate() {
+                    assert_eq!(cols.len(), schema.fields().len());
+                    for (col_idx, idx) in cols.iter().enumerate() {
+                        let dm = direct_meta.row_group(rg_idx).column(col_idx);
+                        assert_eq!(idx.page_locations.len(), 1);
+                        let loc = &idx.page_locations[0];
+                        assert_eq!(loc.offset, dm.data_page_offset());
+                        assert_eq!(loc.first_row_index, 0);
+                        assert!(loc.compressed_page_size > 0);
+                    }
+                }
+            }
+
+            let got = read_all(&direct_path);
+            let want = read_all(&ref_path);
+            assert_eq!(got, want);
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("vin", DataType::Utf8, true),
+            Field::new(VEHICLE_ID, DataType::UInt64, false),
+            Field::new("vin_nn", DataType::Utf8, false),
+            Field::new("id_null", DataType::UInt64, true),
+        ]));
+
+        // Single-value/edge cases: empty string, multibyte UTF-8, embedded NUL,
+        // leading/trailing/alternating nulls, and extreme u64 bit patterns.
+        let mixed_vins = StringArray::from(vec![
+            None,
+            Some("1HGCM82633A004352"),
+            Some(""),
+            Some("café🚗日本語"),
+            None,
+            None,
+            Some("a\0b"),
+            Some("JH4KA8260MC000000"),
+            None,
+        ]);
+        let mixed_ids = UInt64Array::from(vec![
+            0,
+            1,
+            42,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+            7,
+            9,
+        ]);
+        let nn_vins = StringArray::from(vec![
+            "VIN00000000000001",
+            "",
+            "2T1BURHE0JC000002",
+            "é",
+            "🚀",
+            "abc\0def",
+            "5YJ3E1EA7KF000003",
+            "ZZZ",
+            "12345678901234567",
+        ]);
+        let null_ids = UInt64Array::from(vec![
+            Some(0),
+            None,
+            None,
+            Some(u64::MAX),
+            Some(12345),
+            None,
+            Some(i64::MAX as u64 + 1),
+            None,
+            Some(99),
+        ]);
+        let edge_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(mixed_vins) as ArrayRef,
+                Arc::new(mixed_ids) as ArrayRef,
+                Arc::new(nn_vins) as ArrayRef,
+                Arc::new(null_ids) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        // All-null batch (for nullable columns) + sliced non-zero-offset batch.
+        let all_null_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![None::<&str>; 10])) as ArrayRef,
+                Arc::new(UInt64Array::from((0..10u64).collect::<Vec<_>>())) as ArrayRef,
+                Arc::new(StringArray::from(vec!["x"; 10])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![None::<u64>; 10])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let sliced_batch = edge_batch.slice(2, 5);
+
+        // Multi-sub-row-group batch (150 rows split at 32 -> 5 row groups).
+        let big_vins: Vec<Option<String>> = (0..150)
+            .map(|i| {
+                if i % 13 == 0 {
+                    None
+                } else {
+                    Some(format!("1FA6P8CF{i:09}"))
+                }
+            })
+            .collect();
+        let big_nn_vins: Vec<String> = (0..150).map(|i| format!("1FA6P8CF{i:09}")).collect();
+        let big_ids: Vec<u64> = (0..150).map(|i| i as u64 * 1_000_003).collect();
+        let big_null_ids: Vec<Option<u64>> = (0..150)
+            .map(|i| (i % 7 != 0).then_some(i as u64 * 997))
+            .collect();
+        let big_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(big_vins)) as ArrayRef,
+                Arc::new(UInt64Array::from(big_ids)) as ArrayRef,
+                Arc::new(StringArray::from(big_nn_vins)) as ArrayRef,
+                Arc::new(UInt64Array::from(big_null_ids)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+        for compression in [Compression::SNAPPY, Compression::UNCOMPRESSED] {
+            for offset_index_disabled in [false, true] {
+                check_batches(
+                    std::slice::from_ref(&empty_batch),
+                    32,
+                    compression,
+                    offset_index_disabled,
+                );
+                check_batches(
+                    &[
+                        edge_batch.clone(),
+                        all_null_batch.clone(),
+                        sliced_batch.clone(),
+                    ],
+                    32,
+                    compression,
+                    offset_index_disabled,
+                );
+                check_batches(
+                    std::slice::from_ref(&big_batch),
+                    32,
+                    compression,
+                    offset_index_disabled,
+                );
+            }
+        }
+
+        // Direct helper returns None on empty arrays and rejects ineligible configs.
+        let dir = Scratch::new();
+        let base_props = make_props(Compression::SNAPPY, false);
+        let arrow = ArrowWriter::try_new(
+            File::create(dir.join("tmp_plain.parquet")).unwrap(),
+            schema.clone(),
+            Some(base_props.clone()),
+        )
+        .unwrap();
+        let (file, _): (SerializedFileWriter<File>, _) = arrow.into_serialized_writer().unwrap();
+        for i in 0..schema.fields().len() {
+            let descr = file.schema_descr().column(i);
+            assert!(can_encode_plain_direct(
+                schema.field(i),
+                &descr,
+                &base_props
+            ));
+            assert!(encode_plain_direct(
+                empty_batch.column(i),
+                schema.field(i),
+                &descr,
+                &base_props
+            )
+            .unwrap()
+            .is_none());
+        }
+
+        let check_ineligible = |field: Field, props: WriterProperties| {
+            let s = Arc::new(Schema::new(vec![field.clone()]));
+            let a = ArrowWriter::try_new(
+                File::create(dir.join("inelig_plain.parquet")).unwrap(),
+                s,
+                Some(props.clone()),
+            )
+            .unwrap();
+            let (f, _) = a.into_serialized_writer().unwrap();
+            let descr = f.schema_descr().column(0);
+            assert!(!can_encode_plain_direct(&field, &descr, &props));
+        };
+        let utf8 = Field::new("vin", DataType::Utf8, true);
+        let u64f = Field::new(VEHICLE_ID, DataType::UInt64, false);
+        check_ineligible(
+            Field::new("i32", DataType::Int32, false),
+            base_props.clone(),
+        );
+        check_ineligible(
+            Field::new("large", DataType::LargeUtf8, true),
+            base_props.clone(),
+        );
+        check_ineligible(
+            utf8.clone(),
+            WriterProperties::builder()
+                .set_compression(Compression::LZ4_RAW)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_column_dictionary_enabled(ColumnPath::from("vin"), false)
+                .build(),
+        );
+        check_ineligible(
+            utf8.clone(),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_column_dictionary_enabled(ColumnPath::from("vin"), true)
+                .build(),
+        );
+        check_ineligible(
+            utf8.clone(),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::Chunk)
+                .set_column_dictionary_enabled(ColumnPath::from("vin"), false)
+                .build(),
+        );
+        check_ineligible(
+            utf8.clone(),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_writer_version(WriterVersion::PARQUET_2_0)
+                .set_column_dictionary_enabled(ColumnPath::from("vin"), false)
+                .build(),
+        );
+        check_ineligible(
+            u64f.clone(),
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_column_dictionary_enabled(ColumnPath::from(VEHICLE_ID), false)
+                .set_column_encoding(ColumnPath::from(VEHICLE_ID), Encoding::DELTA_BINARY_PACKED)
+                .build(),
+        );
+        check_ineligible(
+            utf8,
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_column_dictionary_enabled(ColumnPath::from("vin"), false)
+                .set_column_bloom_filter_enabled(ColumnPath::from("vin"), true)
                 .build(),
         );
     }
