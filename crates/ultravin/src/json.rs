@@ -1003,12 +1003,13 @@ pub(crate) fn encode_raw_flat_into<'a>(
     if out.is_empty() {
         out.reserve((placed_count + mask.count_ones() as usize) * 48 + 256);
     }
+    let mut ec_buf = [0i32; 16];
     write_header_fields(
         &raw.vin,
         &raw.wmi,
         &raw.descriptor,
         raw.model_year,
-        &raw.error_codes,
+        raw.error_codes.write_to(&mut ec_buf),
         raw.check_digit_valid,
         &raw.corrected_vin,
         out,
@@ -1268,12 +1269,13 @@ fn encode_raw_full_with_defaults_into_sink<'a, S: JsonSink>(
     };
     let templates = db.json_elements();
     let items = raw.items;
+    let mut ec_buf = [0i32; 16];
     cursor.write_header_cursor(
         &raw.vin,
         &raw.wmi,
         &raw.descriptor,
         raw.model_year,
-        &raw.error_codes,
+        raw.error_codes.write_to(&mut ec_buf),
         raw.check_digit_valid,
         &raw.corrected_vin,
     );
@@ -1422,12 +1424,13 @@ fn count_raw_full_with_lens<'a>(
     }
 
     let mut header_sink = CountSink { len: 0 };
+    let mut ec_buf = [0i32; 16];
     header_sink.write_header_cursor(
         &raw.vin,
         &raw.wmi,
         &raw.descriptor,
         raw.model_year,
-        &raw.error_codes,
+        raw.error_codes.write_to(&mut ec_buf),
         raw.check_digit_valid,
         &raw.corrected_vin,
     );
@@ -2866,7 +2869,7 @@ mod tests {
             wmi: "é\t".into(),
             descriptor: "\r\n".into(),
             model_year: Some(-1980),
-            error_codes: vec![1, 7, 400],
+            error_codes: crate::errors::ErrorCodes::from_codes(&[1, 7, 400]),
             check_digit_valid: false,
             corrected_vin: "\u{2028}".into(),
             items: [114, 5000, -1, 1, 2, 3, 114, 114]
@@ -3393,7 +3396,7 @@ mod tests {
                     wmi: "1HG".into(),
                     descriptor: "CM8263".into(),
                     model_year: Some(2003),
-                    error_codes: vec![0],
+                    error_codes: crate::errors::ErrorCodes::from_codes(&[0]),
                     check_digit_valid: true,
                     corrected_vin: String::new(),
                     items: Vec::new(),

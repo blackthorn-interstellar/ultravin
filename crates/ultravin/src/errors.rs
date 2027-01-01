@@ -156,8 +156,8 @@ const ADDL_ERR_5: &str = "The error positions are indicated by ! in Suggested VI
 /// Computed error state for one decode pass.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ErrorState {
-    /// Sorted error codes (the element-143 CSV / `error_codes` list).
-    pub codes: Vec<i32>,
+    /// Sorted error codes packed as a `u16` bitmask (bits `0..=14` -> `0..=14`, bit `15` -> `400`).
+    pub(crate) codes: ErrorCodes,
     /// element 142 (suggested/corrected VIN), after the invalid-char `!` stamp.
     pub corrected_vin: String,
     /// element 144 (error bytes, e.g. `(5:M)`).
@@ -1459,30 +1459,94 @@ fn pattern_source(source: &str) -> bool {
 }
 
 /// Codes 0..14 and 400 are the entire error domain produced below.
-/// One word preserves uniqueness and numeric order without a tree allocation.
-#[derive(Default)]
-struct ErrorCodes(u16);
+/// One word preserves uniqueness and numeric order without a tree or Vec allocation.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ErrorCodes(u16);
 
 impl ErrorCodes {
+    #[inline(always)]
+    pub(crate) fn bits(self) -> u16 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_clean_zero(self) -> bool {
+        self.0 == 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_codes(codes: &[i32]) -> Self {
+        let mut mask = Self::default();
+        for &c in codes {
+            mask.insert(c);
+        }
+        mask
+    }
+
+    #[inline]
+    pub(crate) fn write_to(self, buf: &mut [i32; 16]) -> &[i32] {
+        let mut bits = self.0;
+        let mut len = 0usize;
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            buf[len] = if bit == 15 { 400 } else { bit as i32 };
+            len += 1;
+        }
+        &buf[..len]
+    }
+
+    #[inline]
+    pub(crate) fn to_vec(self) -> Vec<i32> {
+        let mut out = Vec::with_capacity(self.0.count_ones() as usize);
+        let mut bits = self.0;
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            out.push(if bit == 15 { 400 } else { bit as i32 });
+        }
+        out
+    }
+
     fn insert(&mut self, code: i32) {
         debug_assert!((0..=14).contains(&code) || code == 400);
         self.0 |= 1 << if code == 400 { 15 } else { code };
     }
 
-    fn contains(&self, code: &i32) -> bool {
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    pub(crate) fn contains(&self, code: &i32) -> bool {
         self.0 & (1 << if *code == 400 { 15 } else { *code }) != 0
     }
 
-    fn iter(&self) -> impl Iterator<Item = i32> + '_ {
-        (0..16)
-            .filter(|bit| self.0 & (1 << bit) != 0)
-            .map(|bit| if bit == 15 { 400 } else { bit })
+    #[inline(always)]
+    pub(crate) fn iter(self) -> ErrorCodesIter {
+        ErrorCodesIter(self.0)
     }
 
     #[inline(always)]
     fn should_insert_clean_zero(&self) -> bool {
         const SPECIAL_OR_14: u16 = (1 << 9) | (1 << 10) | (1 << 12) | (1 << 14);
         (self.0 & !SPECIAL_OR_14) == 0
+    }
+}
+
+pub(crate) struct ErrorCodesIter(u16);
+
+impl Iterator for ErrorCodesIter {
+    type Item = i32;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<i32> {
+        if self.0 == 0 {
+            return None;
+        }
+        let bit = self.0.trailing_zeros();
+        self.0 &= self.0 - 1;
+        Some(if bit == 15 { 400 } else { bit as i32 })
     }
 }
 
@@ -1622,7 +1686,9 @@ pub(crate) fn compute_errors_with_context(
                         && match it.source_kind {
                             crate::decode::SourceKind::Pattern
                             | crate::decode::SourceKind::PatternModel => true,
-                            crate::decode::SourceKind::Dynamic => pattern_source(it.source.as_ref()),
+                            crate::decode::SourceKind::Dynamic => {
+                                pattern_source(it.source.as_ref())
+                            }
                             _ => false,
                         }
                 })
@@ -1792,7 +1858,7 @@ pub(crate) fn compute_errors_with_context(
     };
 
     ErrorState {
-        codes: raw.iter().collect(),
+        codes: raw,
         corrected_vin,
         error_bytes,
         additional_info: info,

@@ -326,7 +326,7 @@ pub(crate) fn decode_chunks_at<I: AsRef<str> + Sync, C: ColumnWriter>(
                         );
                         let defaults = r.default_records();
                         model_year.push(r.model_year);
-                        clean.push(r.error_codes == [0] && r.corrected_vin.is_empty());
+                        clean.push(r.error_codes.is_clean_zero() && r.corrected_vin.is_empty());
                         let mut seen = ElementSet::default();
                         for it in &mut r.items {
                             let Some(ci) = index.get(&it.element_id) else {

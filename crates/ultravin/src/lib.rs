@@ -1312,7 +1312,7 @@ impl Db {
                                     workspace,
                                 );
                                 let eligible = miss.is_some()
-                                    && raw.error_codes.as_slice() == [0]
+                                    && raw.error_codes.is_clean_zero()
                                     && raw.corrected_vin.is_empty();
                                 if miss_bytes.is_empty() {
                                     miss_bytes.reserve(chunk.len().min(64) * 2_400);
@@ -1666,7 +1666,7 @@ impl Db {
                 workspace,
             );
             let eligible =
-                miss.is_some() && raw.error_codes.as_slice() == [0] && raw.corrected_vin.is_empty();
+                miss.is_some() && raw.error_codes.is_clean_zero() && raw.corrected_vin.is_empty();
             let row_start = buf.len();
             json::encode_raw_flat_into(self, raw, buf, workspace);
             let row_end = buf.len();
@@ -2944,7 +2944,7 @@ fn decode_id_raw_cached_miss<'a>(
         decode_items_with_workspace(db, input, now_micros, current_year, caller_year, workspace);
     let id = workspace.results.new_id();
     if let Some(key) = miss {
-        if raw.error_codes == [0] && raw.corrected_vin.is_empty() {
+        if raw.error_codes.is_clean_zero() && raw.corrected_vin.is_empty() {
             debug_assert!(raw.check_digit_valid);
             workspace.results.store_id_table(table, key, id);
         }
@@ -3083,7 +3083,7 @@ pub(crate) struct RawResult<'a> {
     pub(crate) wmi: String,
     pub(crate) descriptor: String,
     pub(crate) model_year: Option<i32>,
-    pub(crate) error_codes: Vec<i32>,
+    pub(crate) error_codes: errors::ErrorCodes,
     pub(crate) check_digit_valid: bool,
     pub(crate) corrected_vin: String,
     pub(crate) items: Vec<decode::DecodingItem<'a>>,
@@ -3397,7 +3397,7 @@ impl<'a> RawResult<'a> {
             wmi: self.wmi,
             descriptor: self.descriptor,
             model_year: self.model_year,
-            error_codes: self.error_codes,
+            error_codes: self.error_codes.to_vec(),
             check_digit_valid: self.check_digit_valid,
             corrected_vin: self.corrected_vin,
             elements: project(self.db, self.items, defaults),
@@ -3511,7 +3511,7 @@ impl<'a> RawResult<'a> {
                 descriptor: &self.descriptor,
                 corrected_vin: &self.corrected_vin,
                 model_year: self.model_year,
-                error_codes: self.error_codes,
+                error_codes: self.error_codes.to_vec(),
                 check_digit_valid: self.check_digit_valid,
             },
             placed_count + mask.count_ones() as usize,
@@ -3723,7 +3723,7 @@ impl<'a> RawResult<'a> {
             wmi: self.wmi,
             descriptor: self.descriptor,
             model_year: self.model_year,
-            error_codes: self.error_codes,
+            error_codes: self.error_codes.to_vec(),
             check_digit_valid: self.check_digit_valid,
             corrected_vin: self.corrected_vin,
             attributes,
@@ -3742,7 +3742,7 @@ impl<'a> RawResult<'a> {
             wmi: self.wmi,
             descriptor: self.descriptor,
             model_year: self.model_year,
-            error_codes: self.error_codes,
+            error_codes: self.error_codes.to_vec(),
             check_digit_valid: self.check_digit_valid,
             corrected_vin: self.corrected_vin,
             elements: Elements::from_vec_with_owned(elements, owned),
@@ -3971,26 +3971,24 @@ fn decode_items_with_pruning_and_buffers_workspace<'a>(
         .iter()
         .position(|pass| pass.id == best_id)
         .expect("at least one pass ran");
-    let best = passes.swap_remove(best_index);
+    let mut best = passes.swap_remove(best_index);
     for pass in passes.drain(..) {
         workspace.put_items(pass.items);
     }
     workspace.put_passes(passes);
 
     let mut items = best.items;
-    // Which defaults apply is fixed by the items before QC filtering.
+    debug_assert!(items.iter().all(|it| !it.to_be_qced));
     let defaults = best.defaults.map(|(vehicle_type, at)| Defaults {
         vehicle_type,
         mask: best
             .cached_default_mask
             .unwrap_or_else(|| decode::default_mask(db, vehicle_type, &items[..at])),
-        at: at - items[..at].iter().filter(|it| it.to_be_qced).count(),
+        at,
     });
     if !best.corrections_appended {
-        append_corrections(db, &mut items, &best.err, &descriptor);
+        append_corrections(db, &mut items, &mut best.err, &descriptor);
     }
-    // QC filtering belongs after scoring, before every output shape.
-    items.retain(|it| !it.to_be_qced);
 
     RawResult {
         db,
@@ -4089,7 +4087,7 @@ fn run_pass<'a>(
             pre_score = Some((ew, pat, my, dmask));
         }
     }
-    let err = errors::compute_errors_with_context(
+    let mut err = errors::compute_errors_with_context(
         db,
         vin,
         var_wmi,
@@ -4105,13 +4103,17 @@ fn run_pass<'a>(
         .defaults
         .map(|vehicle_type| (vehicle_type, core.items.len()));
     let mut items = core.items;
+    let err_value: i32 = if err.codes.is_clean_zero() {
+        0
+    } else {
+        err.codes.iter().map(tables::errorcode_weight).sum()
+    };
     let corrections_appended = if db.correction_elements_unweighted() {
         false
     } else {
-        append_corrections(db, &mut items, &err, descriptor);
+        append_corrections(db, &mut items, &mut err, descriptor);
         true
     };
-    let err_value: i32 = err.codes.iter().map(|c| tables::errorcode_weight(*c)).sum();
     let (cached_score, cached_default_mask) = match pre_score {
         Some((ew, pat, my, dmask)) if !corrections_appended => {
             (Some((err_value, ew, pat, my)), defaults.map(|_| dmask))
@@ -4648,7 +4650,7 @@ fn project_reusing<'a>(
     project_into(db, items, defaults, elements)
 }
 
-fn error_codes_csv(codes: &[i32]) -> String {
+fn error_codes_csv(codes: errors::ErrorCodes) -> String {
     let mut csv = String::new();
     for (index, code) in codes.iter().enumerate() {
         if index > 0 {
@@ -4670,7 +4672,7 @@ fn error_messages(db: &Db, err: &errors::ErrorState) -> String {
     // per-name owned copies + join — same bytes, far fewer allocations.
     let mut out = String::new();
     let mut first = true;
-    for &code in &err.codes {
+    for code in err.codes.iter() {
         let Some(name) = db.lookup(t, code) else {
             continue;
         };
@@ -4700,24 +4702,12 @@ fn error_messages(db: &Db, err: &errors::ErrorState) -> String {
     out
 }
 
-fn correction_key(err: &errors::ErrorState) -> Option<usize> {
-    let mut mask = 0_usize;
-    let mut previous = None;
-    for &code in &err.codes {
-        if previous.is_some_and(|prior| prior >= code) {
-            return None;
-        }
-        previous = Some(code);
-        let bit = match code {
-            0..=14 => code as usize,
-            400 => 15,
-            _ => return None,
-        };
-        mask |= 1 << bit;
-    }
+#[inline(always)]
+fn correction_key(err: &errors::ErrorState) -> usize {
+    let mask = err.codes.bits() as usize;
     let off_road = usize::from(err.is_off_road && mask & (1 << 1) != 0);
     let vin_exception = usize::from(err.is_vin_exception && mask & 1 != 0);
-    Some(mask | off_road << 16 | vin_exception << 17)
+    mask | off_road << 16 | vin_exception << 17
 }
 
 fn correction_text<'a>(
@@ -4726,14 +4716,9 @@ fn correction_text<'a>(
 ) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
     use std::borrow::Cow;
 
-    let Some(key) = correction_key(err) else {
-        return (
-            Cow::Owned(error_codes_csv(&err.codes)),
-            Cow::Owned(error_messages(db, err)),
-        );
-    };
+    let key = correction_key(err);
     let cached = db.correction_text(key, || crate::db::CorrectionText {
-        codes: error_codes_csv(&err.codes).into_boxed_str(),
+        codes: error_codes_csv(err.codes).into_boxed_str(),
         messages: error_messages(db, err).into_boxed_str(),
     });
     (
@@ -4745,16 +4730,38 @@ fn correction_text<'a>(
 fn append_corrections<'a>(
     db: &'a Db,
     items: &mut Vec<decode::DecodingItem<'a>>,
-    err: &errors::ErrorState,
+    err: &mut errors::ErrorState,
     descriptor: &str,
 ) {
     let (codes_csv, error_text) = correction_text(db, err);
+    let error_bytes = std::mem::take(&mut err.error_bytes);
+    let additional_info = std::mem::take(&mut err.additional_info);
+    items.reserve(6);
     append_correction_str(items, 142, err.corrected_vin.as_str());
     append_correction(items, 143, codes_csv);
-    append_correction_str(items, 144, err.error_bytes.as_str());
-    append_correction(items, 156, err.additional_info.clone());
+    append_correction(items, 144, std::borrow::Cow::Owned(error_bytes));
+    append_correction(items, 156, additional_info);
     append_correction(items, 191, error_text);
-    append_correction_str(items, 196, descriptor);
+    let desc_val = if descriptor.is_empty() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::borrow::Cow::Owned(descriptor.to_owned())
+    };
+    items.push(decode::DecodingItem {
+        created_on: tables::NULL_I64,
+        pattern_id: tables::NULL_I32,
+        keys: std::borrow::Cow::Borrowed(""),
+        vin_schema_id: tables::NULL_I32,
+        wmi_id: tables::NULL_I32,
+        element_id: 196,
+        attribute_id: std::borrow::Cow::Borrowed(""),
+        value: desc_val,
+        source: std::borrow::Cow::Borrowed("Corrections"),
+        priority: 999,
+        to_be_qced: false,
+        source_kind: decode::SourceKind::Corrections,
+        used_mask: 0,
+    });
 }
 
 fn append_correction_str<'a>(
@@ -5019,7 +5026,7 @@ mod tests {
                 return String::new();
             };
             let mut parts = Vec::new();
-            for &code in &err.codes {
+            for code in err.codes.iter() {
                 let Some(name) = db.lookup(tag, code) else {
                     continue;
                 };
@@ -5043,17 +5050,15 @@ mod tests {
             return;
         }
         for (codes, off_road, vin_exception) in [
-            (vec![0], false, false),
-            (vec![0, 14], false, false),
-            (vec![1], true, false),
-            (vec![0], false, true),
-            (vec![10], false, false),
-            (vec![999], false, false),
-            (vec![999, 0, 999], false, false),
-            (vec![10; 20], false, false),
+            (&[0][..], false, false),
+            (&[0, 14][..], false, false),
+            (&[1][..], true, false),
+            (&[0][..], false, true),
+            (&[10][..], false, false),
+            (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 400][..], false, false),
         ] {
             let err = errors::ErrorState {
-                codes,
+                codes: errors::ErrorCodes::from_codes(codes),
                 corrected_vin: String::new(),
                 error_bytes: String::new(),
                 additional_info: std::borrow::Cow::Borrowed(""),
@@ -5065,8 +5070,7 @@ mod tests {
             assert_eq!(error_messages(db(), &err), expected);
             assert_eq!(correction_text(db(), &err).1, expected);
         }
-        assert_eq!(error_codes_csv(&[-42]), "-42");
-        assert_eq!(error_codes_csv(&[0, 14]), "0,14");
+        assert_eq!(error_codes_csv(errors::ErrorCodes::from_codes(&[0, 14])), "0,14");
     }
 
     #[test]
@@ -5076,8 +5080,8 @@ mod tests {
         if !db().is_loaded() {
             return;
         }
-        let state = |codes, off_road, vin_exception| errors::ErrorState {
-            codes,
+        let state = |codes: &[i32], off_road, vin_exception| errors::ErrorState {
+            codes: errors::ErrorCodes::from_codes(codes),
             corrected_vin: String::new(),
             error_bytes: String::new(),
             additional_info: std::borrow::Cow::Borrowed(""),
@@ -5086,7 +5090,7 @@ mod tests {
             check_digit_valid: false,
         };
 
-        let canonical = state(vec![0, 14], false, false);
+        let canonical = state(&[0, 14], false, false);
         let (codes_a, messages_a) = correction_text(db(), &canonical);
         let (codes_b, messages_b) = correction_text(db(), &canonical);
         assert!(matches!(codes_a, Cow::Borrowed(_)));
@@ -5095,8 +5099,8 @@ mod tests {
         assert!(std::ptr::eq(messages_a.as_ptr(), messages_b.as_ptr()));
 
         // Flags that cannot affect these codes normalize to the same cache key.
-        let irrelevant_flags = state(vec![14], true, true);
-        let plain = state(vec![14], false, false);
+        let irrelevant_flags = state(&[14], true, true);
+        let plain = state(&[14], false, false);
         let (flagged_codes, flagged_messages) = correction_text(db(), &irrelevant_flags);
         let (plain_codes, plain_messages) = correction_text(db(), &plain);
         assert!(std::ptr::eq(flagged_codes.as_ptr(), plain_codes.as_ptr()));
@@ -5106,8 +5110,8 @@ mod tests {
         ));
 
         for (code, flag_state) in [(1, (true, false)), (0, (false, true))] {
-            let without_note = state(vec![code], false, false);
-            let with_note = state(vec![code], flag_state.0, flag_state.1);
+            let without_note = state(&[code], false, false);
+            let with_note = state(&[code], flag_state.0, flag_state.1);
             let (_, plain_message) = correction_text(db(), &without_note);
             let (_, noted_message) = correction_text(db(), &with_note);
             assert_ne!(plain_message, noted_message);
@@ -5115,16 +5119,6 @@ mod tests {
                 plain_message.as_ptr(),
                 noted_message.as_ptr()
             ));
-        }
-
-        for fallback in [
-            state(vec![999], false, false),
-            state(vec![0, 0], false, false),
-            state(vec![14, 0], false, false),
-        ] {
-            let (codes, messages) = correction_text(db(), &fallback);
-            assert!(matches!(codes, Cow::Owned(_)));
-            assert!(matches!(messages, Cow::Owned(_)));
         }
     }
 
@@ -5262,7 +5256,7 @@ mod tests {
                 wmi: "1HG".into(),
                 descriptor: "1HGCM8263A".into(),
                 model_year: Some(2020),
-                error_codes: vec![0],
+                error_codes: errors::ErrorCodes::from_codes(&[0]),
                 check_digit_valid: true,
                 corrected_vin: String::new(),
                 items: items.clone(),
@@ -5292,7 +5286,7 @@ mod tests {
                 wmi: "1HG".into(),
                 descriptor: "1HGCM8263A".into(),
                 model_year: Some(2020),
-                error_codes: vec![0],
+                error_codes: errors::ErrorCodes::from_codes(&[0]),
                 check_digit_valid: true,
                 corrected_vin: String::new(),
                 items,
