@@ -1864,6 +1864,8 @@ fn can_encode_plain_direct(field: &Field, descr: &ColumnDescPtr, props: &WriterP
 struct SnappyScratch {
     encoder: Option<snap::raw::Encoder>,
     buf: Vec<u8>,
+    #[cfg(target_endian = "little")]
+    vin_prefix_tab: Vec<(u64, u32)>,
 }
 
 fn compress_page_slice(
@@ -2176,6 +2178,18 @@ fn compress_vins_17_snappy(
         let mut prev_hi = src.add(8).cast::<u64>().read_unaligned();
         let mut prev_b16 = *src.add(16);
         let mut dup_bytes = 0usize;
+        #[cfg(target_endian = "little")]
+        let tab = {
+            const TAB_LEN: usize = 512;
+            if scratch.vin_prefix_tab.len() != TAB_LEN {
+                scratch.vin_prefix_tab.resize(TAB_LEN, (0, 0));
+            } else {
+                scratch.vin_prefix_tab.fill((0, 0));
+            }
+            let h0 = ((prev_lo as u32 & 0x00FF_FFFF).wrapping_mul(0x9E37_79B9) >> 23) as usize;
+            scratch.vin_prefix_tab[h0] = (prev_lo, 1);
+            scratch.vin_prefix_tab.as_mut_ptr()
+        };
 
         for i in 1..len {
             let row_ptr = src.add(i * 17);
@@ -2247,18 +2261,51 @@ fn compress_vins_17_snappy(
                 }
                 #[cfg(target_endian = "little")]
                 {
-                    let n = (diff_lo.trailing_zeros() / 8) as usize; // 0..=7
+                    let n_prev = (diff_lo.trailing_zeros() / 8) as usize; // 0..=7
+                    let mut n = n_prev;
+                    let mut use_offset = 21usize;
+                    let h =
+                        ((cur_lo as u32 & 0x00FF_FFFF).wrapping_mul(0x9E37_79B9) >> 23) as usize;
+                    let slot = tab.add(h);
+                    let (cand_lo, row_plus_1) = *slot;
+                    *slot = (cur_lo, (i + 1) as u32);
+                    if row_plus_1 != 0 {
+                        let d = i - (row_plus_1 as usize - 1);
+                        if d <= 3120 {
+                            let diff_tab = cur_lo ^ cand_lo;
+                            let m = if diff_tab == 0 {
+                                8usize
+                            } else {
+                                (diff_tab.trailing_zeros() / 8) as usize
+                            };
+                            if d <= 97 {
+                                let m_c1 = m.min(7);
+                                if m_c1 > n_prev {
+                                    n = m_c1;
+                                    use_offset = d * 21;
+                                }
+                            } else if m > n_prev + 1 {
+                                n = m;
+                                use_offset = d * 21;
+                            }
+                        }
+                    }
                     let matched = 4 + n;
-                    let rem_len = 17 - n; // 10..=17
-                    write_snappy_copy(&mut dst, matched, 21);
+                    let rem_len = 17 - n; // 9..=17
+                    write_snappy_copy(&mut dst, matched, use_offset);
                     dst.write(((rem_len - 1) as u8) << 2);
-                    dst.add(1)
-                        .cast::<u64>()
-                        .write_unaligned((cur_lo >> (n * 8)).to_le());
-                    dst.add(1 + (8 - n))
-                        .cast::<u64>()
-                        .write_unaligned(cur_hi.to_le());
-                    dst.add(1 + (16 - n)).write(cur_b16);
+                    if n == 8 {
+                        dst.add(1).cast::<u64>().write_unaligned(cur_hi.to_le());
+                        dst.add(9).write(cur_b16);
+                    } else {
+                        dst.add(1)
+                            .cast::<u64>()
+                            .write_unaligned((cur_lo >> (n * 8)).to_le());
+                        dst.add(1 + (8 - n))
+                            .cast::<u64>()
+                            .write_unaligned(cur_hi.to_le());
+                        dst.add(1 + (16 - n)).write(cur_b16);
+                    }
                     dst = dst.add(1 + rem_len);
                 }
                 #[cfg(not(target_endian = "little"))]
