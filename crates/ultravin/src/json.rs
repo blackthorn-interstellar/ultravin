@@ -2765,7 +2765,8 @@ unsafe fn copy_json_bytes(src: *const u8, dst: *mut u8, len: usize) {
 
 /// Copy `len` non-overlapping bytes from `src` to `dst` using an inline
 /// 64-byte unrolled loop + overlapping 64-byte tail for `len >= 64` (falling
-/// back to [`copy_json_bytes`] for `< 64`).
+/// back to [`copy_json_bytes`] for `< 64`). For `len >= 80`, writes an
+/// overlapping 16-byte head to 16-byte-align `dst` for the main store loop.
 ///
 /// # Safety
 /// `src` must be readable for `len` bytes, `dst` must be writable for `len`
@@ -2777,8 +2778,23 @@ pub(crate) unsafe fn copy_large_json_bytes(src: *const u8, dst: *mut u8, len: us
         copy_json_bytes(src, dst, len);
         return;
     }
-    let mut off = 0usize;
     let body = len - 64;
+    let mut off = 0usize;
+    if len >= 80 {
+        let misalign = (dst as usize) & 15;
+        if misalign != 0 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                vst1q_u8(dst, vld1q_u8(src));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                std::ptr::copy_nonoverlapping(src, dst, 16);
+            }
+            off = 16 - misalign;
+        }
+    }
     while off < body {
         copy_64_bytes(src.add(off), dst.add(off));
         off += 64;
@@ -3252,16 +3268,28 @@ mod tests {
         let src: Vec<u8> = (0..4096usize)
             .map(|i| (i as u8).wrapping_mul(37).wrapping_add(13))
             .collect();
-        for len in 0..=4096 {
-            let mut dst = vec![0xCCu8; len + 16];
-            // SAFETY: `src` has 4096 >= `len` bytes; `dst[8..8 + len]` is writable
-            // and disjoint from `src`.
-            unsafe {
-                copy_large_json_bytes(src.as_ptr(), dst.as_mut_ptr().add(8), len);
+        for head in [8usize, 16, 26] {
+            for len in 0..=4096 {
+                let mut dst = vec![0xCCu8; len + head + 8];
+                // SAFETY: `src` has 4096 >= `len` bytes; `dst[head..head + len]` is
+                // writable and disjoint from `src`.
+                unsafe {
+                    copy_large_json_bytes(src.as_ptr(), dst.as_mut_ptr().add(head), len);
+                }
+                assert!(
+                    dst[..head].iter().all(|&b| b == 0xCC),
+                    "head={head} len={len}"
+                );
+                assert_eq!(
+                    &dst[head..head + len],
+                    &src[..len],
+                    "head={head} len={len} body"
+                );
+                assert!(
+                    dst[head + len..].iter().all(|&b| b == 0xCC),
+                    "head={head} len={len} tail"
+                );
             }
-            assert!(dst[..8].iter().all(|&b| b == 0xCC), "len={len} head");
-            assert_eq!(&dst[8..8 + len], &src[..len], "len={len} body");
-            assert!(dst[8 + len..].iter().all(|&b| b == 0xCC), "len={len} tail");
         }
     }
 
