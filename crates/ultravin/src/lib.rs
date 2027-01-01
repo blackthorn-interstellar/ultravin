@@ -711,11 +711,14 @@ impl Db {
         })
     }
 
-    /// [`Self::batch_stream_at`] reusing a caller-owned result table across chunks.
+    /// [`Self::batch_stream_at`] reusing a caller-owned result table and precomputed
+    /// locality ordering across chunks.
     #[cfg(feature = "parquet")]
-    pub(crate) fn batch_stream_with_table_at<'db, S, T, C, F>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn batch_stream_with_table_ordered_at<'db, S, T, C, F>(
         &'db self,
         inputs: &[S],
+        order: Option<&[u32]>,
         years: Option<&[Option<i32>]>,
         now_micros: i64,
         table: &result_cache::Table<'db>,
@@ -728,11 +731,10 @@ impl Db {
         C: Fn(&mut NativeBatch<'_, 'db>) -> T + Sync,
         F: for<'batch> FnMut(NativeBatch<'batch, 'db>, T),
     {
-        let order = install_batch_work(|| locality_order(inputs));
         let already_sorted = order.is_none();
         match self.stream_with_table_at_try(
             inputs,
-            order.as_deref(),
+            order,
             already_sorted,
             true,
             native_stream::Years::each(years),
@@ -1449,7 +1451,10 @@ fn same_cache_prefix(a: &str, b: &str) -> bool {
     }
 }
 
-fn low_prefix_locality_ordered<S: AsRef<str>>(inputs: &[S], order: Option<&[u32]>) -> bool {
+pub(crate) fn low_prefix_locality_ordered<S: AsRef<str>>(
+    inputs: &[S],
+    order: Option<&[u32]>,
+) -> bool {
     if inputs.len() < 2 {
         return false;
     }
@@ -1555,7 +1560,7 @@ fn year_at(years: Option<&[Option<i32>]>, i: usize) -> Option<i32> {
 /// its own VIN, so results are unaffected.
 /// Returns `None` when `inputs` is already sorted by `locality_key`, avoiding
 /// the sort and the index indirection vector altogether.
-fn locality_order<S: AsRef<str> + Sync>(inputs: &[S]) -> Option<Vec<u32>> {
+pub(crate) fn locality_order<S: AsRef<str> + Sync>(inputs: &[S]) -> Option<Vec<u32>> {
     use rayon::prelude::*;
 
     let mut prev = 0u64;

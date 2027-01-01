@@ -83,6 +83,12 @@ const ID_BLOCK: u64 = 4096;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Reserve `count` consecutive unique result ids from the global counter.
+#[cfg(feature = "parquet")]
+pub(crate) fn alloc_id_block(count: u64) -> u64 {
+    NEXT_ID.fetch_add(count, Relaxed)
+}
+
 static HITS: AtomicU64 = AtomicU64::new(0);
 static PROBES: AtomicU64 = AtomicU64::new(0);
 static UNCOPIED: AtomicU64 = AtomicU64::new(0);

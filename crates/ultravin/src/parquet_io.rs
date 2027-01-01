@@ -1897,11 +1897,80 @@ fn compact_chunks(
         let years: Option<Vec<Option<i32>>> =
             years.map(|years| years.as_primitive::<Int32Type>().iter().collect());
         let years = years.as_deref();
+        let order = crate::install_batch_work(|| crate::locality_order(&inputs));
+        if inputs.len() >= 8_192 && crate::low_prefix_locality_ordered(&inputs, order.as_deref()) {
+            use rayon::prelude::*;
+            use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+            const VEHICLE_DIRECT_CHUNK: usize = 8_192;
+            let id_base = crate::result_cache::alloc_id_block(inputs.len() as u64);
+            let ids: Vec<u64> = (id_base..id_base + inputs.len() as u64).collect();
+            let indices: Vec<usize> = match order {
+                Some(order) => order.into_iter().map(|i| i as usize).collect(),
+                None => (0..inputs.len()).collect(),
+            };
+            let current_year = crate::current_year_at(now_micros);
+            let failed = AtomicBool::new(false);
+            crate::install_batch_work(|| {
+                indices.par_chunks(VEHICLE_DIRECT_CHUNK).for_each_init(
+                    crate::DecodeWorkspace::default,
+                    |workspace, chunk| {
+                        if failed.load(Relaxed) {
+                            return;
+                        }
+                        let mut v_ids = Vec::with_capacity(chunk.len());
+                        let mut v_years = if vehicles.has_year {
+                            Vec::with_capacity(chunk.len())
+                        } else {
+                            Vec::new()
+                        };
+                        let mut cols = vehicles.projection.columns(chunk.len());
+                        for &index in chunk {
+                            v_ids.push(id_base + index as u64);
+                            let caller_year = crate::year_at(years, index);
+                            if vehicles.has_year {
+                                v_years.push(caller_year);
+                            }
+                            let raw = crate::decode_items_with_workspace(
+                                db,
+                                inputs[index],
+                                now_micros,
+                                current_year,
+                                caller_year,
+                                workspace,
+                            );
+                            vehicles.projection.push_raw(db, &mut cols, raw, workspace);
+                        }
+                        let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(v_ids))];
+                        if vehicles.has_year {
+                            columns.push(Arc::new(Int32Array::from(v_years)));
+                        }
+                        columns.extend(cols.finish());
+                        let batch = RecordBatch::try_new(vehicles.schema.clone(), columns)
+                            .expect("vehicle rows match their schema");
+                        if feeds.vehicles.send(Ok(batch)).is_err() {
+                            failed.store(true, Relaxed);
+                        }
+                    },
+                );
+            });
+            drop(inputs);
+            if failed.load(Relaxed) {
+                return Err(stopped());
+            }
+            let batch = RecordBatch::try_new(
+                vins_schema.clone(),
+                vec![vins, Arc::new(UInt64Array::from(ids))],
+            )
+            .map_err(|e| ParquetError::Io(format!("assembling VIN rows: {e}")))?;
+            feeds.vins.send(Ok(batch)).map_err(|_| stopped())?;
+            continue;
+        }
         let mut ids = vec![0u64; inputs.len()];
         let mut sent = true;
         let convert = |batch: &mut NativeBatch<'_, 'static>| vehicles.gather(batch, years);
-        db.batch_stream_with_table_at(
+        db.batch_stream_with_table_ordered_at(
             &inputs,
+            order.as_deref(),
             years,
             now_micros,
             &table,
@@ -3341,6 +3410,45 @@ mod tests {
             2,
             "no temp files left"
         );
+    }
+
+    #[test]
+    fn compact_direct_raw_path_joins_back_to_wide_output() {
+        if !loaded() {
+            return;
+        }
+        let dir = Scratch::new();
+        let src = dir.join("low-locality.parquet");
+        // Generate > 8,192 distinct VINs with varying 8-byte prefixes so
+        // `compact_chunks` takes the direct raw-to-VehicleRows path.
+        const ALPHA: &[u8] = b"ABCDEFGHJKLMNPRSTUVWXYZ0123456789";
+        let vins: Vec<Option<String>> = (0..9_000usize)
+            .map(|i| {
+                let mut v = *b"1HGCM82633A000000";
+                v[0] = ALPHA[i % ALPHA.len()];
+                v[1] = ALPHA[(i / ALPHA.len()) % ALPHA.len()];
+                v[2] = ALPHA[(i / (ALPHA.len() * ALPHA.len())) % ALPHA.len()];
+                v[3] = ALPHA[(i / 7) % ALPHA.len()];
+                v[4] = ALPHA[(i / 13) % ALPHA.len()];
+                v[5] = ALPHA[(i / 19) % ALPHA.len()];
+                v[16] = b'0' + (i % 10) as u8;
+                Some(String::from_utf8(v.to_vec()).expect("ASCII"))
+            })
+            .collect();
+        write_corpus(&src, &vins, None);
+        let all = ParquetOpts {
+            columns: crate::all_public_ids(Db::embedded())
+                .into_iter()
+                .map(ColumnSpec::Id)
+                .collect(),
+            ..ParquetOpts::default()
+        };
+        let expected = wide(&src, &dir.join("wide.parquet"), all.clone());
+        let out = dir.join("compact");
+        let counts = decode_compact_at(&src, &out, all, NOW).expect("compact");
+        assert_eq!(counts.vins, 9_000);
+        assert_eq!(counts.vehicles, 9_000);
+        assert_eq!(assert_joins_to(&out, &expected), 9_000);
     }
 
     #[test]

@@ -884,6 +884,72 @@ mod results {
             }
             out.rows += 1;
         }
+
+        /// Append a decoded [`crate::RawResult`] directly without constructing
+        /// [`DecodedElement`]s or running `project_into`, then recycle its buffers.
+        pub(crate) fn push_raw<'a>(
+            &self,
+            db: &'a Db,
+            out: &mut ResultColumns,
+            mut raw: crate::RawResult<'a>,
+            workspace: &mut crate::DecodeWorkspace<'a>,
+        ) {
+            let row = out.rows;
+            let defaults = raw.default_records();
+            out.year.append_option(raw.model_year);
+            for it in &mut raw.items {
+                let Some(ci) = usize::try_from(it.element_id)
+                    .ok()
+                    .and_then(|id| self.column_of.get(id).copied().flatten())
+                else {
+                    continue;
+                };
+                let column = &mut out.columns[ci];
+                if column.len() > row {
+                    continue;
+                }
+                let value = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+                    crate::resolve::felement_attribute_value(
+                        db,
+                        it.element_id,
+                        std::mem::take(&mut it.attribute_id),
+                    )
+                } else {
+                    crate::scrub_value(std::mem::take(&mut it.value))
+                };
+                if value.is_empty() {
+                    column.finish_rows(row + 1);
+                } else {
+                    column.push_value(row, value);
+                }
+            }
+            if let Some((group, mask)) = defaults {
+                for (i, &(_, bit)) in group.keys.iter().enumerate() {
+                    if mask & bit == 0 {
+                        continue;
+                    }
+                    let record = &group.records[i];
+                    let Some(ci) = usize::try_from(record.element_id)
+                        .ok()
+                        .and_then(|id| self.column_of.get(id).copied().flatten())
+                    else {
+                        continue;
+                    };
+                    let column = &mut out.columns[ci];
+                    if column.len() > row {
+                        continue;
+                    }
+                    if record.value.is_empty() {
+                        column.finish_rows(row + 1);
+                    } else {
+                        column.push_value(row, std::borrow::Cow::Borrowed(record.value.as_ref()));
+                    }
+                }
+            }
+            out.rows += 1;
+            workspace.put_items(raw.items);
+            workspace.put_str_bufs(raw.vin, raw.wmi, raw.descriptor);
+        }
     }
 
     /// Rows of [`ResultProjection`] columns being built.
@@ -3914,5 +3980,51 @@ mod tests {
         // Keys buffer alone is 4,096 * 4 = 16,384 bytes plus decoded_model_year
         // (16,384 bytes) plus dictionary values and passthrough VIN bytes.
         assert!(d.batch_working_bytes(&out) > 32_768);
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn result_projection_push_raw_matches_push_full() {
+        let Some(db) = Db::try_embedded() else {
+            return;
+        };
+        let metas = resolve_columns(
+            db,
+            &crate::all_public_ids(db)
+                .into_iter()
+                .map(ColumnSpec::Id)
+                .collect::<Vec<_>>(),
+        )
+        .expect("all columns");
+        let proj = ResultProjection::new(&metas);
+        let vins: Vec<String> = [
+            "1HGCM82633A004352",
+            "SAL00000000000000",
+            "ZZZCM82633A004352",
+            "5UXWX7C5XBA123456",
+            "1FTFW1ET5DFC10312",
+            "1HGCM82633A00435é",
+            "",
+        ]
+        .into_iter()
+        .map(String::from)
+        .chain(db.cover())
+        .collect();
+        let cy = crate::current_year_at(NOW);
+        let mut ws = crate::DecodeWorkspace::default();
+        let mut got_cols = proj.columns(vins.len());
+        let mut want_cols = proj.columns(vins.len());
+        for vin in &vins {
+            let raw = crate::decode_items_with_workspace(db, vin, NOW, cy, None, &mut ws);
+            proj.push_raw(db, &mut got_cols, raw, &mut ws);
+            let full = crate::decode_full(db, vin, NOW, cy, None);
+            proj.push(&mut want_cols, &full);
+        }
+        let got = got_cols.finish();
+        let want = want_cols.finish();
+        assert_eq!(got.len(), want.len());
+        for (ci, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "column index {ci} mismatch");
+        }
     }
 }
