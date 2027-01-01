@@ -46,7 +46,8 @@ def test_corpus_year_not_stale() -> None:
 )
 @pytest.mark.parametrize("entry", _ENTRIES, ids=[e["vin"] for e in _ENTRIES])
 def test_parity_unchanged(entry: dict) -> None:
-    mine = normalize.ultravin_rows(uv.decode(entry["vin"], full=True))
+    now = dt.datetime(_DATA["oracle_current_year"], 6, 1, tzinfo=dt.timezone.utc)
+    mine = normalize.ultravin_rows(uv.decode(entry["vin"], full=True, now=now))
     diff = normalize.diff_rows(entry["oracle_rows"], mine)
     got = normalize.fingerprint(diff)
     assert got == entry["expected_diff"], (

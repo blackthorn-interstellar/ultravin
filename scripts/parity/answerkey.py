@@ -49,6 +49,7 @@ import re
 import subprocess
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -83,20 +84,25 @@ def hash_rows(rows: list[dict[str, Any]]) -> str:
     return hashlib.blake2b("\n".join(flat).encode(), digest_size=8).hexdigest()
 
 
-def ultravin_hashes(vins: list[str]) -> list[str]:
+def ultravin_hashes(vins: list[str], now: datetime | None = None) -> list[str]:
     """The same digest shape, computed from ultravin's own answers.
 
     Batched: `decode` one VIN at a time spends most of its time crossing the
     Python boundary, and the key is millions of rows long.
     """
-    results: Any = ultravin.decode_batch(vins, full=True)
+    results: Any = ultravin.decode_batch(vins, full=True, now=now)
     return [hash_rows(normalize.ultravin_rows(result)) for result in results]
 
 
-def _check_chunk(chunk: list[tuple[str, str]]) -> list[str]:
+def _check_chunk(chunk: list[tuple[str, str]], now: datetime | None = None) -> list[str]:
     """VINs in this chunk whose answer differs from the frozen one."""
     vins = [v for v, _ in chunk]
-    return [v for (v, expected), got in zip(chunk, ultravin_hashes(vins), strict=True) if got != expected]
+    return [v for (v, expected), got in zip(chunk, ultravin_hashes(vins, now=now), strict=True) if got != expected]
+
+
+def _check_chunk_at(args: tuple[list[tuple[str, str]], datetime | None]) -> list[str]:
+    chunk, now = args
+    return _check_chunk(chunk, now=now)
 
 
 _conn: Any = None
@@ -464,16 +470,18 @@ def verify(
         for v, h in entries
         if not h.startswith(UNANSWERED) and (v in pinned or v not in KNOWN_DEVIATIONS)
     ]
-    chunks = [comparable[i : i + 20_000] for i in range(0, len(comparable), 20_000)]
+    year, month_num = (int(p) for p in manifest["month"].split("_"))
+    frozen_now = datetime(year, month_num, 15, tzinfo=timezone.utc)
+    chunks = [(comparable[i : i + 20_000], frozen_now) for i in range(0, len(comparable), 20_000)]
 
     mismatches: list[str] = []
     if workers > 1 and len(chunks) > 1:
         with mp.Pool(workers) as pool:
-            for bad in pool.imap_unordered(_check_chunk, chunks):
+            for bad in pool.imap_unordered(_check_chunk_at, chunks):
                 mismatches.extend(bad)
     else:
         for chunk in chunks:
-            mismatches.extend(_check_chunk(chunk))
+            mismatches.extend(_check_chunk_at(chunk))
     mismatches.sort()
     elapsed = time.time() - started
     typer.echo(
