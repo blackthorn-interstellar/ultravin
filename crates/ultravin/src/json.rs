@@ -755,8 +755,10 @@ impl JsonSink for FixedCursor {
         check_digit_valid: bool,
         corrected_vin: &str,
     ) {
-        const TAIL_TRUE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":true,\"corrected_vin\":\"\"";
-        const TAIL_FALSE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":false,\"corrected_vin\":\"\"";
+        const TAIL_TRUE: &[u8] =
+            b",\"error_codes\":[0],\"check_digit_valid\":true,\"corrected_vin\":\"\"";
+        const TAIL_FALSE: &[u8] =
+            b",\"error_codes\":[0],\"check_digit_valid\":false,\"corrected_vin\":\"\"";
         let vb = vin.as_bytes();
         let wb = wmi.as_bytes();
         let db = descriptor.as_bytes();
@@ -792,9 +794,17 @@ impl JsonSink for FixedCursor {
                         *p.add(24) = vb[16];
                         std::ptr::copy_nonoverlapping(b"\",\"wmi\":\"".as_ptr(), p.add(25), 9);
                         std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(34), 3);
-                        std::ptr::copy_nonoverlapping(b"\",\"descriptor\":\"".as_ptr(), p.add(37), 16);
+                        std::ptr::copy_nonoverlapping(
+                            b"\",\"descriptor\":\"".as_ptr(),
+                            p.add(37),
+                            16,
+                        );
                         std::ptr::copy_nonoverlapping(vb.as_ptr().add(3), p.add(53), 5);
-                        std::ptr::copy_nonoverlapping(b"\",\"model_year\":".as_ptr(), p.add(58), 15);
+                        std::ptr::copy_nonoverlapping(
+                            b"\",\"model_year\":".as_ptr(),
+                            p.add(58),
+                            15,
+                        );
                         *p.add(73) = DECIMAL_PAIRS[hi];
                         *p.add(74) = DECIMAL_PAIRS[hi + 1];
                         *p.add(75) = DECIMAL_PAIRS[lo];
@@ -1025,8 +1035,10 @@ impl JsonSink for JsonCursor<'_> {
         check_digit_valid: bool,
         corrected_vin: &str,
     ) {
-        const TAIL_TRUE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":true,\"corrected_vin\":\"\"";
-        const TAIL_FALSE: &[u8] = b",\"error_codes\":[0],\"check_digit_valid\":false,\"corrected_vin\":\"\"";
+        const TAIL_TRUE: &[u8] =
+            b",\"error_codes\":[0],\"check_digit_valid\":true,\"corrected_vin\":\"\"";
+        const TAIL_FALSE: &[u8] =
+            b",\"error_codes\":[0],\"check_digit_valid\":false,\"corrected_vin\":\"\"";
         let vb = vin.as_bytes();
         let wb = wmi.as_bytes();
         let db = descriptor.as_bytes();
@@ -1059,9 +1071,17 @@ impl JsonSink for JsonCursor<'_> {
                         *p.add(24) = vb[16];
                         std::ptr::copy_nonoverlapping(b"\",\"wmi\":\"".as_ptr(), p.add(25), 9);
                         std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(34), 3);
-                        std::ptr::copy_nonoverlapping(b"\",\"descriptor\":\"".as_ptr(), p.add(37), 16);
+                        std::ptr::copy_nonoverlapping(
+                            b"\",\"descriptor\":\"".as_ptr(),
+                            p.add(37),
+                            16,
+                        );
                         std::ptr::copy_nonoverlapping(vb.as_ptr().add(3), p.add(53), 5);
-                        std::ptr::copy_nonoverlapping(b"\",\"model_year\":".as_ptr(), p.add(58), 15);
+                        std::ptr::copy_nonoverlapping(
+                            b"\",\"model_year\":".as_ptr(),
+                            p.add(58),
+                            15,
+                        );
                         *p.add(73) = DECIMAL_PAIRS[hi];
                         *p.add(74) = DECIMAL_PAIRS[hi + 1];
                         *p.add(75) = DECIMAL_PAIRS[lo];
