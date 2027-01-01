@@ -3614,7 +3614,9 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
             for slot in &resolved[prev_slot] {
                 let (src_ptr, vlen) = slot.assume_init();
                 if vlen != 0 {
-                    debug_assert!(write_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                    debug_assert!(write_pos
+                        .checked_add(vlen)
+                        .is_some_and(|n| n <= total_bytes));
                     crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(write_pos), vlen);
                     write_pos += vlen;
                 }
@@ -3628,7 +3630,9 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
         for slot in &resolved[prev_slot] {
             let (src_ptr, vlen) = slot.assume_init();
             if vlen != 0 {
-                debug_assert!(write_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                debug_assert!(write_pos
+                    .checked_add(vlen)
+                    .is_some_and(|n| n <= total_bytes));
                 crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(write_pos), vlen);
                 write_pos += vlen;
             }
@@ -3663,7 +3667,9 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
         for slot in &rem_resolved[..rem.len()] {
             let (src_ptr, vlen) = slot.assume_init();
             if vlen != 0 {
-                debug_assert!(write_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
+                debug_assert!(write_pos
+                    .checked_add(vlen)
+                    .is_some_and(|n| n <= total_bytes));
                 crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(write_pos), vlen);
                 write_pos += vlen;
             }
