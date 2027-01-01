@@ -457,7 +457,7 @@ impl<'a> JsonCursor<'a> {
         self.ensure(len);
         // SAFETY: `ensure(len)` guarantees `len` writable bytes; `bytes` does not alias `self.out`.
         unsafe {
-            crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), self.cur, len);
+            copy_json_bytes(bytes.as_ptr(), self.cur, len);
             self.cur = self.cur.add(len);
         }
     }
@@ -1143,6 +1143,16 @@ impl RowEntry {
         }
     }
 
+    #[inline]
+    fn source_bytes<'a>(&self, texts: &'a [Arc<Vec<u8>>]) -> &'a [u8] {
+        let start = if self.vin.is_none() {
+            self.start
+        } else {
+            self.rest
+        };
+        &texts[self.text_idx][start..self.end]
+    }
+
     /// Write the row and then `end_byte` into `dst`, returning the pointer
     /// immediately past `end_byte`. Caller must guarantee at least
     /// `self.len() + 1` writable bytes at `dst`.
@@ -1600,6 +1610,13 @@ pub(crate) fn join(mut batches: Vec<BatchRows>, lines: bool) -> String {
                     let start_index = chunk_idx * DST_CHUNK;
                     let mut dst = base.at(at[start_index]);
                     for (offset, &(bi, ei)) in chunk.iter().enumerate() {
+                        if let Some(&(nbi, nei)) = chunk.get(offset + 1) {
+                            let next_batch = &batches[nbi as usize];
+                            prefetch_row_source(
+                                &next_batch.rows[nei as usize].1,
+                                &next_batch.texts,
+                            );
+                        }
                         let index = start_index + offset;
                         let end = match (lines, index + 1 == rows) {
                             (true, _) => b'\n',
@@ -1810,6 +1827,92 @@ impl Base {
     #[inline]
     fn at(self, offset: usize) -> *mut u8 {
         self.0.wrapping_add(offset)
+    }
+}
+
+/// Copy `len` non-overlapping bytes from `src` to `dst`, keeping 33..=128 byte
+/// JSON template/literal copies inline instead of falling back to libc `memmove`.
+///
+/// # Safety
+/// `src` must be readable for `len` bytes, `dst` must be writable for `len`
+/// bytes, and the regions must not overlap.
+#[inline]
+unsafe fn copy_json_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    debug_assert!((src as usize).abs_diff(dst as usize) >= len);
+    if len <= 32 {
+        crate::simd::copy_short_nonoverlapping(src, dst, len);
+    } else if len <= 64 {
+        // Overlapping 4x16-byte loads/stores; read all before writing.
+        let a = std::ptr::read_unaligned(src.cast::<u128>());
+        let b = std::ptr::read_unaligned(src.add(16).cast::<u128>());
+        let c = std::ptr::read_unaligned(src.add(len - 32).cast::<u128>());
+        let d = std::ptr::read_unaligned(src.add(len - 16).cast::<u128>());
+        std::ptr::write_unaligned(dst.cast::<u128>(), a);
+        std::ptr::write_unaligned(dst.add(16).cast::<u128>(), b);
+        std::ptr::write_unaligned(dst.add(len - 32).cast::<u128>(), c);
+        std::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), d);
+    } else if len <= 128 {
+        // Unrolled 64-byte head + overlapping 64-byte tail.
+        let a = std::ptr::read_unaligned(src.cast::<u128>());
+        let b = std::ptr::read_unaligned(src.add(16).cast::<u128>());
+        let c = std::ptr::read_unaligned(src.add(32).cast::<u128>());
+        let d = std::ptr::read_unaligned(src.add(48).cast::<u128>());
+        std::ptr::write_unaligned(dst.cast::<u128>(), a);
+        std::ptr::write_unaligned(dst.add(16).cast::<u128>(), b);
+        std::ptr::write_unaligned(dst.add(32).cast::<u128>(), c);
+        std::ptr::write_unaligned(dst.add(48).cast::<u128>(), d);
+
+        let e = std::ptr::read_unaligned(src.add(len - 64).cast::<u128>());
+        let f = std::ptr::read_unaligned(src.add(len - 48).cast::<u128>());
+        let g = std::ptr::read_unaligned(src.add(len - 32).cast::<u128>());
+        let h = std::ptr::read_unaligned(src.add(len - 16).cast::<u128>());
+        std::ptr::write_unaligned(dst.add(len - 64).cast::<u128>(), e);
+        std::ptr::write_unaligned(dst.add(len - 48).cast::<u128>(), f);
+        std::ptr::write_unaligned(dst.add(len - 32).cast::<u128>(), g);
+        std::ptr::write_unaligned(dst.add(len - 16).cast::<u128>(), h);
+    } else {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+}
+
+/// Issue a non-faulting L1 read prefetch hint for `ptr`.
+///
+/// # Safety
+/// `ptr` must point within a live allocation (hardware ignores prefetch faults,
+/// but callers keep pointer provenance valid).
+#[inline(always)]
+unsafe fn prefetch_read(ptr: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = ptr;
+    }
+}
+
+#[inline]
+fn prefetch_row_source(row: &RowEntry, texts: &[Arc<Vec<u8>>]) {
+    let slice = row.source_bytes(texts);
+    if !slice.is_empty() {
+        let ptr = slice.as_ptr();
+        // SAFETY: `ptr` is valid for `slice.len() > 0` bytes, and `ptr.add(64)`
+        // is only issued when `slice.len() > 64`. `prefetch_read` is a read hint.
+        unsafe {
+            prefetch_read(ptr);
+            if slice.len() > 64 {
+                prefetch_read(ptr.add(64));
+            }
+        }
     }
 }
 
@@ -2210,5 +2313,62 @@ mod tests {
             JsonCursor::new(&mut c).push_i64(n);
             assert_eq!(String::from_utf8(c).unwrap(), expected, "push_i64({n})");
         }
+    }
+
+    #[test]
+    fn copy_json_bytes_preserves_bytes_and_canaries() {
+        let src: Vec<u8> = (0..256usize)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(13))
+            .collect();
+        for len in 0..=256 {
+            let mut dst = vec![0xCCu8; len + 16];
+            // SAFETY: `src` has 256 >= `len` bytes; `dst[8..8 + len]` is writable
+            // and disjoint from `src`.
+            unsafe {
+                copy_json_bytes(src.as_ptr(), dst.as_mut_ptr().add(8), len);
+            }
+            assert!(dst[..8].iter().all(|&b| b == 0xCC), "len={len} head");
+            assert_eq!(&dst[8..8 + len], &src[..len], "len={len} body");
+            assert!(dst[8 + len..].iter().all(|&b| b == 0xCC), "len={len} tail");
+        }
+    }
+
+    #[test]
+    fn join_destination_partitioned_preserves_exact_bytes() {
+        let make_row = |tag: u8, pad: usize| -> String {
+            let mut s = format!("{{\"vin\":\"V{tag}\",\"p\":\"");
+            s.extend(std::iter::repeat_n((b'a' + (tag % 26)) as char, pad));
+            s.push_str("\"}");
+            s
+        };
+        let r0 = make_row(0, 6_200);
+        let r1 = make_row(1, 6_300);
+        let r2 = make_row(2, 6_100);
+        let r3 = make_row(3, 6_400);
+
+        let mut buf_a = Vec::new();
+        let s2 = buf_a.len();
+        buf_a.extend_from_slice(r2.as_bytes());
+        let e2 = buf_a.len();
+        let s0 = buf_a.len();
+        buf_a.extend_from_slice(r0.as_bytes());
+        let e0 = buf_a.len();
+
+        let mut buf_b = Vec::new();
+        let s3 = buf_b.len();
+        buf_b.extend_from_slice(r3.as_bytes());
+        let e3 = buf_b.len();
+        let s1 = buf_b.len();
+        buf_b.extend_from_slice(r1.as_bytes());
+        let e1 = buf_b.len();
+
+        // Interleaved unsorted indices across 2 batches with >= 6,000 B/row forces
+        // `join` down the `destination_partitioned` prefetch path.
+        let batch_a = BatchRows::from_spans(buf_a, vec![(2, s2..e2), (0, s0..e0)]);
+        let batch_b = BatchRows::from_spans(buf_b, vec![(3, s3..e3), (1, s1..e1)]);
+
+        let joined = join(vec![batch_a, batch_b], false);
+        let expected = format!("[{r0},{r1},{r2},{r3}]");
+        assert_eq!(joined, expected);
     }
 }
