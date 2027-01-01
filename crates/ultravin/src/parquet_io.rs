@@ -2093,6 +2093,7 @@ fn push_snappy_varint(out: &mut Vec<u8>, mut n: usize) {
 ///
 /// # Safety
 /// `out` must have at least `1 + bytes.len()` spare capacity and `1 <= bytes.len() <= 60`.
+#[cfg(not(target_endian = "little"))]
 #[inline(always)]
 unsafe fn write_snappy_lit_short(dst: &mut *mut u8, bytes: &[u8]) {
     let len = bytes.len();
@@ -2197,38 +2198,77 @@ fn compress_vins_17_snappy(
                     write_snappy_copy(&mut dst, dup_bytes, 21);
                     dup_bytes = 0;
                 }
-                let matched = if diff_hi != 0 {
+                if diff_hi == 0 {
+                    write_snappy_copy(&mut dst, 20, 21);
                     #[cfg(target_endian = "little")]
-                    let n = (diff_hi.trailing_zeros() / 8) as usize;
+                    {
+                        dst.write(0); // 1-byte literal tag
+                        dst.add(1).write(cur_b16);
+                        dst = dst.add(2);
+                    }
                     #[cfg(not(target_endian = "little"))]
-                    let n = (diff_hi.leading_zeros() / 8) as usize;
-                    12 + n
+                    write_snappy_lit_short(&mut dst, std::slice::from_raw_parts(row_ptr.add(16), 1));
                 } else {
-                    20
-                };
-                write_snappy_copy(&mut dst, matched, 21);
-                let rem_start = matched - 4;
-                let rem_len = 17 - rem_start;
-                write_snappy_lit_short(
-                    &mut dst,
-                    std::slice::from_raw_parts(row_ptr.add(rem_start), rem_len),
-                );
+                    #[cfg(target_endian = "little")]
+                    {
+                        let n = (diff_hi.trailing_zeros() / 8) as usize;
+                        let matched = 12 + n;
+                        let rem_len = 9 - n; // 2..=9
+                        write_snappy_copy(&mut dst, matched, 21);
+                        dst.write(((rem_len - 1) as u8) << 2);
+                        // Spare capacity has >= 53 bytes past `dst`, so writing
+                        // 8 bytes safely spills at most 6 bytes into slack.
+                        dst.add(1)
+                            .cast::<u64>()
+                            .write_unaligned((cur_hi >> (n * 8)).to_le());
+                        dst.add(rem_len).write(cur_b16);
+                        dst = dst.add(1 + rem_len);
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    {
+                        let n = (diff_hi.leading_zeros() / 8) as usize;
+                        let matched = 12 + n;
+                        let rem_start = matched - 4;
+                        let rem_len = 17 - rem_start;
+                        write_snappy_copy(&mut dst, matched, 21);
+                        write_snappy_lit_short(
+                            &mut dst,
+                            std::slice::from_raw_parts(row_ptr.add(rem_start), rem_len),
+                        );
+                    }
+                }
             } else {
                 if dup_bytes != 0 {
                     write_snappy_copy(&mut dst, dup_bytes, 21);
                     dup_bytes = 0;
                 }
                 #[cfg(target_endian = "little")]
-                let n = (diff_lo.trailing_zeros() / 8) as usize;
+                {
+                    let n = (diff_lo.trailing_zeros() / 8) as usize; // 0..=7
+                    let matched = 4 + n;
+                    let rem_len = 17 - n; // 10..=17
+                    write_snappy_copy(&mut dst, matched, 21);
+                    dst.write(((rem_len - 1) as u8) << 2);
+                    dst.add(1)
+                        .cast::<u64>()
+                        .write_unaligned((cur_lo >> (n * 8)).to_le());
+                    dst.add(1 + (8 - n))
+                        .cast::<u64>()
+                        .write_unaligned(cur_hi.to_le());
+                    dst.add(1 + (16 - n)).write(cur_b16);
+                    dst = dst.add(1 + rem_len);
+                }
                 #[cfg(not(target_endian = "little"))]
-                let n = (diff_lo.leading_zeros() / 8) as usize;
-                let matched = 4 + n;
-                write_snappy_copy(&mut dst, matched, 21);
-                let rem_len = 17 - n;
-                write_snappy_lit_short(
-                    &mut dst,
-                    std::slice::from_raw_parts(row_ptr.add(n), rem_len),
-                );
+                {
+                    let n = (diff_lo.leading_zeros() / 8) as usize;
+                    let matched = 4 + n;
+                    let rem_len = 17 - n;
+                    write_snappy_copy(&mut dst, matched, 21);
+                    write_snappy_lit_short(
+                        &mut dst,
+                        std::slice::from_raw_parts(row_ptr.add(n), rem_len),
+                    );
+                }
             }
             prev_lo = cur_lo;
             prev_hi = cur_hi;
