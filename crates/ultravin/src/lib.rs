@@ -4739,7 +4739,12 @@ fn append_corrections<'a>(
     items.reserve(6);
     append_correction_str(items, 142, err.corrected_vin.as_str());
     append_correction(items, 143, codes_csv);
-    append_correction(items, 144, std::borrow::Cow::Owned(error_bytes));
+    let error_bytes = if error_bytes.is_empty() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::borrow::Cow::Owned(error_bytes)
+    };
+    append_correction(items, 144, error_bytes);
     append_correction(items, 156, additional_info);
     append_correction(items, 191, error_text);
     let desc_val = if descriptor.is_empty() {
