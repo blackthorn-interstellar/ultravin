@@ -712,10 +712,7 @@ impl RawStringColumn {
         let len = std::mem::take(&mut self.len) as usize;
         let values = std::mem::take(&mut self.values);
         if len > 0 {
-            self.bpr_hint = values
-                .len()
-                .div_ceil(len)
-                .clamp(1, usize::from(u16::MAX)) as u16;
+            self.bpr_hint = values.len().div_ceil(len).clamp(1, usize::from(u16::MAX)) as u16;
         }
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let nulls = self.nulls.take().map(|bits| {
@@ -1033,7 +1030,7 @@ mod results {
         fn len(&self) -> usize {
             match self {
                 Self::Empty { rows, .. } | Self::ConstStr { rows, .. } => *rows,
-                Self::Str(v) => v.len,
+                Self::Str(v) => v.len as usize,
                 Self::Int(v) => v.len(),
                 Self::Float(v) => v.len(),
             }
