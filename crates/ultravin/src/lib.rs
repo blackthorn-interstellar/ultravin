@@ -1136,8 +1136,20 @@ impl Db {
     ) -> (String, u8) {
         use rayon::prelude::*;
 
+        #[derive(Clone, Copy)]
+        struct TailSlice {
+            ptr: *const u8,
+            len: usize,
+        }
+
+        // SAFETY: Each `TailSlice` points into an immutable `Box<[u8]>` owned
+        // by an `Arc<result_cache::FlatJsonEntry>` in the same `FlatChunkPlan`'s
+        // `_tails`, which stays alive until after Pass 2 finishes reading it.
+        unsafe impl Send for TailSlice {}
+
         struct FlatChunkPlan {
-            tails: Vec<Arc<result_cache::FlatJsonEntry>>,
+            tail_slices: Vec<TailSlice>,
+            _tails: Vec<Arc<result_cache::FlatJsonEntry>>,
             miss_bytes: Vec<u8>,
             ops: Vec<u32>,
             total_bytes: usize,
@@ -1178,11 +1190,13 @@ impl Db {
                     |(workspace, flat_worker, sanitized), (chunk_idx, chunk)| {
                         let start_index = chunk_idx * chunk_size;
                         let mut tails: Vec<Arc<result_cache::FlatJsonEntry>> = Vec::new();
+                        let mut tail_slices: Vec<TailSlice> = Vec::new();
                         let mut miss_bytes: Vec<u8> = Vec::new();
                         let mut ops: Vec<u32> = Vec::with_capacity(chunk.len());
                         let mut total_bytes = 0usize;
                         let mut max_kind = 0u8;
-                        let mut last_tail: Option<(u64, u32)> = None;
+                        let mut tail_cache = [(0u64, 0u32); 32];
+                        let mut tail_valid = 0u32;
 
                         for (offset, input_s) in chunk.iter().enumerate() {
                             let input = input_s.as_ref();
@@ -1201,18 +1215,26 @@ impl Db {
                                             let hit_id = hit.id();
                                             let tail_kind = hit.utf8_kind();
                                             let tail_len = hit.tail().len();
-                                            let tail_idx = match last_tail {
-                                                Some((id, idx)) if id == hit_id => idx,
-                                                _ => {
-                                                    let idx = tails.len();
-                                                    debug_assert!(
-                                                        idx < FLAT_PLAN_MISS_FLAG as usize
-                                                    );
-                                                    tails.push(hit.clone_arc());
-                                                    let idx_u32 = idx as u32;
-                                                    last_tail = Some((hit_id, idx_u32));
-                                                    idx_u32
-                                                }
+                                            let slot = (hit_id as usize) & 31;
+                                            let bit = 1u32 << slot;
+                                            let tail_idx = if tail_valid & bit != 0
+                                                && tail_cache[slot].0 == hit_id
+                                            {
+                                                tail_cache[slot].1
+                                            } else {
+                                                let idx = tails.len();
+                                                debug_assert!(idx < FLAT_PLAN_MISS_FLAG as usize);
+                                                let arc = hit.clone_arc();
+                                                let arc_tail = arc.tail();
+                                                tail_slices.push(TailSlice {
+                                                    ptr: arc_tail.as_ptr(),
+                                                    len: arc_tail.len(),
+                                                });
+                                                tails.push(arc);
+                                                let idx_u32 = idx as u32;
+                                                tail_cache[slot] = (hit_id, idx_u32);
+                                                tail_valid |= bit;
+                                                idx_u32
                                             };
                                             drop(hit);
                                             ops.push(tail_idx);
@@ -1336,7 +1358,8 @@ impl Db {
                         }
 
                         FlatChunkPlan {
-                            tails,
+                            tail_slices,
+                            _tails: tails,
                             miss_bytes,
                             ops,
                             total_bytes,
@@ -1389,20 +1412,21 @@ impl Db {
                         };
                         if op & FLAT_PLAN_MISS_FLAG == 0 {
                             let input = input_s.as_ref();
-                            let tail = plan.tails[op as usize].tail();
-                            // SAFETY: Pass 1 reserved `FLAT_VIN_PREFIX_LEN + tail.len() + 1`
+                            let tail = plan.tail_slices[op as usize];
+                            // SAFETY: Pass 1 reserved `FLAT_VIN_PREFIX_LEN + tail.len + 1`
                             // bytes for this row and verified `input` is a clean 17-byte VIN.
+                            // `plan._tails` keeps the underlying `Box<[u8]>` alive.
                             unsafe {
                                 std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), dst, 8);
                                 simd::copy_short_nonoverlapping(input.as_ptr(), dst.add(8), 17);
                                 *dst.add(25) = b'"';
                                 json::copy_large_json_bytes(
-                                    tail.as_ptr(),
+                                    tail.ptr,
                                     dst.add(json::FLAT_VIN_PREFIX_LEN),
-                                    tail.len(),
+                                    tail.len,
                                 );
-                                *dst.add(json::FLAT_VIN_PREFIX_LEN + tail.len()) = end_byte;
-                                dst = dst.add(json::FLAT_VIN_PREFIX_LEN + tail.len() + 1);
+                                *dst.add(json::FLAT_VIN_PREFIX_LEN + tail.len) = end_byte;
+                                dst = dst.add(json::FLAT_VIN_PREFIX_LEN + tail.len + 1);
                             }
                         } else {
                             let row_len = (op & !FLAT_PLAN_MISS_FLAG) as usize;
