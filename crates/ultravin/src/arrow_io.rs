@@ -2557,17 +2557,14 @@ fn utf8_count_bytes(column: &arrow_array::StringArray, counts: &[u32]) -> (u64, 
 #[inline(always)]
 unsafe fn fill_run_u64(mut dst: *mut u64, val: u64, count: usize) {
     debug_assert!(count > 0);
-    if count <= 4 {
+    if count == 1 {
         *dst = val;
-        if count >= 2 {
-            *dst.add(1) = val;
-        }
-        if count >= 3 {
-            *dst.add(2) = val;
-        }
-        if count == 4 {
-            *dst.add(3) = val;
-        }
+    } else if count <= 4 {
+        *dst = val;
+        *dst.add(1) = val;
+        let tail = dst.add(count - 2);
+        *tail = val;
+        *tail.add(1) = val;
     } else if count <= 8 {
         *dst = val;
         *dst.add(1) = val;
@@ -2841,7 +2838,7 @@ unsafe fn fill_string_runs<
         }
         debug_assert!(v_pos + vlen * count <= total_bytes);
         debug_assert!(e_pos + count <= rows + 1);
-        write_string_run(src_ptr, vlen, count, v_base, &mut v_pos, e_base, &mut e_pos);
+        (v_pos, e_pos) = write_string_run(src_ptr, vlen, count, v_base, v_pos, e_base, e_pos);
     }
     if HAS_NULLS && pending_byte != 0 {
         debug_assert!(pending_idx < bits.len());
@@ -2867,29 +2864,24 @@ unsafe fn write_string_run(
     vlen: usize,
     count: usize,
     v_base: *mut u8,
-    v_pos: &mut usize,
+    vp: usize,
     e_base: *mut i32,
-    e_pos: &mut usize,
-) {
+    ep: usize,
+) -> (usize, usize) {
     debug_assert!(count > 0);
-    let vp = *v_pos;
-    let ep = *e_pos;
     if vlen == 0 {
         if count == 1 {
             *e_base.add(ep) = vp as i32;
-            *e_pos = ep + 1;
-        } else {
-            crate::simd::fill_linear_i32(e_base.add(ep), vp as i32, 0, count);
-            *e_pos = ep + count;
+            return (vp, ep + 1);
         }
-        return;
+        crate::simd::fill_linear_i32(e_base.add(ep), vp as i32, 0, count);
+        return (vp, ep + count);
     }
     if count == 1 {
         crate::simd::copy_short_nonoverlapping(src, v_base.add(vp), vlen);
         let end = vp + vlen;
         *e_base.add(ep) = end as i32;
-        *v_pos = end;
-        *e_pos = ep + 1;
+        (end, ep + 1)
     } else if count <= 8 && vlen <= 16 {
         let mut dst = v_base.add(vp);
         let mut end = vp;
@@ -2932,8 +2924,7 @@ unsafe fn write_string_run(
                 *e_base.add(ep + i) = end as i32;
             }
         }
-        *v_pos = end;
-        *e_pos = ep + count;
+        (end, ep + count)
     } else if count <= 4 && vlen <= 32 {
         debug_assert!(vlen > 16 && vlen <= 32);
         let a = src.cast::<u128>().read_unaligned();
@@ -2947,15 +2938,13 @@ unsafe fn write_string_run(
             end += vlen;
             *e_base.add(ep + i) = end as i32;
         }
-        *v_pos = end;
-        *e_pos = ep + count;
+        (end, ep + count)
     } else {
         let dst = v_base.add(vp);
         let full = vlen * count;
         crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
         crate::simd::fill_linear_i32(e_base.add(ep), vp as i32, vlen as i32, count);
-        *v_pos = vp + full;
-        *e_pos = ep + count;
+        (vp + full, ep + count)
     }
 }
 
@@ -3586,16 +3575,27 @@ unsafe fn gather_str_rows_len_null<const POW2: bool>(
     let (chunks16, rem) = inv.as_chunks::<16>();
     let mut orig_idx = 0usize;
     for chunk16 in chunks16 {
-        let mut resolved = [MaybeUninit::<(*const u8, usize)>::uninit(); 16];
-        let mut valid_word = 0u16;
-        for (k, (&pos, slot)) in chunk16.iter().zip(resolved.iter_mut()).enumerate() {
+        let mut meta = [MaybeUninit::<(*const u8, *const i32)>::uninit(); 16];
+        for (&pos, mslot) in chunk16.iter().zip(meta.iter_mut()) {
             let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
             debug_assert!(ci < str_views.len());
-            let (valid, src_ptr, vlen) = str_views.get_unchecked(ci).resolve_len_null(local);
-            if vlen != 0 {
-                prefetch_read(src_ptr);
-            }
-            valid_word |= (valid as u16) << k;
+            let view = str_views.get_unchecked(ci);
+            #[cfg(debug_assertions)]
+            debug_assert!(local + 1 < view.offs_len);
+            let offs_ptr = view.offs.add(local);
+            prefetch_read(offs_ptr.cast::<u8>());
+            mslot.write((view.vals, offs_ptr));
+        }
+        let mut resolved = [MaybeUninit::<(*const u8, usize)>::uninit(); 16];
+        let mut valid_word = 0u16;
+        for (k, (mslot, slot)) in meta.iter().zip(resolved.iter_mut()).enumerate() {
+            let (vals, offs_ptr) = mslot.assume_init();
+            let lo = *offs_ptr as usize;
+            let hi = *offs_ptr.add(1) as usize;
+            let vlen = hi - lo;
+            let src_ptr = vals.add(lo);
+            prefetch_read(src_ptr);
+            valid_word |= ((vlen != 0) as u16) << k;
             slot.write((src_ptr, vlen));
         }
         let b_idx = orig_idx >> 3;
