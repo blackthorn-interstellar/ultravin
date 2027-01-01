@@ -816,6 +816,7 @@ impl ColumnWriter for ArrowColumn {
 #[cfg(feature = "parquet")]
 mod results {
     use super::*;
+    #[cfg(test)]
     use crate::DecodeResult;
     use arrow_array::builder::Int32Builder;
 
@@ -879,6 +880,7 @@ mod results {
 
         /// Append `result` as a row of `out`. An element's first occurrence
         /// wins even when empty, and empty is null.
+        #[cfg(test)]
         pub(crate) fn push(&self, out: &mut ResultColumns, result: &DecodeResult<'_>) {
             let row = out.rows;
             out.year.append_option(result.model_year);
@@ -1338,7 +1340,7 @@ impl Runs {
         let mut const_f64_len = 0usize;
         let mut const_followers: Vec<(usize, usize)> = Vec::new();
         let mut out: Vec<Option<ArrayRef>> = vec![None; columns.len()];
-        let mut active: Vec<(usize, Space)> = Vec::with_capacity(columns.len());
+        let mut active: Vec<(usize, Space, Option<&str>)> = Vec::with_capacity(columns.len());
         for (ci, column) in columns.iter().enumerate() {
             if column.null_count() == column.len() {
                 let templates = null_templates.get_or_insert_with(|| NullTemplates::new(self.rows));
@@ -1350,6 +1352,7 @@ impl Runs {
                 out[ci] = Some(templates.array(dt));
                 continue;
             }
+            let mut known_const_str = None;
             if !dictionary {
                 match column.data_type() {
                     DataType::Utf8 => {
@@ -1365,6 +1368,7 @@ impl Runs {
                                 const_str_owners[const_str_len] = (val, ci);
                                 const_str_len += 1;
                             }
+                            known_const_str = Some(val);
                         }
                     }
                     DataType::Int64 => {
@@ -1404,18 +1408,18 @@ impl Runs {
                     _ => {}
                 }
             }
-            active.push((ci, self.space(column, &counts, dictionary)));
+            active.push((ci, self.space(column, &counts, dictionary), known_const_str));
         }
         if !active.is_empty() {
             // Sort descending by work bytes and snake-stripe into contiguous
             // buckets so Rayon's binary split balances heavy string columns
             // evenly across workers instead of packing them into the left half.
-            active.sort_unstable_by_key(|(_, space)| std::cmp::Reverse(space.work_bytes()));
+            active.sort_unstable_by_key(|(_, space, _)| std::cmp::Reverse(space.work_bytes()));
             let buckets = crate::install_batch_work(rayon::current_num_threads)
                 .clamp(1, 16)
                 .min(active.len());
             if buckets > 1 {
-                let mut striped: Vec<Vec<(usize, Space)>> = (0..buckets)
+                let mut striped: Vec<Vec<(usize, Space, Option<&str>)>> = (0..buckets)
                     .map(|_| Vec::with_capacity(active.len().div_ceil(buckets)))
                     .collect();
                 for (rank, item) in active.into_iter().enumerate() {
@@ -1433,7 +1437,9 @@ impl Runs {
             let filled: Vec<(usize, ArrayRef)> = crate::install_batch_work(|| {
                 active
                     .into_par_iter()
-                    .map(|(ci, space)| (ci, self.fill(&columns[ci], space)))
+                    .map(|(ci, space, known_const_str)| {
+                        (ci, self.fill(&columns[ci], space, known_const_str))
+                    })
                     .collect()
             });
             for (ci, array) in filled {
@@ -1475,7 +1481,7 @@ impl Runs {
         Space { values, nulls }
     }
 
-    fn fill(&self, column: &ArrayRef, space: Space) -> ArrayRef {
+    fn fill(&self, column: &ArrayRef, space: Space, known_const_str: Option<&str>) -> ArrayRef {
         use arrow_array::types::{Float64Type, Int64Type};
         assert_eq!(column.len(), self.distinct);
         match space.values {
@@ -1485,6 +1491,7 @@ impl Runs {
                     values,
                     ends,
                     space.nulls,
+                    known_const_str,
                 ));
             }
             Values::Dict(keys) => {
@@ -1679,6 +1686,11 @@ impl Runs {
                 let val = *source.get_unchecked(s as usize);
                 if count == 1 {
                     *base.add(pos) = val;
+                } else if count <= 4 {
+                    let dst = base.add(pos);
+                    for i in 0..count {
+                        *dst.add(i) = val;
+                    }
                 } else {
                     std::slice::from_raw_parts_mut(base.add(pos), count).fill(val);
                 }
@@ -1697,6 +1709,7 @@ impl Runs {
         mut values: Vec<u8>,
         mut ends: Vec<i32>,
         dst_nulls: Option<Vec<u8>>,
+        known_const_str: Option<&str>,
     ) -> arrow_array::StringArray {
         assert_eq!(column.len(), self.distinct);
         let offsets = column.value_offsets();
@@ -1705,25 +1718,21 @@ impl Runs {
         ends.push(0);
         // Fast path: a non-null constant string column (common for defaults like
         // "Not Applicable") fills values and offsets in one pass instead of per run.
-        if dst_nulls.is_none() && !column.is_empty() {
-            let first = &source[offsets[0] as usize..offsets[1] as usize];
-            let constant = column.len() == 1
-                || (offsets[1] - offsets[0] == offsets[2] - offsets[1]
-                    && (1..column.len())
-                        .all(|i| &source[offsets[i] as usize..offsets[i + 1] as usize] == first));
-            if constant {
-                fill_repeated_bytes(&mut values, first, self.rows);
-                fill_linear_offsets(&mut ends, 0, first.len() as i32, self.rows);
-                // SAFETY: every row holds a copy of `first`, valid UTF-8, and
-                // `ends` marks each copy's exact end.
-                return unsafe {
-                    arrow_array::StringArray::new_unchecked(
-                        arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
-                        values.into(),
-                        None,
-                    )
-                };
-            }
+        // Reuses the constant check performed by `Runs::gather` to avoid scanning twice.
+        if let Some(val) = known_const_str {
+            debug_assert!(dst_nulls.is_none());
+            let first = val.as_bytes();
+            fill_repeated_bytes(&mut values, first, self.rows);
+            fill_linear_offsets(&mut ends, 0, first.len() as i32, self.rows);
+            // SAFETY: every row holds a copy of `first`, valid UTF-8, and
+            // `ends` marks each copy's exact end.
+            return unsafe {
+                arrow_array::StringArray::new_unchecked(
+                    arrow_buffer::OffsetBuffer::new_unchecked(ends.into()),
+                    values.into(),
+                    None,
+                )
+            };
         }
         let total_bytes = values.capacity();
         assert!(ends.capacity() > self.rows);
@@ -1747,45 +1756,32 @@ impl Runs {
                 for &(s, n) in &self.runs {
                     let s = s as usize;
                     let count = n as usize;
+                    debug_assert!(count > 0);
                     if src_nulls.is_valid(s) {
-                        set_bits_unchecked(bits_ptr, e_pos - 1, count);
+                        let bit = e_pos - 1;
+                        debug_assert!(bit + count <= self.rows);
+                        if count == 1 {
+                            debug_assert!((bit >> 3) < bits.len());
+                            *bits_ptr.add(bit >> 3) |= 1 << (bit & 7);
+                        } else {
+                            set_bits_unchecked(bits_ptr, bit, count);
+                        }
                         valid_count += count;
                     }
                     let lo = *offsets.get_unchecked(s) as usize;
                     let hi = *offsets.get_unchecked(s + 1) as usize;
                     let vlen = hi - lo;
-                    if vlen == 0 {
-                        crate::simd::fill_linear_i32(e_base.add(e_pos), v_pos as i32, 0, count);
-                        e_pos += count;
-                        continue;
-                    }
-                    let src = source.as_ptr().add(lo);
-                    if count == 1 {
-                        crate::simd::copy_short_nonoverlapping(src, v_base.add(v_pos), vlen);
-                        v_pos += vlen;
-                        *e_base.add(e_pos) = v_pos as i32;
-                        e_pos += 1;
-                    } else if count == 2 && vlen <= 32 {
-                        let dst = v_base.add(v_pos);
-                        crate::simd::copy_short_nonoverlapping(src, dst, vlen);
-                        crate::simd::copy_short_nonoverlapping(src, dst.add(vlen), vlen);
-                        *e_base.add(e_pos) = (v_pos + vlen) as i32;
-                        *e_base.add(e_pos + 1) = (v_pos + 2 * vlen) as i32;
-                        v_pos += 2 * vlen;
-                        e_pos += 2;
-                    } else {
-                        let dst = v_base.add(v_pos);
-                        let full = vlen * count;
-                        crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
-                        crate::simd::fill_linear_i32(
-                            e_base.add(e_pos),
-                            v_pos as i32,
-                            vlen as i32,
-                            count,
-                        );
-                        v_pos += full;
-                        e_pos += count;
-                    }
+                    debug_assert!(v_pos + vlen * count <= total_bytes);
+                    debug_assert!(e_pos + count <= self.rows + 1);
+                    write_string_run(
+                        source.as_ptr().add(lo),
+                        vlen,
+                        count,
+                        v_base,
+                        &mut v_pos,
+                        e_base,
+                        &mut e_pos,
+                    );
                 }
                 Some(arrow_buffer::NullBuffer::new_unchecked(
                     arrow_buffer::BooleanBuffer::new(
@@ -1799,41 +1795,21 @@ impl Runs {
                 for &(s, n) in &self.runs {
                     let s = s as usize;
                     let count = n as usize;
+                    debug_assert!(count > 0);
                     let lo = *offsets.get_unchecked(s) as usize;
                     let hi = *offsets.get_unchecked(s + 1) as usize;
                     let vlen = hi - lo;
-                    if vlen == 0 {
-                        crate::simd::fill_linear_i32(e_base.add(e_pos), v_pos as i32, 0, count);
-                        e_pos += count;
-                        continue;
-                    }
-                    let src = source.as_ptr().add(lo);
-                    if count == 1 {
-                        crate::simd::copy_short_nonoverlapping(src, v_base.add(v_pos), vlen);
-                        v_pos += vlen;
-                        *e_base.add(e_pos) = v_pos as i32;
-                        e_pos += 1;
-                    } else if count == 2 && vlen <= 32 {
-                        let dst = v_base.add(v_pos);
-                        crate::simd::copy_short_nonoverlapping(src, dst, vlen);
-                        crate::simd::copy_short_nonoverlapping(src, dst.add(vlen), vlen);
-                        *e_base.add(e_pos) = (v_pos + vlen) as i32;
-                        *e_base.add(e_pos + 1) = (v_pos + 2 * vlen) as i32;
-                        v_pos += 2 * vlen;
-                        e_pos += 2;
-                    } else {
-                        let dst = v_base.add(v_pos);
-                        let full = vlen * count;
-                        crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
-                        crate::simd::fill_linear_i32(
-                            e_base.add(e_pos),
-                            v_pos as i32,
-                            vlen as i32,
-                            count,
-                        );
-                        v_pos += full;
-                        e_pos += count;
-                    }
+                    debug_assert!(v_pos + vlen * count <= total_bytes);
+                    debug_assert!(e_pos + count <= self.rows + 1);
+                    write_string_run(
+                        source.as_ptr().add(lo),
+                        vlen,
+                        count,
+                        v_base,
+                        &mut v_pos,
+                        e_base,
+                        &mut e_pos,
+                    );
                 }
                 None
             };
@@ -1847,6 +1823,63 @@ impl Runs {
                 nulls,
             )
         }
+    }
+}
+
+/// Write a single run of `count` copies of `src[..vlen]` and its `count` end
+/// offsets into pre-reserved Arrow value and offset buffers.
+///
+/// # Safety
+/// `count > 0`, `src` must be readable for `vlen` bytes, `v_base.add(*v_pos)`
+/// must be writable for `vlen * count` bytes without overlapping `src`, and
+/// `e_base.add(*e_pos)` must be writable for `count` `i32` elements.
+#[inline(always)]
+unsafe fn write_string_run(
+    src: *const u8,
+    vlen: usize,
+    count: usize,
+    v_base: *mut u8,
+    v_pos: &mut usize,
+    e_base: *mut i32,
+    e_pos: &mut usize,
+) {
+    debug_assert!(count > 0);
+    let vp = *v_pos;
+    let ep = *e_pos;
+    if vlen == 0 {
+        if count == 1 {
+            *e_base.add(ep) = vp as i32;
+            *e_pos = ep + 1;
+        } else {
+            crate::simd::fill_linear_i32(e_base.add(ep), vp as i32, 0, count);
+            *e_pos = ep + count;
+        }
+        return;
+    }
+    if count == 1 {
+        crate::simd::copy_short_nonoverlapping(src, v_base.add(vp), vlen);
+        let end = vp + vlen;
+        *e_base.add(ep) = end as i32;
+        *v_pos = end;
+        *e_pos = ep + 1;
+    } else if count <= 4 && vlen <= 32 {
+        let mut dst = v_base.add(vp);
+        let mut end = vp;
+        for i in 0..count {
+            crate::simd::copy_short_nonoverlapping(src, dst, vlen);
+            dst = dst.add(vlen);
+            end += vlen;
+            *e_base.add(ep + i) = end as i32;
+        }
+        *v_pos = end;
+        *e_pos = ep + count;
+    } else {
+        let dst = v_base.add(vp);
+        let full = vlen * count;
+        crate::simd::fill_repeated_bytes_raw(dst, src, vlen, count);
+        crate::simd::fill_linear_i32(e_base.add(ep), vp as i32, vlen as i32, count);
+        *v_pos = vp + full;
+        *e_pos = ep + count;
     }
 }
 
@@ -4369,5 +4402,171 @@ mod tests {
         for (ci, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_eq!(g, w, "column index {ci} mismatch");
         }
+    }
+
+    #[test]
+    fn runs_strings_and_primitives_cover_all_lengths_and_counts() {
+        let alphabet: String = (0u8..80u8).map(|i| (b'a' + (i % 26)) as char).collect();
+        let strings: Vec<Option<&str>> = (0..=80).map(|vlen| Some(&alphabet[..vlen])).collect();
+        let mut with_nulls = strings.clone();
+        with_nulls.push(None);
+        let null_idx = 81u32;
+
+        // Every (vlen = 0..=80, count = 1..=10) non-null and nullable run.
+        for count in 1..=10u32 {
+            let mut run_list = Vec::new();
+            let mut expected_dense = Vec::new();
+            for vlen in 0..=80u32 {
+                run_list.push((vlen, count));
+                for _ in 0..count {
+                    expected_dense.push(Some(&alphabet[..vlen as usize]));
+                }
+            }
+            let total = run_list.iter().map(|&(_, n)| n as usize).sum();
+            let src_dense: ArrayRef = Arc::new(arrow_array::StringArray::from(strings.clone()));
+            let out = Runs {
+                runs: run_list.clone(),
+                rows: total,
+                distinct: strings.len(),
+            }
+            .gather(&[src_dense], false);
+            let got = out[0].as_string::<i32>();
+            let want = arrow_array::StringArray::from(expected_dense);
+            assert_eq!(got.value_data(), want.value_data(), "dense count={count}");
+            assert_eq!(
+                got.value_offsets(),
+                want.value_offsets(),
+                "dense offsets count={count}"
+            );
+            assert_eq!(got.null_count(), 0, "dense null_count count={count}");
+            assert!(got.nulls().is_none(), "dense nulls buffer count={count}");
+
+            // Interleave null runs to exercise count == 1 and multi-bit validity writes
+            // across byte boundaries.
+            let mut null_runs = Vec::new();
+            let mut expected_nullable = Vec::new();
+            for vlen in 0..=80u32 {
+                if vlen % 3 == 0 {
+                    null_runs.push((null_idx, count));
+                    for _ in 0..count {
+                        expected_nullable.push(None);
+                    }
+                }
+                null_runs.push((vlen, count));
+                for _ in 0..count {
+                    expected_nullable.push(Some(&alphabet[..vlen as usize]));
+                }
+            }
+            let total_null = null_runs.iter().map(|&(_, n)| n as usize).sum();
+            let src_nullable: ArrayRef =
+                Arc::new(arrow_array::StringArray::from(with_nulls.clone()));
+            let out_null = Runs {
+                runs: null_runs,
+                rows: total_null,
+                distinct: with_nulls.len(),
+            }
+            .gather(&[src_nullable], false);
+            let got_null = out_null[0].as_string::<i32>();
+            let want_null = arrow_array::StringArray::from(expected_nullable);
+            assert_eq!(
+                got_null.value_data(),
+                want_null.value_data(),
+                "nullable data count={count}"
+            );
+            assert_eq!(
+                got_null.value_offsets(),
+                want_null.value_offsets(),
+                "nullable offsets count={count}"
+            );
+            assert_eq!(
+                got_null.null_count(),
+                want_null.null_count(),
+                "nullable null_count count={count}"
+            );
+            assert_eq!(
+                got_null.nulls(),
+                want_null.nulls(),
+                "nullable nulls count={count}"
+            );
+        }
+
+        // Non-null constant string owner/follower path, empty string, and >32 distinct constants.
+        let mut const_cols: Vec<ArrayRef> = Vec::new();
+        let mut expected_vals: Vec<String> = Vec::new();
+        for i in 0..35 {
+            let v = if i == 0 {
+                String::new()
+            } else {
+                format!("const-{i:02}-payload")
+            };
+            expected_vals.push(v.clone());
+            const_cols.push(Arc::new(arrow_array::StringArray::from(vec![
+                v.as_str();
+                3
+            ])));
+        }
+        // Duplicate of an earlier constant to exercise follower buffer sharing.
+        let dup_val = expected_vals[1].clone();
+        const_cols.push(Arc::new(arrow_array::StringArray::from(vec![
+            dup_val
+                .as_str();
+            3
+        ])));
+        expected_vals.push(dup_val);
+        let out_consts = Runs {
+            runs: vec![(0, 2), (1, 1), (2, 4)],
+            rows: 7,
+            distinct: 3,
+        }
+        .gather(&const_cols, false);
+        for (i, want_val) in expected_vals.iter().enumerate() {
+            let got = out_consts[i].as_string::<i32>();
+            let want = arrow_array::StringArray::from(vec![want_val.as_str(); 7]);
+            assert_eq!(got.value_data(), want.value_data(), "const col {i}");
+            assert_eq!(got.value_offsets(), want.value_offsets(), "const col {i}");
+            assert_eq!(got.null_count(), 0, "const col {i}");
+        }
+        assert!(Arc::ptr_eq(&out_consts[1], &out_consts[35]));
+
+        // Primitives run lengths 1..=10 including inline count <= 4 path.
+        let mut prim_runs = Vec::new();
+        let mut want_i64 = Vec::new();
+        let mut want_f64 = Vec::new();
+        let src_i64_vals: Vec<i64> = (0..10).map(|i| i * 100 + 7).collect();
+        let src_f64_vals: Vec<f64> = (0..10).map(|i| i as f64 * 1.5).collect();
+        for (s, count) in (0..10u32).zip(1..=10u32) {
+            prim_runs.push((s, count));
+            for _ in 0..count {
+                want_i64.push(src_i64_vals[s as usize]);
+                want_f64.push(src_f64_vals[s as usize]);
+            }
+        }
+        let prim_rows = prim_runs.iter().map(|&(_, n)| n as usize).sum();
+        let out_prim = Runs {
+            runs: prim_runs,
+            rows: prim_rows,
+            distinct: 10,
+        }
+        .gather(
+            &[
+                Arc::new(arrow_array::Int64Array::from(src_i64_vals)),
+                Arc::new(arrow_array::Float64Array::from(src_f64_vals)),
+            ],
+            false,
+        );
+        assert_eq!(
+            out_prim[0]
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .values()
+                .as_ref(),
+            want_i64.as_slice()
+        );
+        assert_eq!(
+            out_prim[1]
+                .as_primitive::<arrow_array::types::Float64Type>()
+                .values()
+                .as_ref(),
+            want_f64.as_slice()
+        );
     }
 }
