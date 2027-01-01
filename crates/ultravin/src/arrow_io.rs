@@ -2165,6 +2165,8 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
     let mut e_pos = 1usize;
     let bits_ptr = bits.as_mut_ptr();
     let mut valid_count = 0usize;
+    let mut pending_byte = 0u8;
+    let mut pending_idx = 0usize;
     for &(s, n) in runs {
         let s = s as usize;
         let count = n as usize;
@@ -2192,17 +2194,43 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
         if HAS_NULLS && valid {
             let bit = e_pos - 1;
             debug_assert!(bit + count <= rows);
-            if count == 1 {
-                debug_assert!((bit >> 3) < bits.len());
-                *bits_ptr.add(bit >> 3) |= 1 << (bit & 7);
+            let byte_idx = bit >> 3;
+            let bit_off = bit & 7;
+            if byte_idx != pending_idx {
+                if pending_byte != 0 {
+                    debug_assert!(pending_idx < bits.len());
+                    *bits_ptr.add(pending_idx) = pending_byte;
+                }
+                pending_idx = byte_idx;
+                pending_byte = 0;
+            }
+            if bit_off + count <= 8 {
+                let mask = (((1u16 << count) - 1) as u8) << bit_off;
+                pending_byte |= mask;
             } else {
-                set_bits_unchecked(bits_ptr, bit, count);
+                let take = 8 - bit_off;
+                pending_byte |= (((1u16 << take) - 1) as u8) << bit_off;
+                debug_assert!(pending_idx < bits.len());
+                *bits_ptr.add(pending_idx) = pending_byte;
+                let rem = count - take;
+                let next_bit = bit + take;
+                let tail = rem & 7;
+                let aligned = rem - tail;
+                if aligned != 0 {
+                    set_bits_unchecked(bits_ptr, next_bit, aligned);
+                }
+                pending_idx = (next_bit + aligned) >> 3;
+                pending_byte = ((1u16 << tail) - 1) as u8;
             }
             valid_count += count;
         }
         debug_assert!(v_pos + vlen * count <= total_bytes);
         debug_assert!(e_pos + count <= rows + 1);
         write_string_run(src_ptr, vlen, count, v_base, &mut v_pos, e_base, &mut e_pos);
+    }
+    if HAS_NULLS && pending_byte != 0 {
+        debug_assert!(pending_idx < bits.len());
+        *bits_ptr.add(pending_idx) = pending_byte;
     }
     debug_assert!(v_pos <= total_bytes);
     debug_assert_eq!(e_pos, rows + 1);
@@ -2626,22 +2654,153 @@ fn chunks_to_dict(
     }
 }
 
+/// Copy `count` validity bits from `src` (starting at bit 0) into zero-filled
+/// tail space of `dst` starting at bit `dst_bit`, returning the number of set
+/// bits copied.
+///
+/// # Safety
+/// - `src` must be readable for `count.div_ceil(8)` bytes.
+/// - `dst` must be writable for `(dst_bit + count).div_ceil(8)` bytes, with all
+///   bits at index `>= dst_bit` initially zero.
+#[inline]
+unsafe fn copy_bits_count_unchecked(
+    src: *const u8,
+    dst: *mut u8,
+    dst_bit: usize,
+    count: usize,
+) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let full_bytes = count >> 3;
+    let rem = count & 7;
+    let mut byte_idx = dst_bit >> 3;
+    let sh = dst_bit & 7;
+    let mut valid = 0usize;
+    let mut i = 0usize;
+    if sh == 0 {
+        if full_bytes != 0 {
+            std::ptr::copy_nonoverlapping(src, dst.add(byte_idx), full_bytes);
+            while i + 8 <= full_bytes {
+                valid += src.add(i).cast::<u64>().read_unaligned().count_ones() as usize;
+                i += 8;
+            }
+            while i < full_bytes {
+                valid += (*src.add(i)).count_ones() as usize;
+                i += 1;
+            }
+        }
+        if rem != 0 {
+            let b = *src.add(full_bytes) & ((1u8 << rem) - 1);
+            *dst.add(byte_idx + full_bytes) = b;
+            valid += b.count_ones() as usize;
+        }
+        return valid;
+    }
+    while i + 8 <= full_bytes {
+        let word = src.add(i).cast::<u64>().read_unaligned();
+        valid += word.count_ones() as usize;
+        let d = dst.add(byte_idx);
+        let prev = d.cast::<u64>().read_unaligned();
+        d.cast::<u64>().write_unaligned(prev | (word << sh));
+        *d.add(8) |= (word >> (64 - sh)) as u8;
+        i += 8;
+        byte_idx += 8;
+    }
+    while i < full_bytes {
+        let b = *src.add(i);
+        valid += b.count_ones() as usize;
+        *dst.add(byte_idx) |= b << sh;
+        *dst.add(byte_idx + 1) |= b >> (8 - sh);
+        i += 1;
+        byte_idx += 1;
+    }
+    if rem != 0 {
+        let b = *src.add(full_bytes) & ((1u8 << rem) - 1);
+        valid += b.count_ones() as usize;
+        *dst.add(byte_idx) |= b << sh;
+        if sh + rem > 8 {
+            *dst.add(byte_idx + 1) |= b >> (8 - sh);
+        }
+    }
+    valid
+}
+
+#[inline(always)]
+unsafe fn prefetch_read(ptr: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = ptr;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StrOnlyChunkView<'a> {
+    vals: *const u8,
+    offs: *const i32,
+    nulls: *const u8,
+    #[cfg(debug_assertions)]
+    vals_len: usize,
+    #[cfg(debug_assertions)]
+    offs_len: usize,
+    #[cfg(debug_assertions)]
+    nulls_len: usize,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> StrOnlyChunkView<'a> {
+    #[inline(always)]
+    fn from_raw(s: &'a RawStringColumn) -> Self {
+        Self {
+            vals: s.values.as_ptr(),
+            offs: s.offsets.as_ptr(),
+            nulls: s.nulls.as_deref().map_or(std::ptr::null(), <[u8]>::as_ptr),
+            #[cfg(debug_assertions)]
+            vals_len: s.values.len(),
+            #[cfg(debug_assertions)]
+            offs_len: s.offsets.len(),
+            #[cfg(debug_assertions)]
+            nulls_len: s.nulls.as_deref().map_or(0, <[u8]>::len),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn resolve<const HAS_NULLS: bool>(self, local: usize) -> (bool, *const u8, usize) {
+        if HAS_NULLS && !self.nulls.is_null() {
+            #[cfg(debug_assertions)]
+            debug_assert!((local >> 3) < self.nulls_len);
+            if (*self.nulls.add(local >> 3) >> (local & 7)) & 1 == 0 {
+                return (false, std::ptr::NonNull::dangling().as_ptr(), 0);
+            }
+        }
+        #[cfg(debug_assertions)]
+        debug_assert!(local + 1 < self.offs_len);
+        let lo = *self.offs.add(local) as usize;
+        let hi = *self.offs.add(local + 1) as usize;
+        #[cfg(debug_assertions)]
+        debug_assert!(lo <= hi && hi <= self.vals_len);
+        (true, self.vals.add(lo), hi - lo)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum StrChunkView<'a> {
     Empty,
     Const(&'a [u8]),
-    Str {
-        vals: *const u8,
-        offs: *const i32,
-        nulls: *const u8,
-        #[cfg(debug_assertions)]
-        vals_len: usize,
-        #[cfg(debug_assertions)]
-        offs_len: usize,
-        #[cfg(debug_assertions)]
-        nulls_len: usize,
-        _marker: std::marker::PhantomData<&'a ()>,
-    },
+    Str(StrOnlyChunkView<'a>),
 }
 
 #[inline(always)]
@@ -2665,33 +2824,7 @@ unsafe fn resolve_str_row<const HAS_NULLS: bool>(
 ) -> (bool, *const u8, usize) {
     match view {
         StrChunkView::Const(bytes) => (true, bytes.as_ptr(), bytes.len()),
-        StrChunkView::Str {
-            vals,
-            offs,
-            nulls,
-            #[cfg(debug_assertions)]
-            vals_len,
-            #[cfg(debug_assertions)]
-            offs_len,
-            #[cfg(debug_assertions)]
-            nulls_len,
-            ..
-        } => {
-            if HAS_NULLS && !nulls.is_null() {
-                #[cfg(debug_assertions)]
-                debug_assert!((local >> 3) < nulls_len);
-                if (*nulls.add(local >> 3) >> (local & 7)) & 1 == 0 {
-                    return (false, std::ptr::NonNull::dangling().as_ptr(), 0);
-                }
-            }
-            #[cfg(debug_assertions)]
-            debug_assert!(local + 1 < offs_len);
-            let lo = *offs.add(local) as usize;
-            let hi = *offs.add(local + 1) as usize;
-            #[cfg(debug_assertions)]
-            debug_assert!(lo <= hi && hi <= vals_len);
-            (true, vals.add(lo), hi - lo)
-        }
+        StrChunkView::Str(s) => s.resolve::<HAS_NULLS>(local),
         StrChunkView::Empty => {
             debug_assert!(HAS_NULLS, "non-empty Empty chunk when !any_nulls");
             (false, std::ptr::NonNull::dangling().as_ptr(), 0)
@@ -2699,18 +2832,38 @@ unsafe fn resolve_str_row<const HAS_NULLS: bool>(
     }
 }
 
-/// Gathers string rows from `views` into `values`, `offsets`, and (when
-/// `HAS_NULLS`) `bits` using `inv`. Resolves byte-aligned 8-row groups before
-/// copying so validity bytes are written once and chunk lookups run without
-/// waiting on `v_pos`.
+#[inline(always)]
+unsafe fn resolve_str_at<const ALL_STR: bool, const HAS_NULLS: bool>(
+    views: &[StrChunkView<'_>],
+    str_views: &[StrOnlyChunkView<'_>],
+    ci: usize,
+    local: usize,
+) -> (bool, *const u8, usize) {
+    if ALL_STR {
+        debug_assert!(ci < str_views.len());
+        str_views.get_unchecked(ci).resolve::<HAS_NULLS>(local)
+    } else {
+        debug_assert!(ci < views.len());
+        resolve_str_row::<HAS_NULLS>(*views.get_unchecked(ci), local)
+    }
+}
+
+/// Gathers string rows from `views` (or compact tagless `str_views` when
+/// `ALL_STR`) into `values`, `offsets`, and (when `HAS_NULLS`) `bits` using
+/// `inv`. Resolves 16-row groups and prefetches non-empty payloads before
+/// copying so chunk lookups and cache misses overlap, and stores 16 validity
+/// bits in one unaligned `u16` write.
 ///
 /// # Safety
 /// - `values` must have capacity for all gathered bytes (`<= total_bytes <= i32::MAX`).
 /// - `offsets` must have capacity for `inv.len() + 1` elements with slot 0 initialized to 0.
 /// - When `HAS_NULLS`, `bits` must have length `inv.len().div_ceil(8)`.
-/// - Every `pos` in `inv` must map via `chunk_rows` to a valid `(chunk_idx, local)` entry in `views`.
-unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool>(
+/// - Every `pos` in `inv` must map via `chunk_rows` to a valid `(chunk_idx, local)` entry
+///   in `str_views` (when `ALL_STR`) or `views` (otherwise).
+#[allow(clippy::too_many_arguments)]
+unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool, const ALL_STR: bool>(
     views: &[StrChunkView<'_>],
+    str_views: &[StrOnlyChunkView<'_>],
     inv: &[u32],
     chunk_rows: usize,
     total_bytes: usize,
@@ -2732,25 +2885,28 @@ unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool>(
     let dangling: *const u8 = std::ptr::NonNull::<u8>::dangling().as_ptr();
     let mut v_pos = 0usize;
     let mut valid_count = 0usize;
-    let (chunks8, rem) = inv.as_chunks::<8>();
+    let (chunks16, rem) = inv.as_chunks::<16>();
     let mut orig_idx = 0usize;
-    for chunk8 in chunks8 {
-        let mut resolved = [(dangling, 0usize); 8];
-        let mut valid_byte = 0u8;
-        for (k, (&pos, slot)) in chunk8.iter().zip(resolved.iter_mut()).enumerate() {
+    for chunk16 in chunks16 {
+        let mut resolved = [(dangling, 0usize); 16];
+        let mut valid_word = 0u16;
+        for (k, (&pos, slot)) in chunk16.iter().zip(resolved.iter_mut()).enumerate() {
             let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
-            debug_assert!(ci < views.len());
             let (valid, src_ptr, vlen) =
-                resolve_str_row::<HAS_NULLS>(*views.get_unchecked(ci), local);
+                resolve_str_at::<ALL_STR, HAS_NULLS>(views, str_views, ci, local);
+            if vlen != 0 {
+                prefetch_read(src_ptr);
+            }
             if HAS_NULLS {
-                valid_byte |= (valid as u8) << k;
+                valid_word |= (valid as u16) << k;
             }
             *slot = (src_ptr, vlen);
         }
         if HAS_NULLS {
-            debug_assert!((orig_idx >> 3) < bits.len());
-            *b_base.add(orig_idx >> 3) = valid_byte;
-            valid_count += valid_byte.count_ones() as usize;
+            let b_idx = orig_idx >> 3;
+            debug_assert!(b_idx + 2 <= bits.len());
+            std::ptr::write_unaligned(b_base.add(b_idx).cast::<u16>(), valid_word.to_le());
+            valid_count += valid_word.count_ones() as usize;
         }
         for (k, &(src_ptr, vlen)) in resolved.iter().enumerate() {
             if vlen != 0 {
@@ -2761,18 +2917,35 @@ unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool>(
             debug_assert!(orig_idx + 1 + k <= total_rows);
             *o_base.add(orig_idx + 1 + k) = v_pos as i32;
         }
-        orig_idx += 8;
+        orig_idx += 16;
     }
     if !rem.is_empty() {
-        let mut valid_byte = 0u8;
+        let mut resolved = [(dangling, 0usize); 15];
+        let mut valid_word = 0u16;
         for (k, &pos) in rem.iter().enumerate() {
             let (ci, local) = split_chunk_pos::<POW2>(pos as usize, shift, mask, chunk_rows);
-            debug_assert!(ci < views.len());
             let (valid, src_ptr, vlen) =
-                resolve_str_row::<HAS_NULLS>(*views.get_unchecked(ci), local);
-            if HAS_NULLS {
-                valid_byte |= (valid as u8) << k;
+                resolve_str_at::<ALL_STR, HAS_NULLS>(views, str_views, ci, local);
+            if vlen != 0 {
+                prefetch_read(src_ptr);
             }
+            if HAS_NULLS {
+                valid_word |= (valid as u16) << k;
+            }
+            resolved[k] = (src_ptr, vlen);
+        }
+        if HAS_NULLS {
+            let b_idx = orig_idx >> 3;
+            if rem.len() > 8 {
+                debug_assert!(b_idx + 2 <= bits.len());
+                std::ptr::write_unaligned(b_base.add(b_idx).cast::<u16>(), valid_word.to_le());
+            } else {
+                debug_assert!(b_idx < bits.len());
+                *b_base.add(b_idx) = valid_word as u8;
+            }
+            valid_count += valid_word.count_ones() as usize;
+        }
+        for (k, &(src_ptr, vlen)) in resolved[..rem.len()].iter().enumerate() {
             if vlen != 0 {
                 debug_assert!(v_pos.checked_add(vlen).is_some_and(|n| n <= total_bytes));
                 crate::simd::copy_short_nonoverlapping(src_ptr, v_base.add(v_pos), vlen);
@@ -2780,11 +2953,6 @@ unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool>(
             }
             debug_assert!(orig_idx + 1 + k <= total_rows);
             *o_base.add(orig_idx + 1 + k) = v_pos as i32;
-        }
-        if HAS_NULLS {
-            debug_assert!((orig_idx >> 3) < bits.len());
-            *b_base.add(orig_idx >> 3) = valid_byte;
-            valid_count += valid_byte.count_ones() as usize;
         }
     }
     if HAS_NULLS {
@@ -2799,6 +2967,185 @@ unsafe fn gather_str_rows<const POW2: bool, const HAS_NULLS: bool>(
     valid_count
 }
 
+fn concat_string_columns(
+    col_chunks: Vec<ArrowColumn>,
+    total_rows: usize,
+    col_name: &str,
+) -> Result<ArrayRef, ArrowError> {
+    let mut any_nulls = false;
+    let mut total_bytes = 0usize;
+    let mut seen_rows = 0usize;
+    for c in &col_chunks {
+        let (rows, len) = match c {
+            ArrowColumn::Str(s) => {
+                if s.nulls.is_some() {
+                    any_nulls = true;
+                }
+                (s.len, s.values.len())
+            }
+            ArrowColumn::ConstStr { value, rows, .. } => {
+                let len = value.len().checked_mul(*rows).ok_or_else(|| {
+                    ArrowError::Io(format!(
+                        "decoded column {col_name} exceeds 2 GiB in one batch"
+                    ))
+                })?;
+                (*rows, len)
+            }
+            ArrowColumn::Empty { rows, .. } => {
+                if *rows > 0 {
+                    any_nulls = true;
+                }
+                (*rows, 0)
+            }
+            _ => unreachable!("string column chunk"),
+        };
+        seen_rows += rows;
+        total_bytes = total_bytes
+            .checked_add(len)
+            .filter(|&n| i32::try_from(n).is_ok())
+            .ok_or_else(|| {
+                ArrowError::Io(format!(
+                    "decoded column {col_name} exceeds 2 GiB in one batch"
+                ))
+            })?;
+    }
+    assert_eq!(seen_rows, total_rows);
+    if total_rows == 0 {
+        return Ok(new_empty_array(&DataType::Utf8));
+    }
+    let mut values = Vec::<u8>::with_capacity(total_bytes);
+    let mut offsets = Vec::<i32>::with_capacity(total_rows + 1);
+    offsets.push(0);
+    let mut bits = if any_nulls {
+        vec![0u8; total_rows.div_ceil(8)]
+    } else {
+        Vec::new()
+    };
+    let v_base = values.as_mut_ptr();
+    let o_base = offsets.as_mut_ptr();
+    let b_base = bits.as_mut_ptr();
+    let mut v_pos = 0usize;
+    let mut row_pos = 0usize;
+    let mut valid_count = 0usize;
+    // SAFETY: `values` holds exact `total_bytes <= i32::MAX`, `offsets` holds
+    // `total_rows + 1` with slot 0 initialized to 0, and when `any_nulls`,
+    // `bits` holds `total_rows.div_ceil(8)` zero-initialized bytes.
+    unsafe {
+        for chunk in &col_chunks {
+            match chunk {
+                ArrowColumn::Empty { rows, .. } => {
+                    let rows = *rows;
+                    if rows > 0 {
+                        debug_assert!(row_pos + rows <= total_rows);
+                        crate::simd::fill_linear_i32(
+                            o_base.add(row_pos + 1),
+                            v_pos as i32,
+                            0,
+                            rows,
+                        );
+                        row_pos += rows;
+                    }
+                }
+                ArrowColumn::ConstStr { value, rows, .. } => {
+                    let rows = *rows;
+                    if rows > 0 {
+                        let bytes = value.as_bytes();
+                        let vlen = bytes.len();
+                        let span = vlen * rows;
+                        debug_assert!(v_pos + span <= total_bytes);
+                        debug_assert!(row_pos + rows <= total_rows);
+                        if vlen > 0 {
+                            crate::simd::fill_repeated_bytes_raw(
+                                v_base.add(v_pos),
+                                bytes.as_ptr(),
+                                vlen,
+                                rows,
+                            );
+                        }
+                        crate::simd::fill_linear_i32(
+                            o_base.add(row_pos + 1),
+                            v_pos as i32,
+                            vlen as i32,
+                            rows,
+                        );
+                        if any_nulls {
+                            set_bits_unchecked(b_base, row_pos, rows);
+                            valid_count += rows;
+                        }
+                        v_pos += span;
+                        row_pos += rows;
+                    }
+                }
+                ArrowColumn::Str(s) => {
+                    let rows = s.len;
+                    if rows > 0 {
+                        let vlen = s.values.len();
+                        debug_assert_eq!(s.offsets[0], 0);
+                        debug_assert_eq!(s.offsets[rows] as usize, vlen);
+                        debug_assert!(v_pos + vlen <= total_bytes);
+                        debug_assert!(row_pos + rows <= total_rows);
+                        if vlen > 0 {
+                            std::ptr::copy_nonoverlapping(
+                                s.values.as_ptr(),
+                                v_base.add(v_pos),
+                                vlen,
+                            );
+                        }
+                        let src_o = s.offsets.as_ptr().add(1);
+                        let dst_o = o_base.add(row_pos + 1);
+                        if v_pos == 0 {
+                            std::ptr::copy_nonoverlapping(src_o, dst_o, rows);
+                        } else {
+                            let base = v_pos as i32;
+                            for i in 0..rows {
+                                *dst_o.add(i) = *src_o.add(i) + base;
+                            }
+                        }
+                        if any_nulls {
+                            if let Some(src_nulls) = &s.nulls {
+                                debug_assert!(src_nulls.len() >= rows.div_ceil(8));
+                                valid_count += copy_bits_count_unchecked(
+                                    src_nulls.as_ptr(),
+                                    b_base,
+                                    row_pos,
+                                    rows,
+                                );
+                            } else {
+                                set_bits_unchecked(b_base, row_pos, rows);
+                                valid_count += rows;
+                            }
+                        }
+                        v_pos += vlen;
+                        row_pos += rows;
+                    }
+                }
+                _ => unreachable!("string column chunk"),
+            }
+        }
+        debug_assert_eq!(v_pos, total_bytes);
+        debug_assert_eq!(row_pos, total_rows);
+        values.set_len(v_pos);
+        offsets.set_len(total_rows + 1);
+        let nulls = if any_nulls && valid_count < total_rows {
+            Some(arrow_buffer::NullBuffer::new_unchecked(
+                arrow_buffer::BooleanBuffer::new(
+                    arrow_buffer::Buffer::from_vec(bits),
+                    0,
+                    total_rows,
+                ),
+                total_rows - valid_count,
+            ))
+        } else {
+            None
+        };
+        Ok(Arc::new(arrow_array::StringArray::new_unchecked(
+            arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
+            values.into(),
+            nulls,
+        )))
+    }
+}
+
 fn fused_gather_strings(
     col_chunks: Vec<ArrowColumn>,
     total_rows: usize,
@@ -2807,118 +3154,175 @@ fn fused_gather_strings(
     col_name: &str,
 ) -> Result<ArrayRef, ArrowError> {
     assert_eq!(inv.len(), total_rows);
-    let any_nulls = col_chunks.iter().any(|c| match c {
-        ArrowColumn::Empty { rows, .. } => *rows > 0,
-        ArrowColumn::ConstStr { .. } => false,
-        ArrowColumn::Str(s) => s.nulls.is_some(),
-        _ => unreachable!("string column chunk"),
-    });
-    let total_bytes: usize = col_chunks
-        .iter()
-        .try_fold(0usize, |acc, c| {
-            let len = match c {
-                ArrowColumn::Str(s) => s.values.len(),
-                ArrowColumn::ConstStr { value, rows, .. } => value.len().checked_mul(*rows)?,
-                ArrowColumn::Empty { .. } => 0,
-                _ => unreachable!("string column chunk"),
-            };
-            acc.checked_add(len)
-        })
-        .filter(|&n| i32::try_from(n).is_ok())
-        .ok_or_else(|| {
-            ArrowError::Io(format!(
-                "decoded column {col_name} exceeds 2 GiB in one batch"
-            ))
-        })?;
-    let views: Vec<StrChunkView<'_>> = col_chunks
-        .iter()
-        .map(|c| match c {
-            ArrowColumn::ConstStr { value, .. } => StrChunkView::Const(value.as_bytes()),
-            ArrowColumn::Str(s) => StrChunkView::Str {
-                vals: s.values.as_ptr(),
-                offs: s.offsets.as_ptr(),
-                nulls: s.nulls.as_deref().map_or(std::ptr::null(), <[u8]>::as_ptr),
-                #[cfg(debug_assertions)]
-                vals_len: s.values.len(),
-                #[cfg(debug_assertions)]
-                offs_len: s.offsets.len(),
-                #[cfg(debug_assertions)]
-                nulls_len: s.nulls.as_deref().map_or(0, <[u8]>::len),
-                _marker: std::marker::PhantomData,
-            },
-            ArrowColumn::Empty { .. } => StrChunkView::Empty,
+    let mut any_nulls = false;
+    let mut any_empty = false;
+    let mut any_const = false;
+    let mut total_bytes = 0usize;
+    for c in &col_chunks {
+        let len = match c {
+            ArrowColumn::Str(s) => {
+                if s.nulls.is_some() {
+                    any_nulls = true;
+                }
+                s.values.len()
+            }
+            ArrowColumn::ConstStr { value, rows, .. } => {
+                any_const = true;
+                value.len().checked_mul(*rows).ok_or_else(|| {
+                    ArrowError::Io(format!(
+                        "decoded column {col_name} exceeds 2 GiB in one batch"
+                    ))
+                })?
+            }
+            ArrowColumn::Empty { rows, .. } => {
+                any_empty = true;
+                if *rows > 0 {
+                    any_nulls = true;
+                }
+                0
+            }
             _ => unreachable!("string column chunk"),
-        })
-        .collect();
+        };
+        total_bytes = total_bytes
+            .checked_add(len)
+            .filter(|&n| i32::try_from(n).is_ok())
+            .ok_or_else(|| {
+                ArrowError::Io(format!(
+                    "decoded column {col_name} exceeds 2 GiB in one batch"
+                ))
+            })?;
+    }
+    let all_str = !any_empty && !any_const;
+    let (views, str_views): (Vec<StrChunkView<'_>>, Vec<StrOnlyChunkView<'_>>) = if all_str {
+        let sv = col_chunks
+            .iter()
+            .map(|c| match c {
+                ArrowColumn::Str(s) => StrOnlyChunkView::from_raw(s),
+                _ => unreachable!("all chunks verified Str"),
+            })
+            .collect();
+        (Vec::new(), sv)
+    } else {
+        let v = col_chunks
+            .iter()
+            .map(|c| match c {
+                ArrowColumn::ConstStr { value, .. } => StrChunkView::Const(value.as_bytes()),
+                ArrowColumn::Str(s) => StrChunkView::Str(StrOnlyChunkView::from_raw(s)),
+                ArrowColumn::Empty { .. } => StrChunkView::Empty,
+                _ => unreachable!("string column chunk"),
+            })
+            .collect();
+        (v, Vec::new())
+    };
     let mut values = Vec::<u8>::with_capacity(total_bytes);
     let mut offsets = Vec::<i32>::with_capacity(total_rows + 1);
     offsets.push(0);
     let is_pow2 = chunk_rows.is_power_of_two();
-    if !any_nulls {
-        // SAFETY: `values` holds exact `total_bytes`, `offsets` holds `total_rows + 1`,
-        // and `inv` is a bijection onto valid `(chunk_idx, local)` entries.
-        unsafe {
-            if is_pow2 {
-                gather_str_rows::<true, false>(
-                    &views,
-                    inv,
-                    chunk_rows,
-                    total_bytes,
-                    &mut values,
-                    &mut offsets,
-                    &mut [],
-                );
-            } else {
-                gather_str_rows::<false, false>(
-                    &views,
-                    inv,
-                    chunk_rows,
-                    total_bytes,
-                    &mut values,
-                    &mut offsets,
-                    &mut [],
-                );
-            }
-            return Ok(Arc::new(arrow_array::StringArray::new_unchecked(
-                arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
-                values.into(),
-                None,
-            )));
-        }
-    }
-    let mut bits = vec![0u8; total_rows.div_ceil(8)];
+    let mut bits = if any_nulls {
+        vec![0u8; total_rows.div_ceil(8)]
+    } else {
+        Vec::new()
+    };
     // SAFETY: `values` holds exact `total_bytes`, `offsets` holds `total_rows + 1`,
-    // `bits` holds `total_rows.div_ceil(8)` zeroed bytes, and `inv` is a bijection.
+    // `bits` holds `total_rows.div_ceil(8)` zeroed bytes when `any_nulls`, and `inv`
+    // is a bijection onto valid `(chunk_idx, local)` entries.
     unsafe {
-        let valid_count = if is_pow2 {
-            gather_str_rows::<true, true>(
+        let valid_count = match (is_pow2, any_nulls, all_str) {
+            (true, false, true) => gather_str_rows::<true, false, true>(
                 &views,
+                &str_views,
                 inv,
                 chunk_rows,
                 total_bytes,
                 &mut values,
                 &mut offsets,
                 &mut bits,
-            )
-        } else {
-            gather_str_rows::<false, true>(
+            ),
+            (false, false, true) => gather_str_rows::<false, false, true>(
                 &views,
+                &str_views,
                 inv,
                 chunk_rows,
                 total_bytes,
                 &mut values,
                 &mut offsets,
                 &mut bits,
-            )
+            ),
+            (true, false, false) => gather_str_rows::<true, false, false>(
+                &views,
+                &str_views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            ),
+            (false, false, false) => gather_str_rows::<false, false, false>(
+                &views,
+                &str_views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            ),
+            (true, true, true) => gather_str_rows::<true, true, true>(
+                &views,
+                &str_views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            ),
+            (false, true, true) => gather_str_rows::<false, true, true>(
+                &views,
+                &str_views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            ),
+            (true, true, false) => gather_str_rows::<true, true, false>(
+                &views,
+                &str_views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            ),
+            (false, true, false) => gather_str_rows::<false, true, false>(
+                &views,
+                &str_views,
+                inv,
+                chunk_rows,
+                total_bytes,
+                &mut values,
+                &mut offsets,
+                &mut bits,
+            ),
         };
-        let nulls = arrow_buffer::NullBuffer::new_unchecked(
-            arrow_buffer::BooleanBuffer::new(arrow_buffer::Buffer::from_vec(bits), 0, total_rows),
-            total_rows - valid_count,
-        );
+        let nulls = any_nulls.then(|| {
+            arrow_buffer::NullBuffer::new_unchecked(
+                arrow_buffer::BooleanBuffer::new(
+                    arrow_buffer::Buffer::from_vec(bits),
+                    0,
+                    total_rows,
+                ),
+                total_rows - valid_count,
+            )
+        });
         Ok(Arc::new(arrow_array::StringArray::new_unchecked(
             arrow_buffer::OffsetBuffer::new_unchecked(offsets.into()),
             values.into(),
-            Some(nulls),
+            nulls,
         )))
     }
 }
@@ -3287,6 +3691,14 @@ fn decode_rows(
                             )?,
                             IdsDType::Int => fused_scatter_i64(col_chunks, total_rows, order),
                             IdsDType::Float => fused_scatter_f64(col_chunks, total_rows, order),
+                        };
+                        return Ok((ci, arr));
+                    }
+                    if !dictionary && meta.dtype == IdsDType::Str {
+                        let arr = if col_chunks.len() == 1 {
+                            col_chunks.into_iter().next().unwrap().into_array()
+                        } else {
+                            concat_string_columns(col_chunks, total_rows, &meta.name)?
                         };
                         return Ok((ci, arr));
                     }
@@ -4367,6 +4779,76 @@ mod tests {
             fused_gather_strings(vec![make_empty(0)], 0, 0, &[], "empty").expect("gather empty");
         assert_exact(empty, &[]);
 
+        // 16-row path: cover every tail 0..=15 mod 16 for BOTH ALL_STR (dense + nullable)
+        // and mixed views (dense + nullable), across pow2 (16) and non-pow2 (17) chunk_rows.
+        for chunk_rows in [16usize, 17usize] {
+            for tail in 0..=15usize {
+                for with_nulls in [false, true] {
+                    // ALL_STR chunks (every chunk is ArrowColumn::Str).
+                    let make_vals = |len: usize, seed: usize| -> Vec<Option<&'static str>> {
+                        (0..len)
+                            .map(|i| match (i + seed) % 5 {
+                                0 if with_nulls => None,
+                                1 => Some(""),
+                                2 => Some("X"),
+                                3 => Some("SHORT_STR"),
+                                _ => Some("LONGER_PAYLOAD_OVER_SIXTEEN_BYTES"),
+                            })
+                            .collect()
+                    };
+                    let c0 = make_vals(chunk_rows, 0);
+                    let c1 = make_vals(chunk_rows, 2);
+                    let c_tail = make_vals(tail, 4);
+                    let mut all_str_chunks = vec![make_str(&c0), make_str(&c1)];
+                    let mut flat = Vec::new();
+                    flat.extend_from_slice(&c0);
+                    flat.extend_from_slice(&c1);
+                    if tail > 0 {
+                        all_str_chunks.push(make_str(&c_tail));
+                        flat.extend_from_slice(&c_tail);
+                    }
+                    let total = flat.len();
+                    let inv: Vec<u32> = (0..total).rev().map(|i| i as u32).collect();
+                    let expected: Vec<Option<&str>> =
+                        inv.iter().map(|&p| flat[p as usize]).collect();
+                    let got =
+                        fused_gather_strings(all_str_chunks, total, chunk_rows, &inv, "all_str")
+                            .expect("gather all_str");
+                    assert_exact(got, &expected);
+
+                    // Mixed views (ConstStr + Str + optional Empty) with exact same total % 16 == tail.
+                    let m0: Vec<Option<&'static str>> = if with_nulls {
+                        vec![None; chunk_rows]
+                    } else {
+                        vec![Some("CONST_ALPHA"); chunk_rows]
+                    };
+                    let mut mixed_chunks = vec![
+                        if with_nulls {
+                            make_empty(chunk_rows)
+                        } else {
+                            make_const("CONST_ALPHA", chunk_rows)
+                        },
+                        make_str(&c1),
+                    ];
+                    let mut mflat = Vec::new();
+                    mflat.extend_from_slice(&m0);
+                    mflat.extend_from_slice(&c1);
+                    if tail > 0 {
+                        mixed_chunks.push(make_str(&c_tail));
+                        mflat.extend_from_slice(&c_tail);
+                    }
+                    let mtotal = mflat.len();
+                    let minv: Vec<u32> = (0..mtotal).rev().map(|i| i as u32).collect();
+                    let mexpected: Vec<Option<&str>> =
+                        minv.iter().map(|&p| mflat[p as usize]).collect();
+                    let mgot =
+                        fused_gather_strings(mixed_chunks, mtotal, chunk_rows, &minv, "mixed16")
+                            .expect("gather mixed16");
+                    assert_exact(mgot, &mexpected);
+                }
+            }
+        }
+
         // Exact 0-row tail when mixing ConstStr and Empty, checking overflow guard without allocation.
         let err = fused_gather_strings(
             vec![make_const("abcd", (i32::MAX as usize / 4) + 1)],
@@ -4377,6 +4859,252 @@ mod tests {
         )
         .expect_err("must reject > 2 GiB ConstStr");
         assert!(err.to_string().contains("exceeds 2 GiB"), "err={err}");
+    }
+
+    #[test]
+    fn concat_string_columns_matches_arrow_concat_oracle() {
+        let make_const = |value: &'static str, rows: usize| ArrowColumn::ConstStr {
+            value,
+            capacity: rows,
+            rows,
+        };
+        let make_empty = |rows: usize| ArrowColumn::Empty {
+            dtype: IdsDType::Str,
+            capacity: rows,
+            rows,
+        };
+        let make_str = |vals: &[Option<&str>]| {
+            let mut col: Option<RawStringColumn> = None;
+            for (i, v) in vals.iter().enumerate() {
+                if let Some(s) = v {
+                    match &mut col {
+                        Some(c) => c.push(i, s),
+                        None => col = Some(RawStringColumn::new(vals.len(), i, s)),
+                    }
+                }
+            }
+            let mut c = col.expect("at least one non-null value");
+            c.finish_rows(vals.len());
+            ArrowColumn::Str(c)
+        };
+        let clone_col = |c: &ArrowColumn| match c {
+            ArrowColumn::Empty { dtype, rows, .. } => ArrowColumn::Empty {
+                dtype: *dtype,
+                capacity: *rows,
+                rows: *rows,
+            },
+            ArrowColumn::ConstStr { value, rows, .. } => ArrowColumn::ConstStr {
+                value,
+                capacity: *rows,
+                rows: *rows,
+            },
+            ArrowColumn::Str(s) => ArrowColumn::Str(RawStringColumn {
+                values: s.values.clone(),
+                offsets: s.offsets.clone(),
+                nulls: s.nulls.clone(),
+                len: s.len,
+                capacity: s.capacity,
+            }),
+            _ => unreachable!(),
+        };
+        let check = |chunks: Vec<ArrowColumn>, label: &str| {
+            let total_rows: usize = chunks
+                .iter()
+                .map(|c| match c {
+                    ArrowColumn::Empty { rows, .. } => *rows,
+                    ArrowColumn::ConstStr { rows, .. } => *rows,
+                    ArrowColumn::Str(s) => s.len,
+                    _ => unreachable!(),
+                })
+                .sum();
+            let parts: Vec<ArrayRef> = chunks.iter().map(|c| clone_col(c).into_array()).collect();
+            let refs: Vec<&dyn Array> = parts.iter().map(Arc::as_ref).collect();
+            let want_arr = if parts.is_empty() {
+                new_empty_array(&DataType::Utf8)
+            } else {
+                concat(&refs).expect("oracle concat")
+            };
+            let got_arr = concat_string_columns(chunks, total_rows, label).expect("direct concat");
+            got_arr.to_data().validate_full().expect("valid array");
+            let got = got_arr.as_string::<i32>();
+            let want = want_arr.as_string::<i32>();
+            assert_eq!(got.len(), want.len(), "{label}: len");
+            assert_eq!(
+                got.values().as_slice(),
+                want.values().as_slice(),
+                "{label}: values"
+            );
+            assert_eq!(
+                got.offsets().as_ref(),
+                want.offsets().as_ref(),
+                "{label}: offsets"
+            );
+            assert_eq!(got.null_count(), want.null_count(), "{label}: null_count");
+            match (got.nulls(), want.nulls()) {
+                (Some(gn), Some(wn)) => {
+                    assert_eq!(
+                        gn.buffer().as_slice(),
+                        wn.buffer().as_slice(),
+                        "{label}: nulls bitmap"
+                    );
+                }
+                (None, None) => {}
+                (g, w) => panic!("{label}: null buffer mismatch got={g:?} want={w:?}"),
+            }
+        };
+
+        let dense_vals = |n: usize, tag: &'static str| -> Vec<Option<&'static str>> {
+            (0..n)
+                .map(|i| Some(if i % 3 == 0 { "" } else { tag }))
+                .collect()
+        };
+        let sparse_vals = |n: usize, seed: usize| -> Vec<Option<&'static str>> {
+            (0..n)
+                .map(|i| match (i + seed) % 7 {
+                    0 | 3 => None,
+                    1 => Some(""),
+                    2 => Some("A"),
+                    4 => Some("MID_LEN_STR"),
+                    _ => Some("LONG_PAYLOAD_OVER_SIXTEEN_BYTES"),
+                })
+                .collect()
+        };
+
+        // 1. No nulls: aligned & unaligned chunk lengths mixing ConstStr, empty ConstStr, dense Str.
+        check(
+            vec![
+                make_const("HONDA", 8),
+                make_str(&dense_vals(5, "FORD")),
+                make_const("", 3),
+                make_str(&dense_vals(16, "TOYOTA")),
+                make_const("BMW", 0),
+                make_str(&dense_vals(1, "KIA")),
+            ],
+            "dense-mixed",
+        );
+
+        // 2. With nulls: starts aligned, then hits unaligned offsets across >64-row chunks (exercises u64 shift loop).
+        check(
+            vec![
+                make_str(&sparse_vals(73, 0)),
+                make_empty(3),
+                make_const("CONST", 5),
+                make_str(&sparse_vals(65, 2)),
+                make_str(&dense_vals(9, "DENSE")),
+                make_empty(0),
+                make_str(&sparse_vals(8, 5)),
+                make_empty(16),
+                make_str(&sparse_vals(1, 1)),
+                make_const("", 4),
+                make_str(&sparse_vals(72, 3)),
+            ],
+            "nullable-mixed-unaligned",
+        );
+
+        // 3. Starts with Empty (unaligned offset 3), followed by Str with trailing unused bits masked.
+        let mut dirty = match make_str(&sparse_vals(70, 4)) {
+            ArrowColumn::Str(s) => s,
+            _ => unreachable!(),
+        };
+        if let Some(bits) = &mut dirty.nulls {
+            // Dirty the 2 unused top bits of the last byte (70 % 8 == 6).
+            let last = bits.last_mut().unwrap();
+            *last |= 0b1100_0000;
+        }
+        check(
+            vec![make_empty(3), ArrowColumn::Str(dirty), make_const("END", 6)],
+            "dirty-trailing-null-bits",
+        );
+
+        // 4. All-Empty chunks (aligned and unaligned).
+        check(
+            vec![make_empty(5), make_empty(0), make_empty(11)],
+            "all-empty",
+        );
+
+        // 5. Total rows == 0 across multiple zero-row chunks.
+        check(
+            vec![make_empty(0), make_const("X", 0)],
+            "all-zero-row-chunks",
+        );
+
+        // 6. Aligned byte boundaries (multiples of 8) for all chunk types.
+        check(
+            vec![
+                make_str(&sparse_vals(64, 0)),
+                make_const("ALIGNED", 16),
+                make_empty(8),
+                make_str(&sparse_vals(72, 1)),
+                make_str(&dense_vals(24, "OK")),
+            ],
+            "nullable-aligned",
+        );
+
+        // 7. > 2 GiB guard without allocation.
+        let err = concat_string_columns(
+            vec![make_const("abcd", (i32::MAX as usize / 4) + 1)],
+            (i32::MAX as usize / 4) + 1,
+            "huge",
+        )
+        .expect_err("must reject > 2 GiB ConstStr");
+        assert!(err.to_string().contains("exceeds 2 GiB"), "err={err}");
+    }
+
+    #[test]
+    fn fill_string_runs_validity_batching_exact_null_bitmap() {
+        let src: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("a"),
+            Some("bb"),
+            Some("cccccccccccccccccc"),
+            Some(""),
+            None,
+        ]));
+        for start_pad in 0..8u32 {
+            for run_len in 1..=20u32 {
+                let mut runs = Vec::new();
+                let mut expected: Vec<Option<&str>> = Vec::new();
+                if start_pad > 0 {
+                    runs.push((4, start_pad));
+                    expected.extend(std::iter::repeat_n(None, start_pad as usize));
+                }
+                for step in 0..6u32 {
+                    let s = step % 4;
+                    let val = src.as_string::<i32>().value(s as usize);
+                    runs.push((s, run_len));
+                    expected.extend(std::iter::repeat_n(Some(val), run_len as usize));
+                    let gap = (step % 3) + 1;
+                    runs.push((4, gap));
+                    expected.extend(std::iter::repeat_n(None, gap as usize));
+                }
+                // Trailing valid singletons and a multi-byte run to test final flush.
+                runs.push((0, 1));
+                expected.push(Some("a"));
+                runs.push((1, 1));
+                expected.push(Some("bb"));
+                runs.push((2, run_len));
+                expected.extend(std::iter::repeat_n(
+                    Some("cccccccccccccccccc"),
+                    run_len as usize,
+                ));
+                let rows = expected.len();
+                let out = Runs {
+                    runs,
+                    rows,
+                    distinct: 5,
+                }
+                .gather(&[Arc::clone(&src)], false);
+                let got = out[0].as_string::<i32>();
+                let want = StringArray::from(expected);
+                assert_eq!(got.value_data(), want.value_data());
+                assert_eq!(got.value_offsets(), want.value_offsets());
+                assert_eq!(got.null_count(), want.null_count());
+                assert_eq!(
+                    got.nulls().unwrap().buffer().as_slice(),
+                    want.nulls().unwrap().buffer().as_slice(),
+                    "start_pad={start_pad} run_len={run_len}"
+                );
+            }
+        }
     }
 
     #[test]
