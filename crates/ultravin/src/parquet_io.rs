@@ -6326,14 +6326,15 @@ impl DirectVehicleBatch {
     fn push_raw_xxx<'a>(
         col: &mut VehicleCol,
         lookup: &crate::db::LookupResolver<'a>,
-        it: &mut crate::decode::DecodingItem<'a>,
+        element_id: i32,
+        attribute_id: &std::borrow::Cow<'a, str>,
         row: usize,
         dtype: IdsDType,
         hint: usize,
         arena_start: usize,
         arena_len: usize,
     ) {
-        let value = crate::resolve::resolve_item_value(lookup, it);
+        let value = crate::resolve::resolve_xxx_value(lookup, element_id, attribute_id);
         if value.is_empty() {
             col.finish_rows(row + 1);
         } else {
@@ -6432,7 +6433,17 @@ impl DirectVehicleBatch {
                 &mut *cols_ptr.add(ci)
             };
             if crate::simd::eq_bytes_3(&it.value, b"XXX") {
-                Self::push_raw_xxx(col, &lookup, it, row, dtype, hint, arena_start, arena_len);
+                Self::push_raw_xxx(
+                    col,
+                    &lookup,
+                    it.element_id,
+                    &it.attribute_id,
+                    row,
+                    dtype,
+                    hint,
+                    arena_start,
+                    arena_len,
+                );
             } else {
                 crate::scrub_value_in_place(&mut it.value);
                 if it.value.is_empty() {

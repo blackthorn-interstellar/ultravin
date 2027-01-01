@@ -57,6 +57,21 @@ pub(crate) fn felement_attribute_value_with_lookup<'a>(
     }
 }
 
+/// Resolve and scrub an item already known to carry the `"XXX"` sentinel.
+#[inline(always)]
+pub(crate) fn resolve_xxx_value<'a, 'b>(
+    lookup: &crate::db::LookupResolver<'a>,
+    element_id: i32,
+    attribute_id: &'b Cow<'a, str>,
+) -> Cow<'b, str> {
+    match element_lookup_tag(element_id) {
+        Some(tag) => parse_id(attribute_id)
+            .and_then(|id| lookup.scrubbed(tag, id))
+            .unwrap_or_default(),
+        None => crate::scrub_value(Cow::Borrowed(attribute_id.as_ref())),
+    }
+}
+
 /// Resolve and scrub one item's value without writing back into `it.value`.
 /// Owned non-`"XXX"` values are moved out via [`crate::take_cow_fast`];
 /// `"XXX"` values leave `it.value` borrowed so clearing the item vec is free.
