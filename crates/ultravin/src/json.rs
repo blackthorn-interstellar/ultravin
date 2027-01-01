@@ -1019,6 +1019,76 @@ pub(crate) fn encode_raw_full_into<'a>(
     encode_raw_full_into_sink(db, raw, &mut cursor, workspace);
 }
 
+/// Compact 4-byte-per-element length summary used by Pass 1 full-JSON byte
+/// counting without touching the 32 KiB [`ElementJson`] table or `OnceLock`.
+#[derive(Clone, Copy)]
+struct ElementJsonLen {
+    /// `before_value.len() + before_attribute.len() + before_source.len() + 1`
+    /// (includes the array separator `,`). `0` means unprojected / no template.
+    fixed_len: u16,
+    /// Fixed byte length for a `"Default"` / `"Not Applicable"` / `"0"` item
+    /// with null provenance, excluding only `opt_i64(created_on)` (includes
+    /// the array separator `,`).
+    default_fixed_len: u16,
+}
+
+const NULL_PROVENANCE_FIXED_LEN: usize = NULL_PROVENANCE.len() + NULL_WMI.len();
+const NON_NULL_PROVENANCE_FIXED_LEN: usize = b",\"pattern_id\":".len()
+    + b",\"vin_schema_id\":".len()
+    + b",\"keys\":".len()
+    + b",\"created_on\":".len()
+    + b",\"wmi_id\":".len()
+    + b",\"to_be_qced\":".len()
+    + 1; // '}'
+
+fn build_element_json_lens(db: &Db) -> Option<Box<[ElementJsonLen]>> {
+    let templates = db.json_elements();
+    let ranks = db.output_ranks();
+    let mut lens = Vec::with_capacity(templates.len());
+    for (id, slot) in templates.iter().enumerate() {
+        let rank = ranks.get(id).copied().unwrap_or(u16::MAX);
+        let Some(t) = slot.as_ref().filter(|_| rank != u16::MAX) else {
+            lens.push(ElementJsonLen {
+                fixed_len: 0,
+                default_fixed_len: 0,
+            });
+            continue;
+        };
+        let fixed = t
+            .before_value
+            .len()
+            .checked_add(t.before_attribute.len())?
+            .checked_add(t.before_source.len())?
+            .checked_add(1)?; // array separator ','
+        let default_fixed = fixed
+            .checked_add(b"\"Not Applicable\"".len())?
+            .checked_add(b"\"0\"".len())?
+            .checked_add(b"\"Default\"".len())?
+            .checked_add(NULL_PROVENANCE_FIXED_LEN)?;
+        let fixed_len = u16::try_from(fixed).ok()?;
+        let default_fixed_len = u16::try_from(default_fixed).ok()?;
+        lens.push(ElementJsonLen {
+            fixed_len,
+            default_fixed_len,
+        });
+    }
+    Some(lens.into_boxed_slice())
+}
+
+/// Precomputed length table for the embedded database, or `None` for other
+/// databases or when any template overflows `u16`.
+fn element_json_lens(db: &Db) -> Option<&'static [ElementJsonLen]> {
+    static EMBEDDED_LENS: std::sync::OnceLock<Option<Box<[ElementJsonLen]>>> =
+        std::sync::OnceLock::new();
+    let embedded = Db::embedded_raw();
+    if !std::ptr::eq(db, embedded) {
+        return None;
+    }
+    EMBEDDED_LENS
+        .get_or_init(|| build_element_json_lens(embedded))
+        .as_deref()
+}
+
 fn encode_raw_full_into_sink<'a, S: JsonSink>(
     db: &'a Db,
     mut raw: crate::RawResult<'a>,
@@ -1026,6 +1096,16 @@ fn encode_raw_full_into_sink<'a, S: JsonSink>(
     workspace: &mut crate::DecodeWorkspace<'a>,
 ) {
     let defaults = raw.default_records();
+    encode_raw_full_with_defaults_into_sink(db, raw, defaults, cursor, workspace);
+}
+
+fn encode_raw_full_with_defaults_into_sink<'a, S: JsonSink>(
+    db: &'a Db,
+    raw: crate::RawResult<'a>,
+    defaults: crate::DefaultRecords,
+    cursor: &mut S,
+    workspace: &mut crate::DecodeWorkspace<'a>,
+) {
     const RANK_WORDS: usize = 4;
     const MAX_INLINE_DUPS: usize = 8;
     let mut ranked = [0u64; RANK_WORDS];
@@ -1198,6 +1278,137 @@ fn encode_raw_full_into_sink<'a, S: JsonSink>(
     workspace.put_str_bufs(raw.vin, raw.wmi, raw.descriptor);
 }
 
+/// Compute the exact serialized byte length of `encode_raw_full_into_sink`
+/// without rank-sorting `raw.items`, interleaving default fat pointers, or
+/// touching the 32 KiB [`ElementJson`] table / `OnceLock`.
+fn count_raw_full_with_lens<'a>(
+    db: &'a Db,
+    mut raw: crate::RawResult<'a>,
+    elem_lens: Option<&[ElementJsonLen]>,
+    workspace: &mut crate::DecodeWorkspace<'a>,
+) -> usize {
+    let defaults = raw.default_records();
+    let Some(elem_lens) = elem_lens else {
+        let mut sink = CountSink { len: 0 };
+        encode_raw_full_with_defaults_into_sink(db, raw, defaults, &mut sink, workspace);
+        return sink.len;
+    };
+    if raw.items.len() > usize::from(u16::MAX)
+        || matches!(defaults, Some((group, _)) if !group.full_json_lens_ok)
+    {
+        let mut sink = CountSink { len: 0 };
+        encode_raw_full_with_defaults_into_sink(db, raw, defaults, &mut sink, workspace);
+        return sink.len;
+    }
+
+    let mut header_sink = CountSink { len: 0 };
+    header_sink.write_header_cursor(
+        &raw.vin,
+        &raw.wmi,
+        &raw.descriptor,
+        raw.model_year,
+        &raw.error_codes,
+        raw.check_digit_valid,
+        &raw.corrected_vin,
+    );
+    // `,"elements":[` is 13 bytes.
+    let mut total = header_sink.len + 13;
+    let mut any_elem = false;
+
+    if let Some((group, mask)) = defaults {
+        let mut bits = mask & group.valid_bits;
+        if bits != 0 {
+            any_elem = true;
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                total += usize::from(group.full_json_lens[idx]);
+            }
+        }
+    }
+
+    for it in &raw.items {
+        let Some(lens) = usize::try_from(it.element_id)
+            .ok()
+            .and_then(|id| elem_lens.get(id))
+        else {
+            continue;
+        };
+        if lens.fixed_len == 0 {
+            continue;
+        }
+        any_elem = true;
+        let pattern_id = crate::opt_i32(it.pattern_id);
+        let vin_schema_id = crate::opt_i32(it.vin_schema_id);
+        let wmi_id = crate::opt_i32(it.wmi_id);
+        let created_on = crate::opt_i64(it.created_on);
+        let null_provenance = pattern_id.is_none()
+            && vin_schema_id.is_none()
+            && wmi_id.is_none()
+            && it.keys.is_empty()
+            && !it.to_be_qced;
+        if null_provenance
+            && crate::simd::eq_bytes_7(&it.source, b"Default")
+            && crate::simd::eq_bytes_14(&it.value, b"Not Applicable")
+            && it.attribute_id == "0"
+        {
+            let mut item_sink = CountSink {
+                len: total + usize::from(lens.default_fixed_len),
+            };
+            item_sink.push_opt_i64(created_on);
+            total = item_sink.len;
+            continue;
+        }
+        let val = if crate::simd::eq_bytes_3(&it.value, b"XXX") {
+            crate::resolve::felement_attribute_value(db, it.element_id, it.attribute_id.clone())
+        } else {
+            crate::scrub_value(std::borrow::Cow::Borrowed(it.value.as_ref()))
+        };
+        let attribute_id =
+            if it.attribute_id.is_empty() && !val.is_empty() && it.source == "Corrections" {
+                val.as_ref()
+            } else {
+                it.attribute_id.as_ref()
+            };
+        let mut item_sink = CountSink {
+            len: total + usize::from(lens.fixed_len),
+        };
+        item_sink.push_string(&val);
+        item_sink.push_string(attribute_id);
+        item_sink.push_string(&it.source);
+        if null_provenance {
+            item_sink.len += NULL_PROVENANCE_FIXED_LEN;
+            item_sink.push_opt_i64(created_on);
+        } else {
+            item_sink.len += NON_NULL_PROVENANCE_FIXED_LEN;
+            item_sink.push_opt_i32(pattern_id);
+            item_sink.push_opt_i32(vin_schema_id);
+            item_sink.push_string(&it.keys);
+            item_sink.push_opt_i64(created_on);
+            item_sink.push_opt_i32(wmi_id);
+            item_sink.push_bool(it.to_be_qced);
+        }
+        total = item_sink.len;
+    }
+
+    // Each emitted element included 1 byte for `,`. For K >= 1 we need
+    // (K - 1) commas + 2 bytes for `]}` = K + 1; for K == 0 we need 2 bytes.
+    total += 1 + usize::from(!any_elem);
+    workspace.put_items(raw.items);
+    workspace.put_str_bufs(raw.vin, raw.wmi, raw.descriptor);
+    total
+}
+
+/// [`count_raw_full_with_lens`] using the cached embedded-db length table.
+#[cfg(test)]
+fn count_raw_full<'a>(
+    db: &'a Db,
+    raw: crate::RawResult<'a>,
+    workspace: &mut crate::DecodeWorkspace<'a>,
+) -> usize {
+    count_raw_full_with_lens(db, raw, element_json_lens(db), workspace)
+}
+
 /// Encode a low-locality full-JSON batch directly into one exact-sized output
 /// buffer using two passes (Pass 1 counts exact byte lengths with zero chunk
 /// buffers; Pass 2 decodes again at the same fixed clock and writes directly
@@ -1223,6 +1434,15 @@ pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
     let current_year = crate::current_year_at(now_micros);
     let open = usize::from(!jsonl);
     let chunk_size = crate::DIRECT_FULL_CHUNK;
+    let cached_lens = element_json_lens(db);
+    let owned_lens;
+    let elem_lens = match cached_lens {
+        Some(lens) => Some(lens),
+        None => {
+            owned_lens = build_element_json_lens(db);
+            owned_lens.as_deref()
+        }
+    };
 
     let (offsets, total_len, ordered_lens) = if let Some(ord) = order {
         assert_eq!(ord.len(), n, "locality order length must match inputs");
@@ -1244,9 +1464,8 @@ pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
                                 crate::year_at(years, index),
                                 workspace,
                             );
-                            let mut sink = CountSink { len: 0 };
-                            encode_raw_full_into_sink(db, raw, &mut sink, workspace);
-                            *len_out = sink.len.checked_add(1).expect("JSON row size overflow");
+                            let len = count_raw_full_with_lens(db, raw, elem_lens, workspace);
+                            *len_out = len.checked_add(1).expect("JSON row size overflow");
                         }
                     },
                 );
@@ -1290,9 +1509,8 @@ pub(crate) fn encode_batch_full_two_pass<S: AsRef<str> + Sync>(
                                 crate::year_at(years, index),
                                 workspace,
                             );
-                            let mut sink = CountSink { len: 0 };
-                            encode_raw_full_into_sink(db, raw, &mut sink, workspace);
-                            *len_out = sink.len.checked_add(1).expect("JSON row size overflow");
+                            let len = count_raw_full_with_lens(db, raw, elem_lens, workspace);
+                            *len_out = len.checked_add(1).expect("JSON row size overflow");
                         }
                     },
                 );
@@ -2939,6 +3157,128 @@ mod tests {
             assert_eq!(fixed.written(), count.len);
             assert_eq!(fixed_buf, expected, "fixed str({s:?})");
         }
+    }
+
+    #[test]
+    fn count_raw_full_matches_count_sink_byte_for_byte() {
+        let Some(db) = Db::try_embedded() else {
+            eprintln!("skip: artifact not built");
+            return;
+        };
+        let now = 1_767_139_200_000_000;
+        let cy = crate::current_year_at(now);
+        // Clean, invalid, escaped/unicode, all-default/empty, and built-in cover VINs.
+        let mut vins: Vec<String> = [
+            "1HGCM82633A004352",
+            "SAL00000000000000",
+            "ZZZCM82633A004352",
+            "5UXWX7C5XBA123456",
+            "1FTFW1ET5DFC10312",
+            "JH4KA8260MC000000",
+            "SCFAAAAA7BA111111",
+            "1HGCM82633A00435é",
+            "\"\\\0\t\r\n日本語😀",
+            "",
+            "11111111111111111",
+            "00000000000000000",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        vins.extend(db.cover());
+
+        for vin in &vins {
+            for year in [None, Some(1980), Some(2003), Some(2028)] {
+                let mut ws1 = crate::DecodeWorkspace::default();
+                let mut ws2 = crate::DecodeWorkspace::default();
+                let raw_fast = crate::decode_items_with_workspace(db, vin, now, cy, year, &mut ws1);
+                let raw_ref = crate::decode_items_with_workspace(db, vin, now, cy, year, &mut ws2);
+                let fast_len = count_raw_full(db, raw_fast, &mut ws1);
+                let mut sink = CountSink { len: 0 };
+                encode_raw_full_into_sink(db, raw_ref, &mut sink, &mut ws2);
+                assert_eq!(
+                    fast_len, sink.len,
+                    "count_raw_full mismatch vin={vin:?} year={year:?}"
+                );
+            }
+        }
+
+        // Also verify fixture with escaping, multi-valued/duplicate items (> 8 inline dups),
+        // empty items (0 elements), and non-embedded ElementJsonLen path.
+        let fix = fixture("count fixture\"\\\n");
+        let fix_lens = build_element_json_lens(&fix);
+        assert!(fix_lens.is_some());
+        let make_dup_raw = || {
+            let mut r = raw(&fix);
+            for i in 0..10 {
+                let mut extra = r.items[0].clone();
+                extra.element_id = 114;
+                extra.value = Cow::Owned(format!("dup-{i}\t\"\\日本語"));
+                extra.attribute_id = Cow::Borrowed("");
+                extra.source = Cow::Borrowed("Corrections");
+                r.items.push(extra);
+            }
+            r
+        };
+        let mut ws1 = crate::DecodeWorkspace::default();
+        let mut ws2 = crate::DecodeWorkspace::default();
+        let got_dup = count_raw_full_with_lens(&fix, make_dup_raw(), fix_lens.as_deref(), &mut ws1);
+        let mut sink_dup = CountSink { len: 0 };
+        encode_raw_full_into_sink(&fix, make_dup_raw(), &mut sink_dup, &mut ws2);
+        assert_eq!(got_dup, sink_dup.len, "multi-valued/dup fixture mismatch");
+
+        let mut empty = raw(&fix);
+        empty.items.clear();
+        empty.error_codes.clear();
+        empty.model_year = None;
+        let got_empty = count_raw_full_with_lens(&fix, empty, fix_lens.as_deref(), &mut ws1);
+        let mut empty_ref = raw(&fix);
+        empty_ref.items.clear();
+        empty_ref.error_codes.clear();
+        empty_ref.model_year = None;
+        let mut sink_empty = CountSink { len: 0 };
+        encode_raw_full_into_sink(&fix, empty_ref, &mut sink_empty, &mut ws2);
+        assert_eq!(got_empty, sink_empty.len, "empty fixture mismatch");
+
+        // All-default VIN check: craft a raw result with defaults only and zero items.
+        if let Some(defaults_map) = crate::default_elements(db) {
+            if let Some((&vt, group)) = defaults_map.iter().next() {
+                assert!(group.full_json_lens_ok);
+                assert_ne!(group.valid_bits, 0);
+                let make_default_only = || crate::RawResult {
+                    db,
+                    vin: "1HGCM82633A004352".into(),
+                    wmi: "1HG".into(),
+                    descriptor: "CM8263".into(),
+                    model_year: Some(2003),
+                    error_codes: vec![0],
+                    check_digit_valid: true,
+                    corrected_vin: String::new(),
+                    items: Vec::new(),
+                    defaults: Some(crate::Defaults {
+                        vehicle_type: vt,
+                        mask: group.valid_bits,
+                        at: 0,
+                    }),
+                };
+                let got_def = count_raw_full(db, make_default_only(), &mut ws1);
+                let mut sink_def = CountSink { len: 0 };
+                encode_raw_full_into_sink(db, make_default_only(), &mut sink_def, &mut ws2);
+                assert_eq!(got_def, sink_def.len, "all-default raw mismatch vt={vt}");
+            }
+        }
+
+        // Verify fallback when `elem_lens` is `None` still preserves defaults.
+        let mut ws1 = crate::DecodeWorkspace::default();
+        let mut ws2 = crate::DecodeWorkspace::default();
+        let raw_fb =
+            crate::decode_items_with_workspace(db, "1HGCM82633A004352", now, cy, None, &mut ws1);
+        let raw_fb_ref =
+            crate::decode_items_with_workspace(db, "1HGCM82633A004352", now, cy, None, &mut ws2);
+        let fb_len = count_raw_full_with_lens(db, raw_fb, None, &mut ws1);
+        let mut sink_fb = CountSink { len: 0 };
+        encode_raw_full_into_sink(db, raw_fb_ref, &mut sink_fb, &mut ws2);
+        assert_eq!(fb_len, sink_fb.len, "None elem_lens fallback mismatch");
     }
 
     #[test]

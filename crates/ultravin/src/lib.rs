@@ -3093,6 +3093,14 @@ pub(crate) struct DefaultGroup {
     /// Pre-escaped full JSON element objects, aligned with `keys`/`records` so
     /// direct full JSON emits defaults with a single copy.
     pub(crate) full_json: Box<[Box<[u8]>]>,
+    /// `(full_json_len + 1) as u16` indexed by template row bit `0..64` so
+    /// Pass 1 full-JSON counting sums active defaults from a single cache line.
+    pub(crate) full_json_lens: [u16; 64],
+    /// Mask bits `0..64` whose default row passed `projection_meta` and
+    /// `rank != u16::MAX` (and fit in `u16`).
+    pub(crate) valid_bits: u64,
+    /// `false` if any active default row's `full_json.len() + 1` overflowed `u16`.
+    pub(crate) full_json_lens_ok: bool,
 }
 
 /// One vehicle type's finished default records and the mask of those that apply.
@@ -3208,13 +3216,30 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                 let mut records = Vec::with_capacity(rows.len());
                 let mut flat_json = Vec::with_capacity(rows.len());
                 let mut full_json = Vec::with_capacity(rows.len());
+                let mut full_json_lens = [0u16; 64];
+                let mut valid_bits = 0u64;
+                let mut full_json_lens_ok = true;
                 for (rank, bit, record) in rows {
                     flat_json.push(json::precompute_flat_fragment(
                         record.variable,
                         record.element_id,
                         record.value.as_ref(),
                     ));
-                    full_json.push(json::precompute_full_element(&record));
+                    let full = json::precompute_full_element(&record);
+                    if bit != 0 {
+                        match full
+                            .len()
+                            .checked_add(1)
+                            .and_then(|n| u16::try_from(n).ok())
+                        {
+                            Some(len) => {
+                                full_json_lens[bit.trailing_zeros() as usize] = len;
+                                valid_bits |= bit;
+                            }
+                            None => full_json_lens_ok = false,
+                        }
+                    }
+                    full_json.push(full);
                     keys.push((rank, bit));
                     records.push(record);
                 }
@@ -3225,6 +3250,9 @@ fn default_elements(db: &Db) -> Option<&'static DefaultElements> {
                         records: records.into_boxed_slice(),
                         flat_json: flat_json.into_boxed_slice(),
                         full_json: full_json.into_boxed_slice(),
+                        full_json_lens,
+                        valid_bits,
+                        full_json_lens_ok,
                     },
                 )
             })
