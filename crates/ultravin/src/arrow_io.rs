@@ -2479,21 +2479,43 @@ unsafe fn fill_u64_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
     let mut valid_count = 0usize;
     let mut pending_byte = 0u8;
     let mut pending_idx = 0usize;
+    let (na_ptr, na_off) = if HAS_NULLS {
+        match nulls_a.filter(|m| m.null_count() != 0) {
+            Some(m) => {
+                assert!(m.len() >= first_len);
+                (m.buffer().as_ptr(), m.offset())
+            }
+            None => (std::ptr::null(), 0),
+        }
+    } else {
+        (std::ptr::null(), 0)
+    };
+    let (nb_ptr, nb_off) = if HAS_NULLS && HAS_REST {
+        match nulls_b.filter(|m| m.null_count() != 0) {
+            Some(m) => {
+                assert!(m.len() >= src_b.len());
+                (m.buffer().as_ptr(), m.offset())
+            }
+            None => (std::ptr::null(), 0),
+        }
+    } else {
+        (std::ptr::null(), 0)
+    };
     for &(s, n) in runs {
         let s = s as usize;
         let count = n as usize;
         debug_assert!(count > 0);
         let (val, valid) = if HAS_REST && s >= first_len {
             let rs = s - first_len;
-            let valid = if HAS_NULLS {
-                nulls_b.is_none_or(|m| m.is_valid(rs))
+            let valid = if HAS_NULLS && !nb_ptr.is_null() {
+                raw_bit_valid(nb_ptr, nb_off, rs)
             } else {
                 true
             };
             (*src_b.get_unchecked(rs), valid)
         } else {
-            let valid = if HAS_NULLS {
-                nulls_a.is_none_or(|m| m.is_valid(s))
+            let valid = if HAS_NULLS && !na_ptr.is_null() {
+                raw_bit_valid(na_ptr, na_off, s)
             } else {
                 true
             };
@@ -2520,13 +2542,13 @@ unsafe fn fill_u64_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
                 debug_assert!(pending_idx < bits.len());
                 *bits_ptr.add(pending_idx) = pending_byte;
                 let rem = count - take;
-                let next_bit = pos + take;
-                let tail = rem & 7;
-                let aligned = rem - tail;
-                if aligned != 0 {
-                    set_bits_unchecked(bits_ptr, next_bit, aligned);
+                let next_byte = (pos + take) >> 3;
+                let full_bytes = rem >> 3;
+                if full_bytes != 0 {
+                    set_all_ones_aligned(bits_ptr.add(next_byte), full_bytes);
                 }
-                pending_idx = (next_bit + aligned) >> 3;
+                let tail = rem & 7;
+                pending_idx = next_byte + full_bytes;
                 pending_byte = ((1u16 << tail) - 1) as u8;
             }
             valid_count += count;
@@ -2577,6 +2599,28 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
     let mut valid_count = 0usize;
     let mut pending_byte = 0u8;
     let mut pending_idx = 0usize;
+    let (na_ptr, na_off) = if HAS_NULLS {
+        match nulls_a.filter(|m| m.null_count() != 0) {
+            Some(m) => {
+                assert!(m.len() >= first_len);
+                (m.buffer().as_ptr(), m.offset())
+            }
+            None => (std::ptr::null(), 0),
+        }
+    } else {
+        (std::ptr::null(), 0)
+    };
+    let (nb_ptr, nb_off) = if HAS_NULLS && HAS_REST {
+        match nulls_b.filter(|m| m.null_count() != 0) {
+            Some(m) => {
+                assert!(m.len() >= off_b.len().saturating_sub(1));
+                (m.buffer().as_ptr(), m.offset())
+            }
+            None => (std::ptr::null(), 0),
+        }
+    } else {
+        (std::ptr::null(), 0)
+    };
     for &(s, n) in runs {
         let s = s as usize;
         let count = n as usize;
@@ -2585,8 +2629,8 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
             let rs = s - first_len;
             let lo = *off_b.get_unchecked(rs) as usize;
             let hi = *off_b.get_unchecked(rs + 1) as usize;
-            let valid = if HAS_NULLS {
-                nulls_b.is_none_or(|m| m.is_valid(rs))
+            let valid = if HAS_NULLS && !nb_ptr.is_null() {
+                raw_bit_valid(nb_ptr, nb_off, rs)
             } else {
                 true
             };
@@ -2594,8 +2638,8 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
         } else {
             let lo = *off_a.get_unchecked(s) as usize;
             let hi = *off_a.get_unchecked(s + 1) as usize;
-            let valid = if HAS_NULLS {
-                nulls_a.is_none_or(|m| m.is_valid(s))
+            let valid = if HAS_NULLS && !na_ptr.is_null() {
+                raw_bit_valid(na_ptr, na_off, s)
             } else {
                 true
             };
@@ -2623,13 +2667,13 @@ unsafe fn fill_string_runs<const HAS_NULLS: bool, const HAS_REST: bool>(
                 debug_assert!(pending_idx < bits.len());
                 *bits_ptr.add(pending_idx) = pending_byte;
                 let rem = count - take;
-                let next_bit = bit + take;
-                let tail = rem & 7;
-                let aligned = rem - tail;
-                if aligned != 0 {
-                    set_bits_unchecked(bits_ptr, next_bit, aligned);
+                let next_byte = (bit + take) >> 3;
+                let full_bytes = rem >> 3;
+                if full_bytes != 0 {
+                    set_all_ones_aligned(bits_ptr.add(next_byte), full_bytes);
                 }
-                pending_idx = (next_bit + aligned) >> 3;
+                let tail = rem & 7;
+                pending_idx = next_byte + full_bytes;
                 pending_byte = ((1u16 << tail) - 1) as u8;
             }
             valid_count += count;
@@ -2685,11 +2729,59 @@ unsafe fn write_string_run(
         *e_base.add(ep) = end as i32;
         *v_pos = end;
         *e_pos = ep + 1;
+    } else if count <= 8 && vlen <= 16 {
+        let mut dst = v_base.add(vp);
+        let mut end = vp;
+        if vlen >= 8 {
+            let lo = src.cast::<u64>().read_unaligned();
+            let hi = src.add(vlen - 8).cast::<u64>().read_unaligned();
+            for i in 0..count {
+                dst.cast::<u64>().write_unaligned(lo);
+                dst.add(vlen - 8).cast::<u64>().write_unaligned(hi);
+                dst = dst.add(vlen);
+                end += vlen;
+                *e_base.add(ep + i) = end as i32;
+            }
+        } else if vlen >= 4 {
+            let lo = src.cast::<u32>().read_unaligned();
+            let hi = src.add(vlen - 4).cast::<u32>().read_unaligned();
+            for i in 0..count {
+                dst.cast::<u32>().write_unaligned(lo);
+                dst.add(vlen - 4).cast::<u32>().write_unaligned(hi);
+                dst = dst.add(vlen);
+                end += vlen;
+                *e_base.add(ep + i) = end as i32;
+            }
+        } else if vlen >= 2 {
+            let lo = src.cast::<u16>().read_unaligned();
+            let hi = *src.add(vlen - 1);
+            for i in 0..count {
+                dst.cast::<u16>().write_unaligned(lo);
+                *dst.add(vlen - 1) = hi;
+                dst = dst.add(vlen);
+                end += vlen;
+                *e_base.add(ep + i) = end as i32;
+            }
+        } else {
+            let b = *src;
+            for i in 0..count {
+                *dst = b;
+                dst = dst.add(1);
+                end += 1;
+                *e_base.add(ep + i) = end as i32;
+            }
+        }
+        *v_pos = end;
+        *e_pos = ep + count;
     } else if count <= 4 && vlen <= 32 {
+        debug_assert!(vlen > 16 && vlen <= 32);
+        let a = src.cast::<u128>().read_unaligned();
+        let b = src.add(vlen - 16).cast::<u128>().read_unaligned();
         let mut dst = v_base.add(vp);
         let mut end = vp;
         for i in 0..count {
-            crate::simd::copy_short_nonoverlapping(src, dst, vlen);
+            dst.cast::<u128>().write_unaligned(a);
+            dst.add(vlen - 16).cast::<u128>().write_unaligned(b);
             dst = dst.add(vlen);
             end += vlen;
             *e_base.add(ep + i) = end as i32;
@@ -2789,6 +2881,43 @@ fn build_constant_string_array(val: &str, total_rows: usize, dictionary: bool) -
     })
 }
 
+/// Read bit `offset + i` from a little-endian Arrow validity bitmap.
+///
+/// # Safety
+/// `ptr` must be readable for at least `(offset + i) / 8 + 1` bytes.
+#[inline(always)]
+unsafe fn raw_bit_valid(ptr: *const u8, offset: usize, i: usize) -> bool {
+    let idx = offset + i;
+    (*ptr.add(idx >> 3) >> (idx & 7)) & 1 != 0
+}
+
+/// Set `full_bytes` contiguous bytes at `dst` to `0xFF`.
+///
+/// # Safety
+/// `dst` must be writable for at least `full_bytes` bytes.
+#[inline(always)]
+unsafe fn set_all_ones_aligned(dst: *mut u8, full_bytes: usize) {
+    if full_bytes == 8 {
+        dst.cast::<u64>().write_unaligned(u64::MAX);
+    } else if full_bytes < 8 {
+        if full_bytes >= 4 {
+            dst.cast::<u32>().write_unaligned(u32::MAX);
+            dst.add(full_bytes - 4)
+                .cast::<u32>()
+                .write_unaligned(u32::MAX);
+        } else if full_bytes >= 2 {
+            dst.cast::<u16>().write_unaligned(u16::MAX);
+            dst.add(full_bytes - 2)
+                .cast::<u16>()
+                .write_unaligned(u16::MAX);
+        } else if full_bytes == 1 {
+            *dst = 0xFF;
+        }
+    } else {
+        std::ptr::write_bytes(dst, 0xFF, full_bytes);
+    }
+}
+
 /// Set `count` bits starting at `bit` in a little-endian Arrow validity bitmap.
 ///
 /// # Safety
@@ -2808,26 +2937,7 @@ unsafe fn set_bits_unchecked(ptr: *mut u8, mut bit: usize, mut count: usize) {
     }
     let full_bytes = count >> 3;
     if full_bytes != 0 {
-        let dst = ptr.add(bit >> 3);
-        if full_bytes == 8 {
-            dst.cast::<u64>().write_unaligned(u64::MAX);
-        } else if full_bytes < 8 {
-            if full_bytes >= 4 {
-                dst.cast::<u32>().write_unaligned(u32::MAX);
-                dst.add(full_bytes - 4)
-                    .cast::<u32>()
-                    .write_unaligned(u32::MAX);
-            } else if full_bytes >= 2 {
-                dst.cast::<u16>().write_unaligned(u16::MAX);
-                dst.add(full_bytes - 2)
-                    .cast::<u16>()
-                    .write_unaligned(u16::MAX);
-            } else {
-                *dst = 0xFF;
-            }
-        } else {
-            std::ptr::write_bytes(dst, 0xFF, full_bytes);
-        }
+        set_all_ones_aligned(ptr.add(bit >> 3), full_bytes);
         bit += full_bytes << 3;
         count &= 7;
     }
