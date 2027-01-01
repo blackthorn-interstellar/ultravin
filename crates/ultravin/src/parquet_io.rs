@@ -1934,6 +1934,17 @@ fn compress_page_slice(
     match compression {
         Compression::UNCOMPRESSED => Ok((buf.to_vec(), uncompressed_size)),
         Compression::SNAPPY => {
+            if buf.len() <= 60 {
+                let n = buf.len();
+                if n == 0 {
+                    return Ok((vec![0], 0));
+                }
+                let mut out = Vec::with_capacity(n + 2);
+                out.push(n as u8);
+                out.push(((n - 1) << 2) as u8);
+                out.extend_from_slice(buf);
+                return Ok((out, uncompressed_size));
+            }
             let need = snap::raw::max_compress_len(buf.len());
             if scratch.buf.len() < need {
                 scratch.buf.resize(need, 0);
@@ -11321,5 +11332,25 @@ mod tests {
         // Truncated copy2/copy4.
         assert!(decompress_snappy_fast(&[2, 0x02, 0x01], &mut out, 2).is_err());
         assert!(decompress_snappy_fast(&[2, 0x03, 0x01, 0x00], &mut out, 2).is_err());
+    }
+
+    #[test]
+    fn compress_page_slice_tiny_snappy_matches_reference() {
+        let mut scratch = SnappyScratch::default();
+        let mut dec = snap::raw::Decoder::new();
+        let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        for len in 0..=60 {
+            let (comp, uncomp) =
+                compress_page_slice(&data[..len], Compression::SNAPPY, &mut scratch)
+                    .expect("compress");
+            assert_eq!(uncomp, len);
+            let round = dec.decompress_vec(&comp).expect("valid snappy");
+            assert_eq!(round, &data[..len]);
+        }
+        // Verify 61 B falls through to snap encoder properly.
+        let (comp, uncomp) =
+            compress_page_slice(&data[..61], Compression::SNAPPY, &mut scratch).expect("compress");
+        assert_eq!(uncomp, 61);
+        assert_eq!(dec.decompress_vec(&comp).expect("valid snappy"), &data[..61]);
     }
 }
