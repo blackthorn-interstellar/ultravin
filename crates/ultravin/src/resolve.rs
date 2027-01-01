@@ -9,24 +9,30 @@ use crate::db::Db;
 use crate::decode::DecodingItem;
 use crate::tables::element_lookup_tag;
 
+#[cold]
+#[inline(never)]
+fn parse_id_slow(s: &str) -> Option<i32> {
+    s.parse::<i32>().ok()
+}
+
 /// Fast ASCII-digits-only parser for non-negative ids, falling back to
 /// `str::parse::<i32>` for signs, long inputs, or non-digit bytes so behavior
 /// matches standard parsing exactly.
-#[inline]
-fn parse_id(s: &str) -> Option<i32> {
+#[inline(always)]
+pub(crate) fn parse_id(s: &str) -> Option<i32> {
     let bytes = s.as_bytes();
     if !bytes.is_empty() && bytes.len() <= 9 {
         let mut n: u32 = 0;
         for &b in bytes {
             let d = b.wrapping_sub(b'0');
             if d > 9 {
-                return s.parse::<i32>().ok();
+                return parse_id_slow(s);
             }
             n = n * 10 + u32::from(d);
         }
         return Some(n as i32);
     }
-    s.parse::<i32>().ok()
+    parse_id_slow(s)
 }
 
 /// Resolve one (element, attribute) pair to a display value, mirroring

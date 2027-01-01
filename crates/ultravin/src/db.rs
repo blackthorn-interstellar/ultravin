@@ -129,7 +129,7 @@ impl<'a> LookupResolver<'a> {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn entry(&self, tag: u16, id: i32) -> Option<(u32, bool)> {
         if let Some(slot) = self.indexes.get(usize::from(tag)) {
             let index = match slot.get() {
@@ -149,7 +149,7 @@ impl<'a> LookupResolver<'a> {
         (self.arena_bytes.as_ptr() as usize, self.arena_bytes.len())
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn scrubbed(&self, tag: u16, id: i32) -> Option<Cow<'a, str>> {
         let (name, clean) = self.entry(tag, id)?;
         let name = Cow::Borrowed(self.s(name));
