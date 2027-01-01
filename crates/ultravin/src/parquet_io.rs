@@ -1699,9 +1699,12 @@ impl DefLevelRle {
     }
 
     #[inline]
-    fn reserve_runs(&mut self, runs: usize) {
-        // Each RLE run writes a VLQ length (typically 1-2 bytes, worst case 10) + 1 value byte.
-        self.buf.reserve(runs.saturating_mul(3).saturating_add(4));
+    fn finish_pending(&mut self) {
+        if self.has_pending {
+            push_rle_run(&mut self.buf, 1, self.pending_val, self.pending_count);
+            self.has_pending = false;
+            self.pending_count = 0;
+        }
     }
 
     #[inline]
@@ -1737,12 +1740,35 @@ fn pack_group_8(dst: &mut [u8], bit_width: u8, group: &[u16; 8]) {
     let bw = usize::from(bit_width);
     debug_assert!(bw <= 16);
     debug_assert!(dst.len() >= bw);
-    // SAFETY: `dst.len() >= bw` and `bw <= 16`.
-    unsafe { pack_group_8_ptr(dst.as_mut_ptr(), bw, group) };
+    if bw <= 8 {
+        let acc = u64::from(group[0])
+            | (u64::from(group[1]) << bw)
+            | (u64::from(group[2]) << (bw * 2))
+            | (u64::from(group[3]) << (bw * 3))
+            | (u64::from(group[4]) << (bw * 4))
+            | (u64::from(group[5]) << (bw * 5))
+            | (u64::from(group[6]) << (bw * 6))
+            | (u64::from(group[7]) << (bw * 7));
+        dst[..bw].copy_from_slice(&acc.to_le_bytes()[..bw]);
+    } else {
+        let acc = u128::from(group[0])
+            | (u128::from(group[1]) << bw)
+            | (u128::from(group[2]) << (bw * 2))
+            | (u128::from(group[3]) << (bw * 3))
+            | (u128::from(group[4]) << (bw * 4))
+            | (u128::from(group[5]) << (bw * 5))
+            | (u128::from(group[6]) << (bw * 6))
+            | (u128::from(group[7]) << (bw * 7));
+        dst[..bw].copy_from_slice(&acc.to_le_bytes()[..bw]);
+    }
 }
 
+/// Write an 8-element bit-packed group using a single unaligned `u64`/`u128` store.
+///
+/// # Safety
+/// Caller must ensure `dst` has at least `16` writable bytes (slack past `bw`).
 #[inline(always)]
-unsafe fn pack_group_8_ptr(dst: *mut u8, bw: usize, group: &[u16; 8]) {
+unsafe fn pack_group_8_ptr_slack(dst: *mut u8, bw: usize, group: &[u16; 8]) {
     debug_assert!(bw <= 16);
     if bw <= 8 {
         let acc = u64::from(group[0])
@@ -1753,9 +1779,7 @@ unsafe fn pack_group_8_ptr(dst: *mut u8, bw: usize, group: &[u16; 8]) {
             | (u64::from(group[5]) << (bw * 5))
             | (u64::from(group[6]) << (bw * 6))
             | (u64::from(group[7]) << (bw * 7));
-        let le = acc.to_le_bytes();
-        // SAFETY: `bw <= 8 == le.len()`, caller guarantees `dst` has `>= bw` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(le.as_ptr(), dst, bw) };
+        dst.cast::<u64>().write_unaligned(acc.to_le());
     } else {
         let acc = u128::from(group[0])
             | (u128::from(group[1]) << bw)
@@ -1765,9 +1789,7 @@ unsafe fn pack_group_8_ptr(dst: *mut u8, bw: usize, group: &[u16; 8]) {
             | (u128::from(group[5]) << (bw * 5))
             | (u128::from(group[6]) << (bw * 6))
             | (u128::from(group[7]) << (bw * 7));
-        let le = acc.to_le_bytes();
-        // SAFETY: `bw <= 16 == le.len()`, caller guarantees `dst` has `>= bw` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(le.as_ptr(), dst, bw) };
+        dst.cast::<u128>().write_unaligned(acc.to_le());
     }
 }
 
@@ -1775,7 +1797,9 @@ fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
     const MAX_GROUPS: usize = 63;
     let bw = usize::from(bit_width);
     assert!(bw <= 16, "u16 indices require bit_width <= 16");
-    buf.reserve(indices.len().saturating_mul(bw) / 8 + indices.len() / 64 + 16);
+    // Reserve generous upper bound plus 16 B slack for unaligned `u64`/`u128` stores.
+    let est = indices.len().saturating_mul(bw) / 8 + indices.len() / 64 + MAX_GROUPS * bw + 32;
+    buf.reserve(est);
     let mut bp_hdr: Option<usize> = None;
     let mut bp_groups = 0usize;
     let mut pending = [0u16; 8];
@@ -1792,15 +1816,16 @@ fn encode_rle_indices(buf: &mut Vec<u8>, bit_width: u8, indices: &[u16]) {
     let push_bp_group =
         |out: &mut Vec<u8>, hdr: &mut Option<usize>, groups: &mut usize, group: &[u16; 8]| {
             if hdr.is_none() {
-                out.reserve(1 + MAX_GROUPS * bw);
+                out.reserve(1 + MAX_GROUPS * bw + 16);
                 *hdr = Some(out.len());
                 out.push(0);
             }
-            // SAFETY: `hdr.is_some()` implies we reserved `1 + MAX_GROUPS * bw` bytes
-            // for this bit-packed run and `*groups < MAX_GROUPS`.
+            // SAFETY: `hdr.is_some()` implies we reserved `1 + MAX_GROUPS * bw + 16` bytes
+            // for this bit-packed run and `*groups < MAX_GROUPS`, so at least 16 writable
+            // bytes remain at `out.len()`.
             unsafe {
                 let len = out.len();
-                pack_group_8_ptr(out.as_mut_ptr().add(len), bw, group);
+                pack_group_8_ptr_slack(out.as_mut_ptr().add(len), bw, group);
                 out.set_len(len + bw);
             }
             *groups += 1;
@@ -5489,9 +5514,52 @@ impl DefRuns {
 
     #[inline]
     fn push_into_rle(&self, def: &mut DefLevelRle) {
-        def.reserve_runs(self.runs.len() + usize::from(self.pending != 0));
-        for &r in &self.runs {
-            def.push_run((r >> 31) as u16, (r & 0x7FFF_FFFF) as usize);
+        let total_runs = self.runs.len() + usize::from(self.pending != 0);
+        if total_runs == 0 {
+            return;
+        }
+        if self.runs.is_empty() {
+            def.push_run(
+                (self.pending >> 31) as u16,
+                (self.pending & 0x7FFF_FFFF) as usize,
+            );
+            return;
+        }
+        // Flush `def`'s active run once, then emit interior runs directly into
+        // `def.buf` (each run takes at most 6 bytes for `u32` counts < 2^31).
+        let first = self.runs[0];
+        def.push_run((first >> 31) as u16, (first & 0x7FFF_FFFF) as usize);
+        def.finish_pending();
+        let rest = &self.runs[1..];
+        let max_bytes = rest.len().saturating_mul(6);
+        if max_bytes > 0 {
+            def.buf.reserve(max_bytes);
+            // SAFETY: `count <= 0x7FFF_FFFF`, so `count << 1` encodes in at most 5 VLQ
+            // bytes plus 1 value byte (6 bytes total per run).
+            unsafe {
+                let base = def.buf.as_mut_ptr();
+                let mut dst = base.add(def.buf.len());
+                for &r in rest {
+                    let count = (r & 0x7FFF_FFFF) as usize;
+                    let val = (r >> 31) as u8;
+                    if count < 64 {
+                        *dst = (count << 1) as u8;
+                        *dst.add(1) = val;
+                        dst = dst.add(2);
+                    } else {
+                        let mut n = count << 1;
+                        while n >= 0x80 {
+                            *dst = (n as u8) | 0x80;
+                            dst = dst.add(1);
+                            n >>= 7;
+                        }
+                        *dst = n as u8;
+                        *dst.add(1) = val;
+                        dst = dst.add(2);
+                    }
+                }
+                def.buf.set_len(dst.offset_from(base) as usize);
+            }
         }
         if self.pending != 0 {
             def.push_run(
@@ -6893,6 +6961,10 @@ fn encode_direct_vehicle_col(
                     if merged.indices.is_empty() {
                         merged.indices = Vec::with_capacity(total_nn);
                         merged.indices.resize(merged.total_non_null as usize, 0);
+                    } else {
+                        merged
+                            .indices
+                            .reserve(total_nn.saturating_sub(merged.indices.len()));
                     }
                     if dict.indices.is_empty() {
                         merged.indices.resize(
@@ -7040,6 +7112,10 @@ fn merge_prim_dict_batches<const W: usize>(
             if merged.indices.is_empty() {
                 merged.indices = Vec::with_capacity(total_nn);
                 merged.indices.resize(merged.total_non_null as usize, 0);
+            } else {
+                merged
+                    .indices
+                    .reserve(total_nn.saturating_sub(merged.indices.len()));
             }
             if dict.indices.is_empty() {
                 merged.indices.resize(
