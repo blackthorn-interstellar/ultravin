@@ -110,6 +110,28 @@ impl ElementSet {
     }
 
     #[inline]
+    pub(crate) fn intersects_bits(&self, bits: &[u64; 4]) -> bool {
+        ((self.bits[0] & bits[0])
+            | (self.bits[1] & bits[1])
+            | (self.bits[2] & bits[2])
+            | (self.bits[3] & bits[3]))
+            != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_other(&self) -> bool {
+        !self.other.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn from_bits(bits: [u64; 4]) -> Self {
+        Self {
+            bits,
+            other: IntSet::default(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn without_mask(&self, mask: &[u64; 4]) -> Self {
         Self {
             bits: [

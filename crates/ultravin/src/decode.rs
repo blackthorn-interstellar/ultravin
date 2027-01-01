@@ -688,6 +688,7 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
             }
         }
     }
+    let mut best_elem18: Option<usize> = None;
     match hit_state {
         HitState::Empty => {}
         HitState::Single {
@@ -701,13 +702,21 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                 for &index in hits {
                     let p = &patterns[index as usize];
                     let keys = uppercase_key(db.s(p.keys.to_native()));
+                    let i = items.len();
                     items.push(pattern_item(db, p, wmiid, yearfrom, keys));
+                    if items[i].element_id == 18 {
+                        update_best_elem18(&mut best_elem18, &items, i);
+                    }
                 }
             } else {
                 for &index in hits {
                     let p = &patterns[index as usize];
                     let keys = Cow::Borrowed(db.s(p.keys.to_native()));
+                    let i = items.len();
                     items.push(pattern_item(db, p, wmiid, yearfrom, keys));
+                    if items[i].element_id == 18 {
+                        update_best_elem18(&mut best_elem18, &items, i);
+                    }
                 }
             }
         }
@@ -727,7 +736,11 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                         .get(p.vinschemaid.to_native())
                         .unwrap_or(0);
                     let keys = uppercase_key(db.s(p.keys.to_native()));
+                    let i = items.len();
                     items.push(pattern_item(db, p, wmiid, priority, keys));
+                    if items[i].element_id == 18 {
+                        update_best_elem18(&mut best_elem18, &items, i);
+                    }
                 }
             } else {
                 for &(_, index) in &scratch.matched_patterns {
@@ -737,19 +750,38 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
                         .get(p.vinschemaid.to_native())
                         .unwrap_or(0);
                     let keys = Cow::Borrowed(db.s(p.keys.to_native()));
+                    let i = items.len();
                     items.push(pattern_item(db, p, wmiid, priority, keys));
+                    if items[i].element_id == 18 {
+                        update_best_elem18(&mut best_elem18, &items, i);
+                    }
                 }
             }
         }
     }
 
     // --- (a) EngineModelPattern (priority 50).
-    if let Some(idx) = pick_element18(&items) {
-        let em_name = items[idx].attribute_id.trim().to_ascii_lowercase();
+    if let Some(idx) = best_elem18 {
+        let trimmed = items[idx].attribute_id.trim();
+        let mut stack_buf = [0u8; 64];
+        let heap_norm;
+        let em_name: &str = if trimmed.len() <= stack_buf.len() && trimmed.is_ascii() {
+            for (dst, &src) in stack_buf[..trimmed.len()]
+                .iter_mut()
+                .zip(trimmed.as_bytes())
+            {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII bytes lowercased with `to_ascii_lowercase` remain valid UTF-8.
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..trimmed.len()]) }
+        } else {
+            heap_norm = trimmed.to_ascii_lowercase();
+            &heap_norm
+        };
         let keys = items[idx].keys.clone();
         let pattern_id = items[idx].pattern_id;
         let vin_schema_id = items[idx].vin_schema_id;
-        if let Some(em) = db.enginemodel_by_norm(&em_name) {
+        if let Some(em) = db.enginemodel_by_norm(em_name) {
             for child in db.enginemodelpatterns_for(em.id.to_native()) {
                 items.push(DecodingItem {
                     created_on: child.createdon_key.to_native(),
@@ -824,7 +856,7 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         items.push(DecodingItem {
             created_on: NULL_I64,
             pattern_id: NULL_I32,
-            keys: if model_year_source == DEFAULT_MODEL_YEAR_SOURCE {
+            keys: if crate::simd::eq_bytes_7(model_year_source, b"***X*|Y") {
                 Cow::Borrowed(DEFAULT_MODEL_YEAR_SOURCE)
             } else {
                 Cow::Owned(model_year_source.to_string())
@@ -850,24 +882,40 @@ pub(crate) fn decode_core_into_with_scratch<'a>(
         }
     }
 
-    // --- Dedup (once).
-    dedup_per_element(&mut items);
+    // --- Dedup (once), capturing presence bits and elem 28/39 indices.
+    let mut dedup = dedup_per_element(&mut items);
 
     // --- Make 26 (post-dedup, never re-deduped).
-    append_make(
+    if append_make(
         db,
         &mut items,
         wmiid,
         db.s(wmi.wmi.to_native()),
         wmi.createdon_key.to_native(),
         &strings.makes,
-    );
+        dedup.elem28_idx,
+    ) {
+        dedup.present_bits[0] |= 1u64 << 26;
+    }
 
     // --- Conversion (priority 100): derive sibling elements via vpic.conversion.
-    append_conversions(db, &mut items, &mut scratch.conv_rows);
+    append_conversions(
+        db,
+        &mut items,
+        &mut scratch.conv_rows,
+        &dedup.present_bits,
+        dedup.has_other,
+    );
 
     // --- Vehicle Specs (priority -100): make/model/year/vehicletype matching.
-    let veh_type = append_vehicle_specs(db, &mut items, &strings.spec_makes, model_year);
+    let veh_type = append_vehicle_specs_with_keys(
+        db,
+        &mut items,
+        &strings.spec_makes,
+        model_year,
+        dedup.elem39_idx,
+        dedup.elem28_idx,
+    );
 
     // --- DefaultValue (priority 10).
     let defaults = if db.defaults_independent() {
@@ -1037,29 +1085,23 @@ fn formula_value(var_keys: &str, keys: &str) -> Cow<'static, str> {
     Cow::Owned(String::from_utf8_lossy(slice).into_owned())
 }
 
-/// Pick the element-18 item by (Priority DESC, CreatedOn DESC, id DESC).
-fn pick_element18(items: &[DecodingItem]) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for (i, it) in items.iter().enumerate() {
-        if it.element_id != 18 {
-            continue;
-        }
-        match best {
-            None => best = Some(i),
-            Some(b) => {
-                let cur = &items[b];
-                let better = it.priority > cur.priority
-                    || (it.priority == cur.priority
-                        && created_desc_nulls_first(it.created_on, cur.created_on)
-                            == Ordering::Less)
-                    || (it.priority == cur.priority && it.created_on == cur.created_on && i > b);
-                if better {
-                    best = Some(i);
-                }
+/// Update the best element-18 item index by (Priority DESC, CreatedOn DESC, id DESC).
+#[inline(always)]
+fn update_best_elem18(best: &mut Option<usize>, items: &[DecodingItem], i: usize) {
+    match *best {
+        None => *best = Some(i),
+        Some(b) => {
+            let it = &items[i];
+            let cur = &items[b];
+            let better = it.priority > cur.priority
+                || (it.priority == cur.priority
+                    && created_desc_nulls_first(it.created_on, cur.created_on) == Ordering::Less)
+                || (it.priority == cur.priority && it.created_on == cur.created_on && i > b);
+            if better {
+                *best = Some(i);
             }
         }
     }
-    best
 }
 
 /// CreatedOn DESC with NULLs first (i.e. `Less` == ranks earlier / wins).
@@ -1074,8 +1116,11 @@ fn created_desc_nulls_first(a: i64, b: i64) -> Ordering {
 
 /// Key length ignoring `*`, the third rung of [`dedup_cmp`]. `cover` reproduces
 /// the same grouping, so both must count identically — hence one function.
+#[inline]
 pub(crate) fn len_no_star(keys: &str) -> usize {
-    keys.chars().filter(|c| *c != '*').count()
+    keys.bytes()
+        .filter(|&b| b != b'*' && (b & 0xC0) != 0x80)
+        .count()
 }
 
 /// Compare two keys as if their `[`/`]` were stripped, without allocating.
@@ -1087,39 +1132,111 @@ fn cmp_keys_no_brackets(a: &str, b: &str) -> Ordering {
     ai.cmp(bi)
 }
 
-/// RANK dedup: keep the best item per non-exempt element id.
-fn dedup_per_element(items: &mut Vec<DecodingItem>) {
-    // best index per element id (lowest under the comparator).
+struct DedupSummary {
+    present_bits: [u64; 4],
+    has_other: bool,
+    elem28_idx: Option<usize>,
+    elem39_idx: Option<usize>,
+}
+
+/// RANK dedup: keep the best item per non-exempt element id, returning
+/// presence bits and the post-dedup positions of elements 28 and 39.
+fn dedup_per_element(items: &mut Vec<DecodingItem>) -> DedupSummary {
     let mut best = ElementIndex::default();
+    let mut present_bits = [0u64; 4];
+    let mut has_other = false;
     let mut any_dup = false;
+    let n = items.len();
+    let use_keep_bits = n <= 256;
+    let mut keep = [0u64; 4];
+
     for (i, it) in items.iter().enumerate() {
-        if is_exempt(it.element_id) {
+        let elem = it.element_id;
+        if let Some(word) = present_bits.get_mut(elem as usize / 64) {
+            *word |= 1u64 << (elem as u32 % 64);
+        } else {
+            has_other = true;
+        }
+        if is_exempt(elem) {
+            if use_keep_bits {
+                keep[i >> 6] |= 1u64 << (i & 63);
+            }
             continue;
         }
-        match best.get(&it.element_id) {
+        match best.get(&elem) {
             None => {
-                best.insert(it.element_id, i);
+                best.insert(elem, i);
+                if use_keep_bits {
+                    keep[i >> 6] |= 1u64 << (i & 63);
+                }
             }
             Some(b) => {
                 any_dup = true;
                 if dedup_cmp(it, i, &items[b], b) == Ordering::Less {
-                    best.insert(it.element_id, i);
+                    best.insert(elem, i);
+                    if use_keep_bits {
+                        keep[b >> 6] &= !(1u64 << (b & 63));
+                        keep[i >> 6] |= 1u64 << (i & 63);
+                    }
                 }
             }
         }
     }
+
+    let mut elem28_idx = None;
+    let mut elem39_idx = None;
     if !any_dup {
-        return;
+        if (present_bits[0] & ((1u64 << 28) | (1u64 << 39))) != 0 {
+            elem28_idx = best.get(&28);
+            elem39_idx = best.get(&39);
+        }
+        return DedupSummary {
+            present_bits,
+            has_other,
+            elem28_idx,
+            elem39_idx,
+        };
     }
-    // Keep an item iff it is exempt or the chosen best for its element. `best`
-    // stores original indices, so comparing the running original index needs no
-    // separate keep-bitmap.
-    let mut idx = 0;
-    items.retain(|it| {
-        let i = idx;
-        idx += 1;
-        is_exempt(it.element_id) || best.get(&it.element_id) == Some(i)
-    });
+
+    let mut idx = 0usize;
+    let mut out = 0usize;
+    if use_keep_bits {
+        items.retain(|it| {
+            let i = idx;
+            idx += 1;
+            let k = (keep[i >> 6] & (1u64 << (i & 63))) != 0;
+            if k {
+                if it.element_id == 28 {
+                    elem28_idx = Some(out);
+                } else if it.element_id == 39 {
+                    elem39_idx = Some(out);
+                }
+                out += 1;
+            }
+            k
+        });
+    } else {
+        items.retain(|it| {
+            let i = idx;
+            idx += 1;
+            let k = is_exempt(it.element_id) || best.get(&it.element_id) == Some(i);
+            if k {
+                if it.element_id == 28 {
+                    elem28_idx = Some(out);
+                } else if it.element_id == 39 {
+                    elem39_idx = Some(out);
+                }
+                out += 1;
+            }
+            k
+        });
+    }
+    DedupSummary {
+        present_bits,
+        has_other,
+        elem28_idx,
+        elem39_idx,
+    }
 }
 
 /// Dedup comparator: Priority DESC, CreatedOn DESC (NULLS FIRST), len_no_star
@@ -1134,6 +1251,7 @@ fn dedup_cmp(a: &DecodingItem, ai: usize, b: &DecodingItem, bi: usize) -> Orderi
 }
 
 /// Make (element 26): pattern-model join (priority 1000), else single-WMI make.
+/// Returns `true` if a Make item was emitted.
 fn append_make<'a>(
     db: &'a Db,
     items: &mut Vec<DecodingItem<'a>>,
@@ -1141,8 +1259,10 @@ fn append_make<'a>(
     var_wmi: &'a str,
     wmi_created: i64,
     distinct_makeids: &[i32],
-) {
-    let model_item = items.iter().find(|it| it.element_id == 28).map(|it| {
+    elem28_idx: Option<usize>,
+) -> bool {
+    let model_item = elem28_idx.map(|i| {
+        let it = &items[i];
         (
             it.attribute_id.clone(),
             it.pattern_id,
@@ -1152,6 +1272,7 @@ fn append_make<'a>(
     });
 
     if let Some((model_attr, pattern_id, keys, vin_schema_id)) = model_item {
+        let mut emitted = false;
         if let Ok(modelid) = model_attr.parse::<i32>() {
             for mm in db.makes_for_model(modelid) {
                 let (makeid, name) = db.make_text(mm.makeid.to_native());
@@ -1168,26 +1289,29 @@ fn append_make<'a>(
                     priority: 1000,
                     to_be_qced: false,
                 });
+                emitted = true;
             }
         }
-    } else {
+        emitted
+    } else if distinct_makeids.len() == 1 {
         // single distinct public make via wmi_make
-        if distinct_makeids.len() == 1 {
-            let (makeid, name) = db.make_text(distinct_makeids[0]);
-            items.push(DecodingItem {
-                created_on: wmi_created,
-                pattern_id: NULL_I32,
-                keys: Cow::Borrowed(var_wmi),
-                vin_schema_id: NULL_I32,
-                wmi_id: wmiid,
-                element_id: 26,
-                attribute_id: makeid,
-                value: name,
-                source: Cow::Borrowed("Make"),
-                priority: -100,
-                to_be_qced: false,
-            });
-        }
+        let (makeid, name) = db.make_text(distinct_makeids[0]);
+        items.push(DecodingItem {
+            created_on: wmi_created,
+            pattern_id: NULL_I32,
+            keys: Cow::Borrowed(var_wmi),
+            vin_schema_id: NULL_I32,
+            wmi_id: wmiid,
+            element_id: 26,
+            attribute_id: makeid,
+            value: name,
+            source: Cow::Borrowed("Make"),
+            priority: -100,
+            to_be_qced: false,
+        });
+        true
+    } else {
+        false
     }
 }
 
@@ -1197,10 +1321,19 @@ fn append_make<'a>(
 /// that target is not already present for this pass. The cursor order
 /// (Priority DESC, CreatedOn DESC NULLS FIRST, conversion id ASC) decides which
 /// source wins when several would produce the same target.
-fn append_conversions<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>, rows: &mut Vec<ConvRow>) {
+fn append_conversions<'a>(
+    db: &'a Db,
+    items: &mut Vec<DecodingItem<'a>>,
+    rows: &mut Vec<ConvRow>,
+    present_bits: &[u64; 4],
+    has_other: bool,
+) {
     // Snapshot the cursor rows before any insert (PostgreSQL evaluates the FOR
     // query once, so conversion-derived items never spawn further conversions).
     let sources = db.conversion_sources();
+    if !(has_other && sources.has_other()) && !sources.intersects_bits(present_bits) {
+        return;
+    }
     rows.clear();
     for (item_idx, it) in items.iter().enumerate() {
         if !sources.contains(&it.element_id) {
@@ -1229,7 +1362,11 @@ fn append_conversions<'a>(db: &'a Db, items: &mut Vec<DecodingItem<'a>>, rows: &
         });
     }
 
-    let mut present: ElementSet = items.iter().map(|it| it.element_id).collect();
+    let mut present: ElementSet = if has_other {
+        items.iter().map(|it| it.element_id).collect()
+    } else {
+        ElementSet::from_bits(*present_bits)
+    };
     for r in rows.iter() {
         if !present.insert(r.to_elem) {
             continue;
@@ -1281,35 +1418,40 @@ struct ItemElementIndex {
 }
 
 impl ItemElementIndex {
-    fn build(items: &[DecodingItem]) -> Self {
+    /// Initialize `dst` in place without constructing a 1,088-byte value on the
+    /// stack and copying it into `Option<ItemElementIndex>`.
+    fn build_into<'a>(dst: &'a mut MaybeUninit<Self>, items: &[DecodingItem]) -> &'a Self {
         let use_links = items.len() <= 256;
-        let mut present = ElementSet::default();
-        let mut head = [const { MaybeUninit::uninit() }; 256];
-        let mut next = [const { MaybeUninit::uninit() }; 256];
-        for (i, it) in items.iter().enumerate() {
-            let elem = it.element_id;
-            let fresh = present.insert(elem);
-            if use_links {
-                if let Ok(e) = usize::try_from(elem) {
-                    if e < 256 {
-                        let prev = if fresh {
-                            u16::MAX
-                        } else {
-                            // SAFETY: `!fresh` means bit `e` was already set in `present`,
-                            // so `head[e]` was written on an earlier iteration.
-                            unsafe { head[e].assume_init() }
-                        };
-                        next[i].write(prev);
-                        head[e].write(i as u16);
+        let base = dst.as_mut_ptr();
+        // SAFETY: `present` and `use_links` are initialized before returning
+        // `&Self`. `head[e]` is initialized whenever bit `e` is set in `present`
+        // and `use_links` is true; `next[i]` is initialized before `head[e]`
+        // points to `i`.
+        unsafe {
+            let present_ptr = std::ptr::addr_of_mut!((*base).present);
+            present_ptr.write(ElementSet::default());
+            std::ptr::addr_of_mut!((*base).use_links).write(use_links);
+            let head_ptr = std::ptr::addr_of_mut!((*base).head).cast::<u16>();
+            let next_ptr = std::ptr::addr_of_mut!((*base).next).cast::<u16>();
+            let present = &mut *present_ptr;
+            for (i, it) in items.iter().enumerate() {
+                let elem = it.element_id;
+                let fresh = present.insert(elem);
+                if use_links {
+                    if let Ok(e) = usize::try_from(elem) {
+                        if e < 256 {
+                            let prev = if fresh {
+                                u16::MAX
+                            } else {
+                                head_ptr.add(e).read()
+                            };
+                            next_ptr.add(i).write(prev);
+                            head_ptr.add(e).write(i as u16);
+                        }
                     }
                 }
             }
-        }
-        Self {
-            present,
-            use_links,
-            head,
-            next,
+            dst.assume_init_ref()
         }
     }
 
@@ -1439,33 +1581,43 @@ impl ItemElementIndex {
 ///
 /// Returns the parsed vehicle type (element 39) so the caller can pass it to
 /// the defaults check without rescanning `items`.
-#[inline(never)]
+#[cfg(test)]
 fn append_vehicle_specs<'a>(
     db: &'a Db,
     items: &mut Vec<DecodingItem<'a>>,
     makeids: &[i32],
     model_year: Option<i32>,
 ) -> Option<i32> {
-    // STEP 0: tVehicleType (element 39) and var_modelId (element 28). Either NULL
-    // => the candidate join matches nothing, so no specs are produced.
-    let mut elem39: Option<&str> = None;
-    let mut elem28: Option<&str> = None;
-    for it in items.iter() {
-        if elem39.is_none() && it.element_id == 39 {
-            elem39 = Some(&it.attribute_id);
-            if elem28.is_some() {
+    let mut elem39_idx: Option<usize> = None;
+    let mut elem28_idx: Option<usize> = None;
+    for (i, it) in items.iter().enumerate() {
+        if elem39_idx.is_none() && it.element_id == 39 {
+            elem39_idx = Some(i);
+            if elem28_idx.is_some() {
                 break;
             }
-        } else if elem28.is_none() && it.element_id == 28 {
-            elem28 = Some(&it.attribute_id);
-            if elem39.is_some() {
+        } else if elem28_idx.is_none() && it.element_id == 28 {
+            elem28_idx = Some(i);
+            if elem39_idx.is_some() {
                 break;
             }
         }
     }
-    let veh_type = elem39.and_then(|s| s.parse::<i32>().ok());
+    append_vehicle_specs_with_keys(db, items, makeids, model_year, elem39_idx, elem28_idx)
+}
+
+#[inline(never)]
+fn append_vehicle_specs_with_keys<'a>(
+    db: &'a Db,
+    items: &mut Vec<DecodingItem<'a>>,
+    makeids: &[i32],
+    model_year: Option<i32>,
+    elem39_idx: Option<usize>,
+    elem28_idx: Option<usize>,
+) -> Option<i32> {
+    let veh_type = elem39_idx.and_then(|i| items[i].attribute_id.parse::<i32>().ok());
     let vt = veh_type?;
-    let Some(model_id) = elem28.and_then(|s| s.parse::<i32>().ok()) else {
+    let Some(model_id) = elem28_idx.and_then(|i| items[i].attribute_id.parse::<i32>().ok()) else {
         return veh_type;
     };
     if makeids.is_empty() {
@@ -1482,7 +1634,8 @@ fn append_vehicle_specs<'a>(
         changed_on: i64,
     }
     let schemas = db.vspecschemas();
-    let mut idx: Option<ItemElementIndex> = None;
+    let mut idx_storage = MaybeUninit::<ItemElementIndex>::uninit();
+    let mut idx_ready = false;
     let mut decoded_nonexempt: Option<ElementSet> = None;
     let mut tbl1: Vec<Tbl1> = Vec::new();
     for &makeid in makeids {
@@ -1500,7 +1653,13 @@ fn append_vehicle_specs<'a>(
             if !year_ok || compiled.patterns.is_empty() {
                 continue;
             }
-            let item_idx = idx.get_or_insert_with(|| ItemElementIndex::build(items));
+            let item_idx = if idx_ready {
+                // SAFETY: `idx_ready` is only set after `build_into` initializes `idx_storage`.
+                unsafe { idx_storage.assume_init_ref() }
+            } else {
+                idx_ready = true;
+                ItemElementIndex::build_into(&mut idx_storage, items)
+            };
             let schema_id = s.id.to_native();
             for sp in &*compiled.patterns {
                 if !item_idx.matches_all_keys(db, items, sp) {
@@ -1522,6 +1681,10 @@ fn append_vehicle_specs<'a>(
                 }
             }
         }
+    }
+    if idx_ready {
+        // SAFETY: `idx_storage` was initialized by `build_into` when `idx_ready` became true.
+        unsafe { idx_storage.assume_init_drop() };
     }
 
     if tbl1.is_empty() {
