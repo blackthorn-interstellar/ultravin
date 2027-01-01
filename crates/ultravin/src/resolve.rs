@@ -62,13 +62,16 @@ pub(crate) fn felement_attribute_value_with_lookup<'a>(
 pub(crate) fn resolve_xxx_value<'a, 'b>(
     lookup: &crate::db::LookupResolver<'a>,
     element_id: i32,
-    attribute_id: &'b Cow<'a, str>,
-) -> Cow<'b, str> {
+    attribute_id: &'b str,
+) -> Cow<'b, str>
+where
+    'a: 'b,
+{
     match element_lookup_tag(element_id) {
         Some(tag) => parse_id(attribute_id)
             .and_then(|id| lookup.scrubbed(tag, id))
             .unwrap_or_default(),
-        None => crate::scrub_value(Cow::Borrowed(attribute_id.as_ref())),
+        None => crate::scrub_value(Cow::Borrowed(attribute_id)),
     }
 }
 

@@ -6335,7 +6335,7 @@ impl DirectVehicleBatch {
         col: &mut VehicleCol,
         lookup: &crate::db::LookupResolver<'a>,
         element_id: i32,
-        attribute_id: &std::borrow::Cow<'a, str>,
+        attribute_id: &str,
         row: usize,
         dtype: IdsDType,
         hint: usize,
