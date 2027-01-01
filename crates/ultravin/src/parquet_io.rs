@@ -4848,7 +4848,9 @@ fn decode_v2_plain_strings_batch(
                 offsets.set_len(o_len);
             }
             *pos = cur_pos;
-            return Err(ParquetError::Io("truncated PLAIN string length".to_string()));
+            return Err(ParquetError::Io(
+                "truncated PLAIN string length".to_string(),
+            ));
         }
         // SAFETY: `cur_pos + 4 <= p_len`.
         let slen =
