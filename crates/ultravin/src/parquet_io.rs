@@ -6348,6 +6348,46 @@ impl DirectVehicleBatch {
         }
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_raw_defaults_fast(
+        col_len_ptr: *mut u16,
+        cols_ptr: *mut VehicleCol,
+        cols_len: usize,
+        dd: &DirectDefaultGroup,
+        mut active: u64,
+        row: usize,
+        row_u16: u16,
+        next_row_u16: u16,
+        hint: usize,
+    ) {
+        while active != 0 {
+            let b = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let ei = dd.by_bit[b] as usize;
+            debug_assert!(ei < dd.entries.len());
+            // SAFETY: `DirectDefaultGroup::from_group` only sets bits in
+            // `valid_mask` when writing a valid `ei < entries.len()` into
+            // `by_bit[b]`, and derives `ci` from `proj.lookup`.
+            let (_, ci_u16, val) = unsafe { *dd.entries.get_unchecked(ei) };
+            let ci = ci_u16 as usize;
+            debug_assert!(ci < cols_len);
+            let col = unsafe {
+                let cl = col_len_ptr.add(ci);
+                if *cl > row_u16 {
+                    continue;
+                }
+                *cl = next_row_u16;
+                &mut *cols_ptr.add(ci)
+            };
+            match val {
+                DirectDefaultVal::Null => col.finish_rows(row + 1),
+                DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
+                DirectDefaultVal::Prim8(k) => col.push_prim8(row, k),
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -6461,34 +6501,20 @@ impl DirectVehicleBatch {
         }
         if let Some((group, mask)) = defaults {
             let dd = default_cache.get(group, proj);
-            let mut active = mask & dd.valid_mask;
+            let active = mask & dd.valid_mask;
             if active != 0 {
                 if dd.unique_cols {
-                    while active != 0 {
-                        let b = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        let ei = dd.by_bit[b] as usize;
-                        debug_assert!(ei < dd.entries.len());
-                        // SAFETY: `DirectDefaultGroup::from_group` only sets bits in
-                        // `valid_mask` when writing a valid `ei < entries.len()` into
-                        // `by_bit[b]`, and derives `ci` from `proj.lookup`.
-                        let (_, ci_u16, val) = unsafe { *dd.entries.get_unchecked(ei) };
-                        let ci = ci_u16 as usize;
-                        debug_assert!(ci < cols_len);
-                        let col = unsafe {
-                            let cl = col_len_ptr.add(ci);
-                            if *cl > row_u16 {
-                                continue;
-                            }
-                            *cl = next_row_u16;
-                            &mut *cols_ptr.add(ci)
-                        };
-                        match val {
-                            DirectDefaultVal::Null => col.finish_rows(row + 1),
-                            DirectDefaultVal::Str(s) => col.push_str_inner(row, s, hint, true),
-                            DirectDefaultVal::Prim8(k) => col.push_prim8(row, k),
-                        }
-                    }
+                    Self::push_raw_defaults_fast(
+                        col_len_ptr,
+                        cols_ptr,
+                        cols_len,
+                        dd,
+                        active,
+                        row,
+                        row_u16,
+                        next_row_u16,
+                        hint,
+                    );
                 } else {
                     Self::push_raw_defaults_slow(
                         col_len_ptr,
