@@ -874,6 +874,33 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
+    #[inline(always)]
+    unsafe fn push_byte_unchecked(&mut self, b: u8) {
+        *self.cur = b;
+        self.cur = self.cur.add(1);
+    }
+
+    #[inline(always)]
+    unsafe fn push_bytes_unchecked(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        copy_json_bytes(bytes.as_ptr(), self.cur, len);
+        self.cur = self.cur.add(len);
+    }
+
+    #[inline(always)]
+    unsafe fn push_string_unchecked(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        if crate::simd::needs_json_escape(bytes) {
+            self.push_escaped_string(text);
+        } else {
+            let len = bytes.len();
+            *self.cur = b'"';
+            crate::simd::copy_short_nonoverlapping(bytes.as_ptr(), self.cur.add(1), len);
+            *self.cur.add(len + 1) = b'"';
+            self.cur = self.cur.add(len + 2);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn push_escaped_string(&mut self, text: &str) {
@@ -951,6 +978,90 @@ impl JsonSink for JsonCursor<'_> {
             self.cur = self.cur.add(len);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn write_header_cursor(
+        &mut self,
+        vin: &str,
+        wmi: &str,
+        descriptor: &str,
+        model_year: Option<i32>,
+        error_codes: &[i32],
+        check_digit_valid: bool,
+        corrected_vin: &str,
+    ) {
+        let vb = vin.as_bytes();
+        let wb = wmi.as_bytes();
+        let db = descriptor.as_bytes();
+        if vb.len() == 17
+            && wb.len() == 3
+            && db.len() == 5
+            && ((wb[0] ^ vb[0]) | (wb[1] ^ vb[1]) | (wb[2] ^ vb[2])) == 0
+            && (u32::from_ne_bytes([db[0], db[1], db[2], db[3]])
+                == u32::from_ne_bytes([vb[3], vb[4], vb[5], vb[6]]))
+            && db[4] == vb[7]
+            && !crate::simd::needs_json_escape(vb)
+        {
+            self.ensure(73 + 64);
+            // SAFETY: `ensure(73 + 64)` guarantees room for the 73-byte burst;
+            // `vb` has length 17 and needs no escaping.
+            unsafe {
+                let p = self.cur;
+                std::ptr::copy_nonoverlapping(b"{\"vin\":\"".as_ptr(), p, 8);
+                std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(8), 16);
+                *p.add(24) = vb[16];
+                std::ptr::copy_nonoverlapping(b"\",\"wmi\":\"".as_ptr(), p.add(25), 9);
+                std::ptr::copy_nonoverlapping(vb.as_ptr(), p.add(34), 3);
+                std::ptr::copy_nonoverlapping(b"\",\"descriptor\":\"".as_ptr(), p.add(37), 16);
+                std::ptr::copy_nonoverlapping(vb.as_ptr().add(3), p.add(53), 5);
+                std::ptr::copy_nonoverlapping(b"\",\"model_year\":".as_ptr(), p.add(58), 15);
+                self.cur = p.add(73);
+            }
+            self.push_opt_i32(model_year);
+            match *error_codes {
+                [0] => self.push_bytes(b",\"error_codes\":[0]"),
+                [code] => {
+                    self.push_bytes(b",\"error_codes\":[");
+                    self.push_i32(code);
+                    self.push_byte(b']');
+                }
+                _ => {
+                    self.push_bytes(b",\"error_codes\":");
+                    self.push_i32_slice(error_codes);
+                }
+            }
+            if corrected_vin.is_empty() {
+                if check_digit_valid {
+                    self.push_bytes(b",\"check_digit_valid\":true,\"corrected_vin\":\"\"");
+                } else {
+                    self.push_bytes(b",\"check_digit_valid\":false,\"corrected_vin\":\"\"");
+                }
+            } else {
+                if check_digit_valid {
+                    self.push_bytes(b",\"check_digit_valid\":true,\"corrected_vin\":");
+                } else {
+                    self.push_bytes(b",\"check_digit_valid\":false,\"corrected_vin\":");
+                }
+                self.push_string(corrected_vin);
+            }
+            return;
+        }
+        self.push_bytes(VIN_KEY);
+        self.push_string(vin);
+        self.push_bytes(b",\"wmi\":");
+        self.push_string(wmi);
+        self.push_bytes(b",\"descriptor\":");
+        self.push_string(descriptor);
+        self.push_bytes(b",\"model_year\":");
+        self.push_opt_i32(model_year);
+        self.push_bytes(b",\"error_codes\":");
+        self.push_i32_slice(error_codes);
+        self.push_bytes(b",\"check_digit_valid\":");
+        self.push_bool(check_digit_valid);
+        self.push_bytes(b",\"corrected_vin\":");
+        self.push_string(corrected_vin);
+    }
 }
 
 impl Drop for JsonCursor<'_> {
@@ -1021,11 +1132,13 @@ pub(crate) fn encode_raw_flat_into<'a>(
     let templates = db.json_elements();
     let lookup = db.lookup_resolver();
     let mut items = raw.items;
-    if out.is_empty() {
-        out.reserve((placed_count + mask.count_ones() as usize) * 48 + 256);
+    let est_bytes = (placed_count + mask.count_ones() as usize) * 48 + 256;
+    if out.capacity() - out.len() < est_bytes {
+        out.reserve(est_bytes);
     }
     let mut ec_buf = [0i32; 16];
-    write_header_fields(
+    let mut cursor = JsonCursor::new(out);
+    cursor.write_header_cursor(
         &raw.vin,
         &raw.wmi,
         &raw.descriptor,
@@ -1033,9 +1146,7 @@ pub(crate) fn encode_raw_flat_into<'a>(
         raw.error_codes.write_to(&mut ec_buf),
         raw.check_digit_valid,
         &raw.corrected_vin,
-        out,
     );
-    let mut cursor = JsonCursor::new(out);
     cursor.push_bytes(b",\"attributes\":{");
     let mut first_attr = true;
     let mut next = 0usize;
@@ -1050,20 +1161,38 @@ pub(crate) fn encode_raw_flat_into<'a>(
         let Some(template) = templates.get(id as usize).and_then(Option::as_ref) else {
             return;
         };
-        if !*first_attr {
-            cursor.push_byte(b',');
-        }
+        let comma = usize::from(!*first_attr);
         *first_attr = false;
         if crate::tables::is_exempt(id) {
-            cursor.push_bytes(&template.flat_key);
-            cursor.push_byte(b'[');
-            cursor.push_string(val);
-            cursor.push_byte(b']');
+            cursor.ensure(comma + template.flat_key.len() + val.len() + 5);
+            // SAFETY: `ensure` reserves exact non-escaped length; `push_string_unchecked`
+            // flushes and reloads pointers on the cold escaped path.
+            unsafe {
+                if comma != 0 {
+                    cursor.push_byte_unchecked(b',');
+                }
+                cursor.push_bytes_unchecked(&template.flat_key);
+                cursor.push_byte_unchecked(b'[');
+                cursor.push_string_unchecked(val);
+                cursor.push_byte_unchecked(b']');
+            }
         } else if crate::simd::eq_bytes_14(val, b"Not Applicable") {
-            cursor.push_bytes(&template.flat_not_applicable);
+            cursor.ensure(comma + template.flat_not_applicable.len());
+            unsafe {
+                if comma != 0 {
+                    cursor.push_byte_unchecked(b',');
+                }
+                cursor.push_bytes_unchecked(&template.flat_not_applicable);
+            }
         } else {
-            cursor.push_bytes(&template.flat_key);
-            cursor.push_string(val);
+            cursor.ensure(comma + template.flat_key.len() + val.len() + 2);
+            unsafe {
+                if comma != 0 {
+                    cursor.push_byte_unchecked(b',');
+                }
+                cursor.push_bytes_unchecked(&template.flat_key);
+                cursor.push_string_unchecked(val);
+            }
         }
     }
     for (word, mut bits) in ranked.into_iter().enumerate() {
@@ -1072,11 +1201,16 @@ pub(crate) fn encode_raw_flat_into<'a>(
             bits &= bits - 1;
             while next < keys.len() && keys[next].0 < rank {
                 if mask & keys[next].1 != 0 {
-                    if !first_attr {
-                        cursor.push_byte(b',');
-                    }
+                    let comma = usize::from(!first_attr);
                     first_attr = false;
-                    cursor.push_bytes(&flat_json[next]);
+                    let frag = &flat_json[next];
+                    cursor.ensure(comma + frag.len());
+                    unsafe {
+                        if comma != 0 {
+                            cursor.push_byte_unchecked(b',');
+                        }
+                        cursor.push_bytes_unchecked(frag);
+                    }
                 }
                 next += 1;
             }
@@ -1129,11 +1263,16 @@ pub(crate) fn encode_raw_flat_into<'a>(
     }
     while next < keys.len() {
         if mask & keys[next].1 != 0 {
-            if !first_attr {
-                cursor.push_byte(b',');
-            }
+            let comma = usize::from(!first_attr);
             first_attr = false;
-            cursor.push_bytes(&flat_json[next]);
+            let frag = &flat_json[next];
+            cursor.ensure(comma + frag.len());
+            unsafe {
+                if comma != 0 {
+                    cursor.push_byte_unchecked(b',');
+                }
+                cursor.push_bytes_unchecked(frag);
+            }
         }
         next += 1;
     }
