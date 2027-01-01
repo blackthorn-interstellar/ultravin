@@ -1633,6 +1633,28 @@ fn can_encode_utf8_dict_direct(
 #[inline(always)]
 fn fx_hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517cc1b727220a95;
+    let n = bytes.len();
+    if n <= 8 {
+        let p = bytes.as_ptr();
+        // SAFETY: every branch reads strictly within `[0, n)`.
+        let word = unsafe {
+            if n >= 4 {
+                let lo = u64::from(p.cast::<u32>().read_unaligned());
+                let hi = u64::from(p.add(n - 4).cast::<u32>().read_unaligned());
+                lo | (hi << 32)
+            } else if n >= 2 {
+                let lo = u64::from(p.cast::<u16>().read_unaligned());
+                let hi = u64::from(*p.add(n - 1));
+                lo | (hi << 16)
+            } else if n == 1 {
+                u64::from(*p)
+            } else {
+                0
+            }
+        };
+        let hash = (word ^ (n as u64)).wrapping_mul(K);
+        return hash ^ (hash >> 32);
+    }
     let mut hash: u64 = 0;
     let (chunks, rem) = bytes.as_chunks::<8>();
     for &chunk in chunks {
@@ -3120,7 +3142,9 @@ impl DirectUtf8Dict {
             }
             if (entry & 0xFFFF_0000) == tag {
                 let cand = ((entry & 0xFFFF) - 1) as usize;
-                let (s, l) = self.cold.entries[cand];
+                debug_assert!(cand < self.cold.entries.len());
+                // SAFETY: non-zero slots store `entry_idx + 1` pushed to `entries`.
+                let (s, l) = unsafe { *self.cold.entries.get_unchecked(cand) };
                 if fast_bytes_eq(
                     &self.cold.dict_buf[s as usize..s as usize + l as usize],
                     val,
@@ -3156,6 +3180,11 @@ impl DirectUtf8Dict {
     #[cold]
     fn init_table(&mut self) {
         self.cold.slots.resize(64, 0);
+        if self.cold.entries.capacity() < 16 {
+            self.cold
+                .entries
+                .reserve(16 - self.cold.entries.len());
+        }
         let h = fx_hash_bytes(self.entry_bytes(0));
         self.cold.slots[(h as usize) & 63] = pack_dict_slot(h, 0);
     }
@@ -3184,7 +3213,7 @@ impl DirectUtf8Dict {
         let len_u32 = val.len() as u32;
         let need = 4 + val.len();
         if self.cold.dict_buf.capacity() == 0 && self.cold.non_null_hint >= 1024 {
-            self.cold.dict_buf.reserve(need.max(256));
+            self.cold.dict_buf.reserve(need.max(1024));
         } else {
             self.cold.dict_buf.reserve(need);
         }
@@ -3547,7 +3576,9 @@ impl<const W: usize> DirectPrimDict<W> {
                 }
                 if (entry & 0xFFFF_0000) == tag {
                     let cand = ((entry & 0xFFFF) - 1) as usize;
-                    if self.vals[cand] == key {
+                    debug_assert!(cand < self.vals.len());
+                    // SAFETY: non-zero slots store `entry_idx + 1` pushed to `vals`.
+                    if unsafe { *self.vals.get_unchecked(cand) } == key {
                         break cand as u16;
                     }
                 }
@@ -3566,9 +3597,9 @@ impl<const W: usize> DirectPrimDict<W> {
 
     #[cold]
     fn init_table(&mut self) {
-        let mut slots = vec![0u32; 16].into_boxed_slice();
+        let mut slots = vec![0u32; 64].into_boxed_slice();
         let h = fib_hash_u64(self.vals[0]);
-        slots[(h as usize) & 15] = pack_dict_slot(h, 0);
+        slots[(h as usize) & 63] = pack_dict_slot(h, 0);
         self.slots = Some(slots);
     }
 
@@ -3641,7 +3672,9 @@ impl<const W: usize> DirectPrimDict<W> {
                 }
                 if (entry & 0xFFFF_0000) == tag {
                     let cand = ((entry & 0xFFFF) - 1) as usize;
-                    if self.vals[cand] == key {
+                    debug_assert!(cand < self.vals.len());
+                    // SAFETY: non-zero slots store `entry_idx + 1` pushed to `vals`.
+                    if unsafe { *self.vals.get_unchecked(cand) } == key {
                         break cand as u16;
                     }
                 }
@@ -11386,7 +11419,7 @@ mod tests {
         assert!(dict.slots.is_none());
         assert!(dict.indices.is_empty());
         assert!(dict.push(2.0_f64.to_bits()));
-        assert_eq!(dict.slots.as_ref().expect("allocated").len(), 16);
+        assert_eq!(dict.slots.as_ref().expect("allocated").len(), 64);
         assert_eq!(dict.indices, vec![0, 0, 1]);
         for k in 0..300u64 {
             assert!(dict.push(((1u64 << (k % 52)) as f64).to_bits() ^ k));
