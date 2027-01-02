@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -59,9 +60,9 @@ def _recover(conn: Any, error: Exception) -> None:
         conn.uv_pending = 0
 
 
-def _entry(conn: Any, vin: str, kind: str, note: str | None) -> dict[str, Any]:
+def _entry(conn: Any, vin: str, kind: str, note: str | None, now: datetime | None = None) -> dict[str, Any]:
     oracle_rows = [normalize.from_oracle(r) for r in oracle.decode(conn, vin)]
-    mine = normalize.ultravin_rows(uv.decode(vin, full=True))
+    mine = normalize.ultravin_rows(uv.decode(vin, full=True, now=now))
     diff = normalize.diff_rows(oracle_rows, mine)
     return {
         "vin": vin,
@@ -94,10 +95,11 @@ def build(
     entries: dict[str, dict[str, Any]] = {}
     skipped: list[tuple[str, str]] = []
     with oracle.connect() as conn:
-        cur_year = oracle.current_year(conn)
+        oracle_now = oracle.now(conn)
+        cur_year = oracle_now.year
         for c in cases:
             try:
-                entries[c.vin] = _entry(conn, c.vin, c.kind, c.note)
+                entries[c.vin] = _entry(conn, c.vin, c.kind, c.note, now=oracle_now)
             except psycopg.Error as e:  # the oracle raises on malformed-regex patterns
                 # Documented deviation: `vpic.fvalidcharsinregex` rejects a
                 # reversed bracket range and spvindecode returns nothing, so
@@ -111,13 +113,14 @@ def build(
                 if vin in entries:
                     continue
                 try:
-                    entries[vin] = _entry(conn, vin, "brutal-repro", "brutal")
+                    entries[vin] = _entry(conn, vin, "brutal-repro", "brutal", now=oracle_now)
                 except psycopg.Error as e:  # oracle crashes on some malformed-regex VINs
                     skipped.append((vin, repr(e)[:90]))
                     _recover(conn, e)
     corpus = {
         "_about": "Frozen oracle snapshot + current ultravin-diff baseline. Regenerate with "
         "`uv run python -m scripts.parity.freeze` after intentional decode changes.",
+        "oracle_now": oracle_now.isoformat(),
         "oracle_current_year": cur_year,
         "ultravin_version": uv.__version__,
         "count": len(entries),

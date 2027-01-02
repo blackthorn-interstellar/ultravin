@@ -8,6 +8,7 @@ import os
 import random
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -397,10 +398,13 @@ def _write_key(path: Path, pairs: list[tuple[str, str]], **header) -> Path:
     return path
 
 
-def _real_key(path: Path, pairs: list[tuple[str, str]]) -> Path:
+_TEST_NOW = datetime(2026, 12, 15, tzinfo=timezone.utc)
+
+
+def _real_key(path: Path, pairs: list[tuple[str, str]], **extra) -> Path:
     """A key `verify` will accept as built against the data this tree pins."""
     manifest = json.loads(answerkey.MANIFEST.read_text())
-    return _write_key(path, pairs, month=manifest["month"], artifact_blake3=manifest["artifact_blake3"])
+    return _write_key(path, pairs, month=manifest["month"], artifact_blake3=manifest["artifact_blake3"], **extra)
 
 
 def test_a_key_that_mixes_builds_is_refused(tmp_path: Path) -> None:
@@ -414,9 +418,9 @@ def test_a_key_that_mixes_builds_is_refused(tmp_path: Path) -> None:
 
 def test_verify_counts_a_pinned_deviation_and_still_passes(tmp_path: Path, capsys) -> None:
     vins = ultravin.generate(4, seed=21)
-    hashes = answerkey.ultravin_hashes(vins)
+    hashes = answerkey.ultravin_hashes(vins, now=_TEST_NOW)
     pairs = [(v, (answerkey.DEVIATION + h) if i == 1 else h) for i, (v, h) in enumerate(zip(vins, hashes, strict=True))]
-    key = _real_key(tmp_path / "key.jsonl", pairs)
+    key = _real_key(tmp_path / "key.jsonl", pairs, oracle_now=_TEST_NOW.isoformat())
     answerkey.verify(key=str(key), strict_artifact=True, workers=1)  # no raise == green
     out = capsys.readouterr().out
     assert "1 pinned as documented deviations" in out
@@ -427,9 +431,9 @@ def test_a_pinned_deviation_that_moved_still_fails(tmp_path: Path, capsys) -> No
     # `~` is a regression pin, not a skip: the VIN's decode is still checked, and
     # a change to ultravin's own answer for it is still a failure.
     vins = ultravin.generate(3, seed=22)
-    hashes = answerkey.ultravin_hashes(vins)
+    hashes = answerkey.ultravin_hashes(vins, now=_TEST_NOW)
     pairs = [(vins[0], hashes[0]), (vins[1], answerkey.DEVIATION + "0" * 16), (vins[2], hashes[2])]
-    key = _real_key(tmp_path / "key.jsonl", pairs)
+    key = _real_key(tmp_path / "key.jsonl", pairs, oracle_now=_TEST_NOW.isoformat())
     with pytest.raises(typer.Exit) as exc:
         answerkey.verify(key=str(key), strict_artifact=True, workers=1)
     assert exc.value.exit_code == 1
@@ -465,9 +469,9 @@ def test_an_unpinned_registered_vin_is_still_skipped(tmp_path: Path, capsys) -> 
 
 def test_verify_reports_the_two_kinds_of_failure_apart(tmp_path: Path, capsys) -> None:
     vins = ultravin.generate(3, seed=23)
-    hashes = answerkey.ultravin_hashes(vins)
+    hashes = answerkey.ultravin_hashes(vins, now=_TEST_NOW)
     pairs = [(vins[0], "0" * 16), (vins[1], answerkey.DEVIATION + "0" * 16), (vins[2], hashes[2])]
-    key = _real_key(tmp_path / "key.jsonl", pairs)
+    key = _real_key(tmp_path / "key.jsonl", pairs, oracle_now=_TEST_NOW.isoformat())
     with pytest.raises(typer.Exit) as exc:
         answerkey.verify(key=str(key), strict_artifact=True, workers=1)
     assert exc.value.exit_code == 1
@@ -530,7 +534,11 @@ def test_fetching_a_new_month_leaves_the_directory_verifiable(tmp_path: Path, mo
     (tmp_path / "answerkey-1999_01.jsonl.zst").write_bytes(b"old")
     _write_key(tmp_path / f"answerkey-{month}-aaaaaaaaaaaa.jsonl", [], month=month)
     vins = ultravin.generate(3, seed=23)
-    fresh = _real_key(tmp_path / "fresh", list(zip(vins, answerkey.ultravin_hashes(vins), strict=True))).read_bytes()
+    fresh = _real_key(
+        tmp_path / "fresh",
+        list(zip(vins, answerkey.ultravin_hashes(vins, now=_TEST_NOW), strict=True)),
+        oracle_now=_TEST_NOW.isoformat(),
+    ).read_bytes()
     (tmp_path / "fresh").unlink()
     asset = f"answerkey-{month}-{hashlib.sha256(fresh).hexdigest()[:12]}.jsonl"
     pin = tmp_path / "pin.json"
@@ -562,20 +570,21 @@ def test_verify_refuses_empty_truncated_and_duplicate_keys(tmp_path: Path) -> No
     assert exc.value.exit_code == 2
 
     vin = ultravin.generate(1, seed=29)[0]
-    h = answerkey.ultravin_hashes([vin])[0]
+    h = answerkey.ultravin_hashes([vin], now=_TEST_NOW)[0]
     manifest = json.loads(answerkey.MANIFEST.read_text())
     truncated = _write_key(
         tmp_path / "truncated.jsonl",
         [(vin, h)],
         month=manifest["month"],
         artifact_blake3=manifest["artifact_blake3"],
+        oracle_now=_TEST_NOW.isoformat(),
         count=2,
     )
     with pytest.raises(typer.Exit) as exc:
         answerkey.verify(key=str(truncated), strict_artifact=True, workers=1)
     assert exc.value.exit_code == 2
 
-    dup = _real_key(tmp_path / "dup.jsonl", [(vin, h), (vin, h)])
+    dup = _real_key(tmp_path / "dup.jsonl", [(vin, h), (vin, h)], oracle_now=_TEST_NOW.isoformat())
     with pytest.raises(typer.Exit) as exc:
         answerkey.verify(key=str(dup), strict_artifact=True, workers=1)
     assert exc.value.exit_code == 2
@@ -583,9 +592,13 @@ def test_verify_refuses_empty_truncated_and_duplicate_keys(tmp_path: Path) -> No
 
 def test_verify_accepts_concatenated_multi_shard_key_and_rejects_truncation(tmp_path: Path, capsys) -> None:
     vins = ultravin.generate(4, seed=31)
-    hashes = answerkey.ultravin_hashes(vins)
+    hashes = answerkey.ultravin_hashes(vins, now=_TEST_NOW)
     manifest = json.loads(answerkey.MANIFEST.read_text())
-    base = {"month": manifest["month"], "artifact_blake3": manifest["artifact_blake3"]}
+    base = {
+        "month": manifest["month"],
+        "artifact_blake3": manifest["artifact_blake3"],
+        "oracle_now": _TEST_NOW.isoformat(),
+    }
 
     merged = tmp_path / "merged.jsonl"
     with merged.open("w") as fh:
@@ -608,3 +621,26 @@ def test_verify_accepts_concatenated_multi_shard_key_and_rejects_truncation(tmp_
     with pytest.raises(typer.Exit) as exc:
         answerkey.verify(key=str(short), strict_artifact=True, workers=1)
     assert exc.value.exit_code == 2
+
+
+def test_verify_uses_header_oracle_now_over_manifest_month(tmp_path: Path, capsys) -> None:
+    vin = "1P7AAAAA1XA111111"
+    built_at = datetime(2027, 1, 15, tzinfo=timezone.utc)
+    h = answerkey.ultravin_hashes([vin], now=built_at)[0]
+    with_clock = _real_key(tmp_path / "with_clock.jsonl", [(vin, h)], oracle_now=built_at.isoformat())
+    answerkey.verify(key=str(with_clock), strict_artifact=True, workers=1)
+    assert "every answer matches" in capsys.readouterr().out
+
+    without_clock = _real_key(tmp_path / "without_clock.jsonl", [(vin, h)])
+    with pytest.raises(typer.Exit) as exc:
+        answerkey.verify(key=str(without_clock), strict_artifact=True, workers=1)
+    assert exc.value.exit_code == 1
+
+
+def test_verify_falls_back_to_manifest_month_when_oracle_now_absent(tmp_path: Path, capsys) -> None:
+    vin = "1P7AAAAA1XA111111"
+    built_at = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    h = answerkey.ultravin_hashes([vin], now=built_at)[0]
+    key = _real_key(tmp_path / "legacy.jsonl", [(vin, h)])
+    answerkey.verify(key=str(key), strict_artifact=True, workers=1)
+    assert "every answer matches" in capsys.readouterr().out

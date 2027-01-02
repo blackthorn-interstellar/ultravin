@@ -279,9 +279,13 @@ deleted immediately). Run it after changing the settings above or rotating a key
   build-data sha mismatch instead.
 - **nothing detected for 2+ months** — `detect` warns (`stale=true`); NHTSA
   prunes files after ~8 months, so investigate before the window closes.
-- **January runs** — the corpus records `oracle_current_year`; a fresh freeze
-  always matches the current year, so the year-skip guard in
-  `tests/test_parity_corpus.py` only bites stale corpora, not refreshed ones.
+- **January runs** — `freeze.py` and `answerkey.py build` record the oracle's
+  UTC timestamp (`oracle_now`) in their snapshots, and offline verification
+  (`tests/test_parity_corpus.py`, `scripts/parity/answerkey.py verify`) decodes
+  with `now=oracle_now` (falling back to the end of `oracle_current_year` or
+  the manifest month for older snapshots). New Year's rollovers do not break CI
+  on pinned snapshots; the regular monthly refresh advances snapshots into the
+  new year when NHTSA publishes it.
 
 Manual override: `gh workflow run data-refresh.yaml -f month=2026_08` (also the
 way to re-run after closing a failed PR — the daily cron won't stack a second

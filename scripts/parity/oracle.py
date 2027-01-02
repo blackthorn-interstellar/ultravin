@@ -9,6 +9,7 @@ docker-compose.yml (localhost:55432, db=vpic, user/pass=postgres).
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 DSN = os.environ.get(
@@ -59,6 +60,17 @@ def decode(conn: Any, vin: str) -> list[dict[str, Any]]:
             conn.commit()
             conn.uv_pending = 0
     return rows
+
+
+def now(conn: Any) -> datetime:
+    """Current UTC timestamp on the oracle (whole seconds, matching ultravin's clock)."""
+    with conn.cursor() as cur:
+        cur.execute("select now() at time zone 'UTC' as ts")
+        row = cur.fetchone()
+        assert row is not None
+        ts = row["ts"]
+        utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        return utc.replace(microsecond=0)
 
 
 def current_year(conn: Any) -> int:

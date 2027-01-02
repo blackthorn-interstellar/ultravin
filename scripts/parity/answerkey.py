@@ -42,6 +42,7 @@ the oracle's hash and fails, correctly. See `classify`.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import multiprocessing as mp
@@ -106,11 +107,27 @@ def _check_chunk_at(args: tuple[list[tuple[str, str]], datetime | None]) -> list
 
 
 _conn: Any = None
+_now: datetime | None = None
 
 
-def _init() -> None:
-    global _conn
+def _init(now: datetime | None = None) -> None:
+    global _conn, _now
     _conn = oracle.connect()
+    _now = now
+
+
+def frozen_now(header: dict[str, Any], manifest: dict[str, Any]) -> datetime:
+    """UTC timestamp to verify a frozen key at.
+
+    Prefers the exact ``oracle_now`` recorded in the key header; falls back to
+    the end of ``manifest["month"]`` for older keys built before ``oracle_now``.
+    """
+    if raw := header.get("oracle_now"):
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    year, month_num = (int(p) for p in manifest["month"].split("_"))
+    last_day = calendar.monthrange(year, month_num)[1]
+    return datetime(year, month_num, last_day, 23, 59, 59, tzinfo=timezone.utc)
 
 
 class Divergence(NamedTuple):
@@ -135,7 +152,7 @@ def _ask(vin: str) -> tuple[str, str, Divergence | None]:
         rows = [normalize.from_oracle(r) for r in oracle.decode(_conn, vin)]
     except Exception as e:  # noqa: BLE001 — a VIN the oracle dies on must not stop the build
         return vin, f"{UNANSWERED}{type(e).__name__}", None
-    mine = normalize.ultravin_rows(ultravin.decode(vin, full=True))
+    mine = normalize.ultravin_rows(ultravin.decode(vin, full=True, now=_now))
     theirs, ours = hash_rows(rows), hash_rows(mine)
     if theirs == ours:
         return vin, theirs, None
@@ -316,9 +333,12 @@ def build(
     # divergence found on the last VIN can still change an entry written near the
     # first — a shard is ~110k entries, and even the whole 1.8M corpus is a few
     # hundred MB of short strings.
+    with oracle.connect() as conn:
+        oracle_now = oracle.now(conn)
+
     entries: list[tuple[str, str]] = []
     diverging: dict[str, Divergence] = {}
-    with mp.Pool(workers, initializer=_init) as pool:
+    with mp.Pool(workers, initializer=_init, initargs=(oracle_now,)) as pool:
         for done, (vin, digest, divergence) in enumerate(pool.imap(_ask, vins, chunksize=16), start=1):
             entries.append((vin, digest))
             if divergence is not None:
@@ -346,6 +366,7 @@ def build(
                         "documented stale-WMIYearValidChars class (docs/KNOWN_DEVIATIONS.md)."
                     ),
                     **identity,
+                    "oracle_now": oracle_now.isoformat(),
                     "shard": shard,
                     "shards": shards,
                     "sample_mod": sample_mod,
@@ -428,6 +449,7 @@ def verify(
         raise typer.Exit(2)
     manifest = json.loads(MANIFEST.read_text())
 
+    files_data: list[tuple[datetime, list[tuple[str, str]]]] = []
     entries: list[tuple[str, str]] = []
     for f in files:
         header, part = read_key(f)
@@ -443,6 +465,7 @@ def verify(
                 err=True,
             )
             raise typer.Exit(2)
+        files_data.append((frozen_now(header, manifest), part))
         entries.extend(part)
     if not entries:
         typer.echo(f"key {path} contains 0 entries", err=True)
@@ -465,14 +488,14 @@ def verify(
     # and pinning it is the only regression cover those VINs have. Skipping a `~`
     # because the VIN is also registered would make the pin inert.
     pinned = {v for v, h in entries if h.startswith(DEVIATION)}
-    comparable = [
-        (v, h.removeprefix(DEVIATION))
-        for v, h in entries
-        if not h.startswith(UNANSWERED) and (v in pinned or v not in KNOWN_DEVIATIONS)
-    ]
-    year, month_num = (int(p) for p in manifest["month"].split("_"))
-    frozen_now = datetime(year, month_num, 15, tzinfo=timezone.utc)
-    chunks = [(comparable[i : i + 20_000], frozen_now) for i in range(0, len(comparable), 20_000)]
+    chunks: list[tuple[list[tuple[str, str]], datetime]] = []
+    for file_now, part in files_data:
+        comparable = [
+            (v, h.removeprefix(DEVIATION))
+            for v, h in part
+            if not h.startswith(UNANSWERED) and (v in pinned or v not in KNOWN_DEVIATIONS)
+        ]
+        chunks.extend((comparable[i : i + 20_000], file_now) for i in range(0, len(comparable), 20_000))
 
     mismatches: list[str] = []
     if workers > 1 and len(chunks) > 1:

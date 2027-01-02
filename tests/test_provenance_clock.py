@@ -126,3 +126,31 @@ def test_parquet_directory_reuses_clock_across_files_and_chunks(tmp_path: Path) 
         assert batch["decoded_model_year"].to_pylist() == [expected["model_year"]]
         assert batch["Make"].to_pylist() == [expected["attributes"].get("Make") or None]
         assert batch.schema.metadata[b"ultravin.now_micros"] == b"0"
+
+
+def test_year_rollover_shifts_model_year_cap_and_wmi_availability() -> None:
+    note = "The Model Year decoded for this VIN may be incorrect"
+
+    for vin, before, after in [
+        (
+            "1P7AAAAA1XA111111",
+            datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, tzinfo=timezone.utc),
+        ),
+        (
+            "1P7AAAAA1YA111111",
+            datetime(2027, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+            datetime(2028, 1, 1, tzinfo=timezone.utc),
+        ),
+    ]:
+        early = uv.decode(vin, full=True, now=before)
+        late = uv.decode(vin, full=True, now=after)
+        early_156 = next((e["value"] for e in early["elements"] if e["element_id"] == 156), "")
+        late_156 = next((e["value"] for e in late["elements"] if e["element_id"] == 156), "")
+        assert note not in early_156
+        assert note in late_156
+
+    unpub = uv.decode("2B9AAAAAXWT305111", now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    pub = uv.decode("2B9AAAAAXWT305111", now=datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc))
+    assert 7 in unpub["error_codes"]
+    assert 7 not in pub["error_codes"]
