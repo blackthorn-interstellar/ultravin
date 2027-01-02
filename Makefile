@@ -73,9 +73,85 @@ check: afu lint typecheck rust test ## Run all checks (format, lint, typecheck, 
 
 checku: check
 
-.PHONY: todo
+.PHONY: todo todo-smoke-pin todo-smoke-decode
+todo-smoke-pin:
+	@cmp -s vpic/manifest.json crates/ultravin/data/manifest.json
+	@jq -e --slurpfile k tests/answerkey.json '.month==$$k[0].month and .dump_sha256==$$k[0].dump_sha256 and .artifact_blake3==$$k[0].artifact_blake3' vpic/manifest.json >/dev/null
+	@test "$$(wc -c < crates/ultravin/data/vpic.rkyv | tr -d ' ')" = "$$(jq -r .artifact_bytes vpic/manifest.json)"
+
+todo-smoke-decode:
+	@uv run --frozen --no-sync -- ultravin decode 1HGCM82633A004352 | jq -e '.model_year==2003 and .attributes.Make=="HONDA" and (.attributes|length)>=20' >/dev/null
+	@uv run --frozen --no-sync -- python -c 'import json, ultravin as u; v="1HGCM82633A004352"; assert json.loads(u.decode_json(v))==u.decode(v) and u.decode_batch([v]*2)==[u.decode(v)]*2'
+
+define TODO_CMD
+set -u
+tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; fails=0
+strip_ansi() { LC_ALL=C awk '{gsub(/\033\[[0-9;?]*[ -\/]*[@-~]/,""); gsub(/\^\[\[[0-9;?]*[ -\/]*[@-~]/,""); gsub(/\357\273\277/,""); print}'; }
+c() {
+	local n="$$1"; shift
+	if "$$@" >"$$tmp/out" 2>&1; then printf '[OK]   %s\n' "$$n"
+	else fails=$$((fails+1)); printf '[FAIL] %s\n' "$$n"; strip_ansi <"$$tmp/out" | tail -n 25 | sed 's/^/  /'; fi
+}
+c_opt() {
+	local b="$$1" n="$$2"; shift 2
+	command -v "$$b" >/dev/null 2>&1 && c "$$n" "$$@" || printf '[SKIP] %s (%s not installed)\n' "$$n" "$$b"
+}
+gh_wf() {
+	local r="$$1" b="$$2" w="$$3" j id st
+	j=$$(gh run list --repo "$$r" --workflow "$$w" --branch "$$b" --limit 5 --json databaseId,status,conclusion,event,createdAt 2>"$$tmp/err") || { fails=$$((fails+1)); printf '[FAIL] gh-ci:%s\n' "$$w"; head -n 5 "$$tmp/err" | sed 's/^/  /'; return; }
+	read -r id st < <(jq -r '[.[]|select(.status=="completed")][0] // empty | "\(.databaseId) \(.conclusion)"' <<<"$$j")
+	[ -n "$${id:-}" ] || { printf '[SKIP] gh-ci:%s (no completed run)\n' "$$w"; return; }
+	case "$$st" in success|neutral|skipped) printf '[OK]   gh-ci:%s (#%s)\n' "$$w" "$$id"; return;; esac
+	fails=$$((fails+1)); printf '[FAIL] gh-ci:%s (%s #%s)\n' "$$w" "$$st" "$$id"
+	gh run view "$$id" --repo "$$r" --log-failed 2>&1 | strip_ansi | LC_ALL=C awk -F'\t' '
+		{ if (NF>=3) { if ($$1!=j) { j=$$1; g=0; h=""; e=0 }; b=$$3 } else b=$$0
+		  sub(/^[0-9-]+T[0-9:.]+Z ?/,"",b); if (b ~ /^[[:space:]]*$$/) next
+		  if (b ~ /^##\[group\]/) { g=1; if (b ~ /^##\[group\]Run /) { h=substr(b,10); e=0 }; next }
+		  if (b ~ /^##\[endgroup\]/) { g=0; next }
+		  if (g || b ~ /^##\[(command|debug)\]/) next
+		  if (b ~ /^(Prepare (workflow|all)|Getting action|Download action|Complete job|Secret source:|Cache mode:|Worker ID:|Requested labels:|Job (defined|is about)|Waiting for|Current runner|rehash: warning:|Multiple search paths|The least common ancestor|No files were found|No artifacts will be|Evaluate and set|Cleaning up orphan|Post job cleanup)/) next
+		  if (b ~ /^##\[error\]/) { if (!e && h!="") print h; print "ERROR: " substr(b,10); h=""; e=1; next }
+		  print b; e=1 }' | tail -n 25 | sed 's/^/  /'
+}
+gh_alert() {
+	local r="$$1" k="$$2" o n
+	if o=$$(gh api --paginate --slurp "repos/$$r/$$k/alerts?state=open&per_page=100" 2>&1); then
+		n=$$(jq '[.[] | if type=="array" then .[] else . end] | length' <<<"$$o")
+		[ "$$n" -eq 0 ] && { printf '[OK]   gh-alerts:%s (0 open)\n' "$$k"; return; }
+		fails=$$((fails+1)); printf '[FAIL] gh-alerts:%s (%s open)\n' "$$k" "$$n"
+		jq -r '[.[] | if type=="array" then .[] else . end][:10][] | "#\(.number) [\(.security_advisory.severity // .rule.security_severity_level // .rule.severity // "high")] \(.dependency.package.name // .rule.id // .secret_type_display_name // "alert")"' <<<"$$o" | sed 's/^/  /'
+	elif grep -qiE '40[34]' <<<"$$o" && grep -qiE 'disabled|not enabled|no analysis|must be enabled|advanced security' <<<"$$o"; then
+		printf '[SKIP] gh-alerts:%s (disabled)\n' "$$k"
+	else
+		fails=$$((fails+1)); printf '[FAIL] gh-alerts:%s\n' "$$k"; printf '%s\n' "$$o" | head -n 5 | sed 's/^/  /'
+	fi
+}
+if command -v gh >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && meta=$$(gh repo view --json nameWithOwner,defaultBranchRef 2>/dev/null); then
+	repo=$$(jq -r .nameWithOwner <<<"$$meta"); branch=$$(jq -r .defaultBranchRef.name <<<"$$meta")
+	for wf in answer-key.yaml ci.yaml data-refresh.yaml nightly.yaml security.yaml; do gh_wf "$$repo" "$$branch" "$$wf"; done
+	for k in dependabot code-scanning secret-scanning; do gh_alert "$$repo" "$$k"; done
+	c gh-prs    bash -c 'o=$$(gh pr list --repo "$$1" --state open --json number,title,headRefName); [ "$$o" = "[]" ] || { jq -r ".[]|\"#\(.number) \(.title) (\(.headRefName))\"" <<<"$$o"; false; }' _ "$$repo"
+	c gh-issues bash -c 'o=$$(gh issue list --repo "$$1" --state open --json number,title); [ "$$o" = "[]" ] || { jq -r ".[]|\"#\(.number) \(.title)\"" <<<"$$o"; false; }' _ "$$repo"
+else
+	printf '[SKIP] gh (missing gh/jq or not authenticated)\n'
+fi
+c fmt-python         uv run --frozen --no-sync -- ruff format --check .
+c lint               make --no-print-directory lint
+c typecheck          make --no-print-directory typecheck
+c rust               make --no-print-directory rust
+c test-python        uv run --frozen --no-sync -- pytest -n auto --tb=short -q
+c_opt cargo-audit    audit-cargo cargo audit
+c_opt cargo-deny     audit-cargo-deny cargo deny check
+c_opt uvx            audit-python bash -c 'uv export --frozen --all-extras --no-emit-project --format requirements-txt -o "$$1/req.txt" && uvx pip-audit -r "$$1/req.txt" --disable-pip --progress-spinner off' _ "$$tmp"
+c_opt osv-scanner    audit-osv osv-scanner scan source --recursive .
+c smoke-data-pin     make --no-print-directory todo-smoke-pin
+c smoke-decode       make --no-print-directory todo-smoke-decode
+exit "$$((fails > 0))"
+endef
+export TODO_CMD
+
 todo:  ## Run all read-only maintenance checks without failing fast.
-	@uv run --frozen --no-sync -- python -m scripts.todo
+	@bash -c "$$TODO_CMD"
 
 chart:  ## Regenerate assets/benchmark.svg from scripts/bench/results.json.
 	@uv run -- python -m scripts.bench.make_chart
