@@ -69,6 +69,31 @@ def test_strip_key_query_removes_client_key_only() -> None:
     assert mod.strip_key_query("/v1beta/models?KEY=evil") == "/v1beta/models"
 
 
+def test_canonical_upstream_path_reconstructs_from_allowlist() -> None:
+    mod = _load_proxy()
+    assert (
+        mod._canonical_upstream_path(
+            "POST",
+            "/v1beta/models/gemini-4-neon-medium:streamGenerateContent?key=evil&alt=sse&inject=1",
+            "gemini-4-neon-medium",
+        )
+        == "/v1beta/models/gemini-4-neon-medium:streamGenerateContent?alt=sse"
+    )
+    assert (
+        mod._canonical_upstream_path(
+            "POST",
+            "/v1beta/models/gemini-4-neon-medium:generateContent?alt=bogus&key=evil",
+            "gemini-4-neon-medium",
+        )
+        == "/v1beta/models/gemini-4-neon-medium:generateContent"
+    )
+    assert mod._canonical_upstream_path("GET", "/v1beta/models?foo=bar", "gemini-4-neon-medium") == "/v1beta/models"
+    assert (
+        mod._canonical_upstream_path("POST", "/v1beta/models/other-model:generateContent", "gemini-4-neon-medium")
+        is None
+    )
+
+
 def test_extract_usage_handles_sse_and_thoughts() -> None:
     mod = _load_proxy()
     sse = (

@@ -50,6 +50,7 @@
 //! Workers take them in blocks from one counter, so they are not dense.
 
 use std::cell::UnsafeCell;
+use std::ptr::NonNull;
 use std::sync::atomic::{
     fence, AtomicBool, AtomicPtr, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
@@ -276,11 +277,11 @@ impl<E: Send + Sync> EbrTable<E> {
     }
 
     /// Acquire an idle reader node (recycling across chunks) or append a new one.
-    fn acquire_reader(&self) -> (Arc<ReaderSlot>, *mut EpochNode<E>) {
+    fn acquire_reader(&self) -> (Arc<ReaderSlot>, NonNull<EpochNode<E>>) {
         let mut cur = self.readers.load(Acquire);
-        while !cur.is_null() {
+        while let Some(node_ptr) = NonNull::new(cur) {
             // SAFETY: nodes in `self.readers` are never freed until `EbrTable::drop(&mut self)`.
-            let node = unsafe { &*cur };
+            let node = unsafe { node_ptr.as_ref() };
             if node
                 .header
                 .in_use
@@ -288,25 +289,25 @@ impl<E: Send + Sync> EbrTable<E> {
                 .is_ok()
             {
                 debug_assert_eq!(node.header.epoch.load(Relaxed), INACTIVE);
-                return (Arc::clone(&node.header), cur);
+                return (Arc::clone(&node.header), node_ptr);
             }
             cur = node.next.load(Relaxed);
         }
         let header = Arc::new(ReaderSlot::new(true));
-        let node = Box::into_raw(Box::new(EpochNode {
+        let node = NonNull::from(Box::leak(Box::new(EpochNode {
             header: Arc::clone(&header),
             retired: UnsafeCell::new(Vec::new()),
             next: AtomicPtr::new(std::ptr::null_mut()),
-        }));
+        })));
         let mut head = self.readers.load(Relaxed);
         loop {
             // SAFETY: `node` is exclusively owned until the CAS publishes it.
             unsafe {
-                (*node).next.store(head, Relaxed);
+                node.as_ref().next.store(head, Relaxed);
             }
             match self
                 .readers
-                .compare_exchange_weak(head, node, Release, Relaxed)
+                .compare_exchange_weak(head, node.as_ptr(), Release, Relaxed)
             {
                 Ok(_) => return (header, node),
                 Err(actual) => head = actual,
@@ -390,12 +391,12 @@ impl<E: Send + Sync> EbrTable<E> {
     /// worker via `header.in_use`. `old` must be a non-null pointer produced by
     /// `Arc::into_raw` and no longer reachable in `slots`.
     #[inline]
-    unsafe fn retire(&self, node: *mut EpochNode<E>, old: *mut E) {
+    unsafe fn retire(&self, node: NonNull<EpochNode<E>>, old: *mut E) {
         // Stamp after unlinking so no reader observing the new epoch and then
         // loading `old` can be reclaimed fewer than two full epochs later.
         fence(SeqCst);
         let g_r = self.global_epoch.0.load(Relaxed);
-        let retired = unsafe { &mut *(*node).retired.get() };
+        let retired = unsafe { &mut *node.as_ref().retired.get() };
         retired.push((g_r, old));
         if retired.len() >= RETIRE_BATCH {
             self.try_reclaim(retired);
@@ -981,7 +982,7 @@ pub(crate) struct Worker<'a> {
     reader_header: Option<Arc<ReaderSlot>>,
     /// Pointer into the active [`Table`]'s `readers` list; valid only while
     /// `local_table_id == table.table_id` and `&Table` is borrowed.
-    reader_node: *mut EpochNode<Entry<'a>>,
+    reader_node: Option<NonNull<EpochNode<Entry<'a>>>>,
     /// Pointer identity of the [`IdTable`] that `last_id` and `local_ids` belong to.
     #[cfg(feature = "parquet")]
     local_table_ptr: usize,
@@ -1018,7 +1019,7 @@ impl Default for Worker<'_> {
             worker_id: 0,
             local_table_id: 0,
             reader_header: None,
-            reader_node: std::ptr::null_mut(),
+            reader_node: None,
             #[cfg(feature = "parquet")]
             local_table_ptr: 0,
             seen_shared: Vec::new(),
@@ -1048,20 +1049,23 @@ impl<'a> Worker<'a> {
             header.epoch.store(INACTIVE, Release);
             header.in_use.store(false, Release);
         }
-        self.reader_node = std::ptr::null_mut();
+        self.reader_node = None;
         self.local_table_id = 0;
     }
 
     #[inline(always)]
-    fn sync_table(&mut self, table: &Table<'a>) {
-        if self.local_table_id != table.table_id {
-            self.sync_table_slow(table);
+    fn sync_table(&mut self, table: &Table<'a>) -> NonNull<EpochNode<Entry<'a>>> {
+        if self.local_table_id == table.table_id {
+            if let Some(node) = self.reader_node {
+                return node;
+            }
         }
+        self.sync_table_slow(table)
     }
 
     #[cold]
     #[inline(never)]
-    fn sync_table_slow(&mut self, table: &Table<'a>) {
+    fn sync_table_slow(&mut self, table: &Table<'a>) -> NonNull<EpochNode<Entry<'a>>> {
         self.release_reader();
         if self.worker_id == 0 {
             self.worker_id = NEXT_WORKER_ID.fetch_add(1, Relaxed);
@@ -1069,7 +1073,7 @@ impl<'a> Worker<'a> {
         table.register_worker(self.worker_id);
         let (header, node) = table.acquire_reader();
         self.reader_header = Some(header);
-        self.reader_node = node;
+        self.reader_node = Some(node);
         self.local_table_id = table.table_id;
         #[cfg(feature = "parquet")]
         {
@@ -1086,6 +1090,7 @@ impl<'a> Worker<'a> {
         if let Some(local_ids) = self.local_ids.as_deref_mut() {
             local_ids.fill((Key([0; 3]), 0));
         }
+        node
     }
 
     #[cold]
@@ -1168,7 +1173,7 @@ impl<'a> Worker<'a> {
         if has_exc && db.vinexception_checkdigit(vin) {
             return Probe::Skip;
         }
-        self.sync_table(table);
+        let node = self.sync_table(table);
         if self.last_owned.as_deref().is_some_and(|e| e.key == key) {
             self.hits += 1;
             self.recent_hits += 1;
@@ -1194,9 +1199,9 @@ impl<'a> Worker<'a> {
         if slots[index].load(Relaxed).is_null() {
             return Probe::Miss(index, key);
         }
-        // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`,
+        // SAFETY: `sync_table` guarantees `node` belongs to `table`,
         // which stays borrowed for `'w`.
-        let reader: &'w ReaderSlot = unsafe { &(*self.reader_node).header };
+        let reader: &'w ReaderSlot = unsafe { &node.as_ref().header };
         table.pin(reader);
         let ptr = slots[index].load(Acquire);
         if !ptr.is_null() {
@@ -1258,7 +1263,7 @@ impl<'a> Worker<'a> {
         if has_exc && db.vinexception_checkdigit(vin) {
             return ProbeId::Skip;
         }
-        self.sync_table(table);
+        let node = self.sync_table(table);
         // Valid VIN byte 0 is never '\0', so default `Key([0; 3])` never matches.
         if self.last_id.0 == key {
             self.hits += 1;
@@ -1276,8 +1281,8 @@ impl<'a> Worker<'a> {
             }
         }
         let index = key.index(slots.len() - 1);
-        // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`.
-        let reader = unsafe { &(*self.reader_node).header };
+        // SAFETY: `sync_table` guarantees `node` belongs to `table`.
+        let reader = unsafe { &node.as_ref().header };
         table.pin(reader);
         let ptr = slots[index].load(Acquire);
         let hit_id = if !ptr.is_null() {
@@ -1436,10 +1441,9 @@ impl<'a> Worker<'a> {
         let Some(slots) = table.slots.as_deref() else {
             return;
         };
-        self.sync_table(table);
-        let node = self.reader_node;
+        let node = self.sync_table(table);
         // SAFETY: `sync_table` guarantees `node` belongs to `table`.
-        let reader = unsafe { &(*node).header };
+        let reader = unsafe { &node.as_ref().header };
         table.pin(reader);
         let cur = slots[index].load(Acquire);
         // SAFETY: `cur` is protected by the pinned reader epoch.
@@ -1482,10 +1486,9 @@ impl<'a> Worker<'a> {
         }
         debug_assert!(result.check_digit_valid);
         let slots = table.slots.as_deref()?;
-        self.sync_table(table);
-        let node = self.reader_node;
+        let node = self.sync_table(table);
         // SAFETY: `sync_table` guarantees `node` belongs to `table`.
-        let reader = unsafe { &(*node).header };
+        let reader = unsafe { &node.as_ref().header };
         // When concurrent workers miss the same cold key at once, only the
         // first publishes it; skipping duplicate stores avoids redundant
         // `DecodeResult` clones and retirement traffic.
@@ -1525,6 +1528,7 @@ impl<'a> Worker<'a> {
 
 /// One worker's side of [`FlatJsonTable`]: admission, the WMI depth memo, a
 /// lazy 512-slot private L1 cache, and a 1-slot `last_owned` MRU.
+#[derive(Default)]
 pub(crate) struct FlatJsonWorker {
     keys: Keys,
     recent_hits: u32,
@@ -1536,7 +1540,7 @@ pub(crate) struct FlatJsonWorker {
     worker_id: u64,
     local_table_id: u64,
     reader_header: Option<Arc<ReaderSlot>>,
-    reader_node: *mut EpochNode<FlatJsonEntry>,
+    reader_node: Option<NonNull<EpochNode<FlatJsonEntry>>>,
     seen_shared: Vec<(u64, u8)>,
     local: Vec<Option<Arc<FlatJsonEntry>>>,
     last_owned: Option<Arc<FlatJsonEntry>>,
@@ -1546,27 +1550,6 @@ pub(crate) struct FlatJsonWorker {
 // under a live `&FlatJsonTable`, and exclusively by the unique `FlatJsonWorker`
 // holding its `header.in_use` flag. `Drop` only touches `reader_header`.
 unsafe impl Send for FlatJsonWorker {}
-
-impl Default for FlatJsonWorker {
-    fn default() -> Self {
-        Self {
-            keys: Keys::default(),
-            recent_hits: 0,
-            recent_stores: 0,
-            seen: 0,
-            ids: std::ops::Range::default(),
-            hits: 0,
-            probes: 0,
-            worker_id: 0,
-            local_table_id: 0,
-            reader_header: None,
-            reader_node: std::ptr::null_mut(),
-            seen_shared: Vec::new(),
-            local: Vec::new(),
-            last_owned: None,
-        }
-    }
-}
 
 impl Drop for FlatJsonWorker {
     fn drop(&mut self) {
@@ -1585,20 +1568,23 @@ impl FlatJsonWorker {
             header.epoch.store(INACTIVE, Release);
             header.in_use.store(false, Release);
         }
-        self.reader_node = std::ptr::null_mut();
+        self.reader_node = None;
         self.local_table_id = 0;
     }
 
     #[inline(always)]
-    fn sync_table(&mut self, table: &FlatJsonTable) {
-        if self.local_table_id != table.table_id {
-            self.sync_table_slow(table);
+    fn sync_table(&mut self, table: &FlatJsonTable) -> NonNull<EpochNode<FlatJsonEntry>> {
+        if self.local_table_id == table.table_id {
+            if let Some(node) = self.reader_node {
+                return node;
+            }
         }
+        self.sync_table_slow(table)
     }
 
     #[cold]
     #[inline(never)]
-    fn sync_table_slow(&mut self, table: &FlatJsonTable) {
+    fn sync_table_slow(&mut self, table: &FlatJsonTable) -> NonNull<EpochNode<FlatJsonEntry>> {
         self.release_reader();
         if self.worker_id == 0 {
             self.worker_id = NEXT_WORKER_ID.fetch_add(1, Relaxed);
@@ -1606,7 +1592,7 @@ impl FlatJsonWorker {
         table.register_worker(self.worker_id);
         let (header, node) = table.acquire_reader();
         self.reader_header = Some(header);
-        self.reader_node = node;
+        self.reader_node = Some(node);
         self.local_table_id = table.table_id;
         if !self.seen_shared.is_empty() {
             self.seen_shared.fill((u64::MAX, 0));
@@ -1615,6 +1601,7 @@ impl FlatJsonWorker {
             self.local.iter_mut().for_each(|slot| *slot = None);
         }
         self.last_owned = None;
+        node
     }
 
     fn new_id(&mut self) -> u64 {
@@ -1675,7 +1662,7 @@ impl FlatJsonWorker {
         if has_exc && db.vinexception_checkdigit(vin) {
             return FlatProbe::Skip;
         }
-        self.sync_table(table);
+        let node = self.sync_table(table);
         if self.last_owned.as_deref().is_some_and(|e| e.key == key) {
             self.hits += 1;
             self.recent_hits += 1;
@@ -1701,9 +1688,9 @@ impl FlatJsonWorker {
         if slots[index].load(Relaxed).is_null() {
             return FlatProbe::Miss(index, key);
         }
-        // SAFETY: `sync_table` guarantees `self.reader_node` belongs to `table`,
+        // SAFETY: `sync_table` guarantees `node` belongs to `table`,
         // which stays borrowed for `'w`.
-        let reader: &'w ReaderSlot = unsafe { &(*self.reader_node).header };
+        let reader: &'w ReaderSlot = unsafe { &node.as_ref().header };
         table.pin(reader);
         let ptr = slots[index].load(Acquire);
         if !ptr.is_null() {
@@ -1759,10 +1746,9 @@ impl FlatJsonWorker {
         let Some(slots) = table.slots.as_deref() else {
             return;
         };
-        self.sync_table(table);
-        let node = self.reader_node;
+        let node = self.sync_table(table);
         // SAFETY: `sync_table` guarantees `node` belongs to `table`.
-        let reader = unsafe { &(*node).header };
+        let reader = unsafe { &node.as_ref().header };
         table.pin(reader);
         let cur = slots[index].load(Acquire);
         // SAFETY: `cur` is protected by the pinned reader epoch.
@@ -2023,9 +2009,10 @@ mod tests {
         );
         drop(stored);
         // Drain deferred EBR retirement so the evicted entry releases its ref.
-        // SAFETY: single-threaded test; `worker.reader_node` belongs to `table`.
+        let node = worker.reader_node.expect("synced reader node");
+        // SAFETY: single-threaded test; `node` belongs to `table`.
         unsafe {
-            table.try_reclaim(&mut *(*worker.reader_node).retired.get());
+            table.try_reclaim(&mut *node.as_ref().retired.get());
         }
         let buffer = row.elements.into_buffer().expect("the last holder");
         assert_eq!((buffer.as_ptr(), buffer.len()), (list, 0));
@@ -2291,12 +2278,23 @@ mod tests {
             let id = w0 ^ w1 ^ w2;
             (key, key.index(3), id)
         };
+        // Seed the 4 slots so readers always observe hits even under skewed scheduling.
+        let mut seeder = Worker::default();
+        for slot in 0..16u64 {
+            let (key, idx, id) = make_pair(slot, 0);
+            seeder.store_id_eligible(&table, idx, key, id);
+        }
+        drop(seeder);
+        let start = std::sync::Barrier::new(writers + readers);
         std::thread::scope(|scope| {
             let mut writer_handles = Vec::with_capacity(writers);
             for tid in 0..writers as u64 {
                 let table = &table;
+                let start = &start;
                 writer_handles.push(scope.spawn(move || {
                     let mut worker = Worker::default();
+                    worker.sync_table(table);
+                    start.wait();
                     for i in 0..iters {
                         let slot = (i + tid) % 16;
                         let (key, idx, id) = make_pair(slot, i % 8);
@@ -2307,16 +2305,18 @@ mod tests {
             let mut reader_handles = Vec::with_capacity(readers);
             for rid in 0..readers as u64 {
                 let table = &table;
+                let start = &start;
                 reader_handles.push(scope.spawn(move || {
                     let mut worker = Worker::default();
-                    worker.sync_table(table);
+                    let node = worker.sync_table(table);
                     let slots = table.slots.as_deref().expect("enabled");
                     let mut checks = 0u64;
+                    start.wait();
                     for i in 0..iters {
                         let slot = (i + rid) % 16;
                         let (key, idx, expected) = make_pair(slot, i % 8);
-                        // SAFETY: `sync_table` guarantees `worker.reader_node` belongs to `table`.
-                        let reader = unsafe { &(*worker.reader_node).header };
+                        // SAFETY: `sync_table` guarantees `node` belongs to `table`.
+                        let reader = unsafe { &node.as_ref().header };
                         table.pin(reader);
                         let ptr = slots[idx].load(Acquire);
                         if !ptr.is_null() {
@@ -2374,7 +2374,15 @@ mod tests {
                         e <= epoch_before + 1,
                         "epoch advanced past pinned reader: before={epoch_before}, after={e}"
                     );
-                    let retired_len = unsafe { (*(*overwriter.reader_node).retired.get()).len() };
+                    let retired_len = unsafe {
+                        (*overwriter
+                            .reader_node
+                            .expect("synced")
+                            .as_ref()
+                            .retired
+                            .get())
+                        .len()
+                    };
                     assert!(
                         retired_len > 0,
                         "expected entries retired during pinned reader to remain queued"
@@ -2476,8 +2484,9 @@ mod tests {
                         let payload = vec![b'a' + (s as u8); 32 + s * 4];
                         w.store(tiny, k.index(3), k, &payload, (s % 3) as u8);
                         if let Some(slots) = tiny.slots.as_deref() {
+                            let node = w.reader_node.expect("synced in store");
                             // SAFETY: `sync_table` ran in `store`.
-                            let reader = unsafe { &(*w.reader_node).header };
+                            let reader = unsafe { &node.as_ref().header };
                             tiny.pin(reader);
                             let ptr = slots[k.index(3)].load(Acquire);
                             if !ptr.is_null() {

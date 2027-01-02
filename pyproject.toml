@@ -21,10 +21,12 @@ dev = [
     # It is absent on those rows, so nothing the tests import may need psycopg at
     # import time — only at connect time. test_import guards that.
     "psycopg[binary]>=3.3.4; python_version < '3.15'",
+    # pyarrow dropped Python 3.10 after 25.0.1, which carries GHSA-9v8h-qqgm-4m35
+    # (fixed in 26.0.1 for >=3.11). ultravin itself stays requires-python >=3.10.
     # No cp315 wheels yet; the 3.15 CI row builds it from sdist against an
     # apt-installed Arrow C++ (see ci.yaml). Locally, prerelease Pythons need
     # the same — or just test on a released Python.
-    "pyarrow>=25.0.0",
+    "pyarrow>=26.0.1; python_version >= '3.11'",
     "pytest",
     "pytest-randomly",
     "pytest-sugar",

@@ -17,6 +17,7 @@ from scripts.bump_deps import (  # noqa: E402
     moves,
     only_metadata_changed,
     plan,
+    uv_exemptions,
     versions,
 )
 
@@ -277,6 +278,71 @@ def test_only_metadata_changed_ignores_an_untouched_lockfile():
 def test_only_metadata_changed_spots_a_dropped_package():
     dropped = UV_LOCK_HEAD.replace('name = "ruff"\nversion = "0.16.1"\n', "")
     assert not only_metadata_changed(UV_LOCK_HEAD, dropped)
+
+
+def test_uv_exemptions_reads_per_package_cooldown_overrides():
+    assert uv_exemptions(UV_LOCK_HEAD) == {}
+    with_override = UV_LOCK_STANZA_ONLY + '[options.exclude-newer-package]\npyarrow = "2026-12-31T00:00:00Z"\n'
+    assert uv_exemptions(with_override) == {"pyarrow": "2026-12-31T00:00:00Z"}
+
+
+def test_cmd_cooldown_relocks_to_drop_unearned_uv_exemptions(monkeypatch, tmp_path):
+    monkeypatch.setattr(bump_deps, "ROOT", tmp_path)
+    (tmp_path / "Cargo.lock").write_text("")
+    lock = (
+        UV_LOCK_HEAD
+        + '[options.exclude-newer-package]\npyarrow = "2026-12-31T00:00:00Z"\njinja2 = "2026-12-31T00:00:00Z"\n'
+    )
+    (tmp_path / "uv.lock").write_text(lock)
+    monkeypatch.setattr(
+        bump_deps,
+        "lock_moves",
+        lambda path: ([("jinja2", "3.1.2", "3.1.3")], []) if path == "uv.lock" else ([], []),
+    )
+    monkeypatch.setattr(bump_deps, "cleared", lambda eco, clean: {"jinja2": ["GHSA-1"]} if eco == "PyPI" else {})
+    monkeypatch.setattr(bump_deps, "yanked", lambda clean: {})
+    ran: list[list[str]] = []
+
+    def fake_sh(cmd, *, capture=False):
+        ran.append(cmd)
+
+        class _Res:
+            stdout = UV_LOCK_HEAD
+
+        return _Res()
+
+    monkeypatch.setattr(bump_deps, "sh", fake_sh)
+    report = tmp_path / "report.md"
+    assert bump_deps.cmd_cooldown(bump_deps.argparse.Namespace(days=7, report=str(report))) == 0
+    assert ["uv", "lock", "--upgrade", "--exclude-newer-package=jinja2=2026-12-31T00:00:00Z"] in ran
+
+
+def test_cmd_cooldown_keeps_uv_lock_when_only_earned_exemptions_exist(monkeypatch, tmp_path):
+    monkeypatch.setattr(bump_deps, "ROOT", tmp_path)
+    (tmp_path / "Cargo.lock").write_text("")
+    lock = UV_LOCK_HEAD + '[options.exclude-newer-package]\njinja2 = "2026-12-31T00:00:00Z"\n'
+    (tmp_path / "uv.lock").write_text(lock)
+    monkeypatch.setattr(
+        bump_deps,
+        "lock_moves",
+        lambda path: ([("jinja2", "3.1.2", "3.1.3")], []) if path == "uv.lock" else ([], []),
+    )
+    monkeypatch.setattr(bump_deps, "cleared", lambda eco, clean: {"jinja2": ["GHSA-1"]} if eco == "PyPI" else {})
+    monkeypatch.setattr(bump_deps, "yanked", lambda clean: {})
+    ran: list[list[str]] = []
+
+    def fake_sh(cmd, *, capture=False):
+        ran.append(cmd)
+
+        class _Res:
+            stdout = UV_LOCK_HEAD
+
+        return _Res()
+
+    monkeypatch.setattr(bump_deps, "sh", fake_sh)
+    report = tmp_path / "report.md"
+    assert bump_deps.cmd_cooldown(bump_deps.argparse.Namespace(days=7, report=str(report))) == 0
+    assert all(cmd[:2] != ["uv", "lock"] for cmd in ran)
 
 
 def test_markdown_moves_renders_table_and_empty_case():

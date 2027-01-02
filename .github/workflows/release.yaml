@@ -294,7 +294,9 @@ jobs:
         with:
           target: ${{ matrix.target }}
           args: --release --locked --out dist
-          sccache: ${{ !startsWith(github.ref, 'refs/tags/') && !matrix.pgo }}
+          # No Rust cache in the release lane: even on workflow_dispatch, avoid
+          # cache poisoning warnings on the publishing workflow.
+          sccache: false
           manylinux: ${{ matrix.manylinux || 'auto' }}
           # Linux wheels build in a container with its own CA store. The Ubuntu-
           # based rust-cross images still trust the leaked eMudhra keys

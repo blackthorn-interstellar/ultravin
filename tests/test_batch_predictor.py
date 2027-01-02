@@ -3,7 +3,6 @@
 from datetime import datetime, timezone
 from typing import Any
 
-import pyarrow as pa
 import pytest
 import ultravin as uv
 
@@ -96,6 +95,7 @@ def test_empty_and_partial_batches_do_not_finish_calibration_early() -> None:
 
 @pytest.mark.parametrize("fixed", [False, True])
 def test_stream_prediction_is_used_and_fixed_size_bypasses_it(fixed: bool) -> None:
+    pa = pytest.importorskip("pyarrow")
     source = pa.table({"vin": [VIN] * 2000})
     stream = uv.decode_stream(source, batch_size=300 if fixed else "auto", now=NOW)
     assert stream.batch_prediction is None

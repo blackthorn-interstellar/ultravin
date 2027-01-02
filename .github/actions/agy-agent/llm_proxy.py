@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 
 ALLOWED_ACTIONS = frozenset({"generateContent", "streamGenerateContent", "countTokens"})
+_ALLOWED_ALT = {"sse": "sse", "json": "json"}
 _POST_RE = re.compile(r"^/(?:v1|v1beta)/models/([^/:]+):([A-Za-z]+)$")
 _USAGE_RE = re.compile(rb'"usageMetadata"\s*:\s*')
 _STRIP_REQUEST_HEADERS = frozenset(
@@ -107,6 +108,43 @@ def strip_key_query(raw_path: str) -> str:
     kept = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k.lower() != "key"]
     query = urllib.parse.urlencode(kept)
     return urllib.parse.urlunsplit(("", "", parts.path, query, ""))
+
+
+def _canonical_upstream_path(method: str, raw_path: str, allowed_model: str) -> str | None:
+    """Map a validated client request target to a server-constructed path/query.
+
+    Returns `None` if disallowed; otherwise returns a string built exclusively
+    from static literals and `allowed_model` so no raw client bytes reach the
+    upstream HTTP request target.
+    """
+    if _has_traversal(raw_path):
+        return None
+    parts = urllib.parse.urlsplit(raw_path)
+    if method == "GET":
+        allowed_map = {
+            "/v1/models": "/v1/models",
+            "/v1beta/models": "/v1beta/models",
+            f"/v1/models/{allowed_model}": f"/v1/models/{allowed_model}",
+            f"/v1beta/models/{allowed_model}": f"/v1beta/models/{allowed_model}",
+        }
+    elif method == "POST":
+        allowed_map = {
+            f"/{ver}/models/{allowed_model}:{act}": f"/{ver}/models/{allowed_model}:{act}"
+            for ver in ("v1", "v1beta")
+            for act in ALLOWED_ACTIONS
+        }
+    else:
+        return None
+    clean_path = allowed_map.get(parts.path)
+    if clean_path is None:
+        return None
+    alt_val: str | None = None
+    for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+        if k.lower() == "key":
+            continue
+        if k == "alt":
+            alt_val = _ALLOWED_ALT.get(v)
+    return f"{clean_path}?alt={alt_val}" if alt_val is not None else clean_path
 
 
 def extract_usage(payload: bytes) -> tuple[int, int]:
@@ -275,7 +313,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
             return
 
         allowed, reason = validate_path(method, self.path, cfg.allowed_model)
-        if not allowed:
+        clean_target = _canonical_upstream_path(method, self.path, cfg.allowed_model) if allowed else None
+        if not allowed or clean_target is None:
             _send_json_error(self, 403, f"disallowed model or path: {reason}")
             return
 
@@ -298,7 +337,7 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if method == "POST":
             fwd_headers["Content-Length"] = str(len(body))
 
-        upstream_path = _prefix_path(cfg.upstream_base_url, strip_key_query(self.path))
+        upstream_path = _prefix_path(cfg.upstream_base_url, clean_target)
         conn: http.client.HTTPConnection | None = None
         headers_sent = False
         try:

@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 import ultravin as uv
 
-from tests.vin_samples import VINS
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+from tests.vin_samples import VINS  # noqa: E402
 
 NOW = datetime(2026, 9, 1, tzinfo=timezone.utc)
 PROJECTION = [26, 9, 13, 143, 114]

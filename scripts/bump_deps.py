@@ -289,6 +289,11 @@ def lock_moves(path: str) -> tuple[list[Move], list[tuple[str, set[str]]]]:
     return moves(versions(old_text), versions(new_text))
 
 
+def uv_exemptions(lock_text: str) -> dict[str, str]:
+    """Per-package cooldown exemptions stamped into uv.lock's `[options]` table."""
+    return dict(tomllib.loads(lock_text).get("options", {}).get("exclude-newer-package", {}))
+
+
 def only_metadata_changed(old_text: str, new_text: str) -> bool:
     """True when a lockfile's text moved but not one package pin did.
 
@@ -372,6 +377,17 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
             + f" stayed inside the {args.days}-day cooldown after reverts. Tomorrow's run retries."
         ]
     reapply_fixes(fix_moves)
+
+    # Strip any `--exclude-newer-package` exemption that `uv-fixes` passed for
+    # a package that did not actually clear an advisory: leaving it in uv.lock
+    # would commit an unjustified cooldown loosening on master.
+    py_clean, _ = lock_moves("uv.lock")
+    py_fixes = cleared("PyPI", py_clean)
+    exemptions = uv_exemptions((ROOT / "uv.lock").read_text())
+    if set(exemptions) - set(py_fixes):
+        kept = [f"--exclude-newer-package={n}={exemptions[n]}" for n in sorted(py_fixes) if n in exemptions]
+        sh(["uv", "lock", "--upgrade", *kept])
+        log("dropped unearned uv.lock exclude-newer-package exemption(s)")
 
     # An empty night has to *look* empty: the caller decides whether to open a PR
     # by asking git whether the lockfiles moved, so a leftover `[options]` stanza

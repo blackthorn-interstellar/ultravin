@@ -4,8 +4,6 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 import ultravin as uv
 
@@ -60,6 +58,7 @@ def test_decode_clock_handles_custom_naive_tzinfo_and_max_datetime() -> None:
             return None
 
     assert uv.decode(VIN, now=NOW.replace(tzinfo=NaiveTz())) == uv.decode(VIN, now=NOW)
+    pa = pytest.importorskip("pyarrow")
     # Must not round 9999-12-31 23:59:59.999999 UTC up to 10000-01-01 via f64.
     table = pa.table(
         uv.decode_stream(
@@ -73,7 +72,11 @@ def test_decode_clock_handles_custom_naive_tzinfo_and_max_datetime() -> None:
 
 @pytest.mark.parametrize("method", ["decode", "decode_json", "decode_batch", "decode_batch_json", "decode_stream"])
 def test_decode_clock_rejects_non_datetimes(method: str) -> None:
-    source = pa.table({"vin": [VIN]}) if method == "decode_stream" else [VIN] if "batch" in method else VIN
+    if method == "decode_stream":
+        pa = pytest.importorskip("pyarrow")
+        source = pa.table({"vin": [VIN]})
+    else:
+        source = [VIN] if "batch" in method else VIN
     with pytest.raises(TypeError, match="datetime"):
         getattr(uv, method)(source, now="2026-01-01")
 
@@ -88,6 +91,8 @@ def test_empty_batches_preserve_output_contract(full: bool) -> None:
 
 
 def test_arrow_stream_uses_frozen_clock_for_lazily_produced_batches(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
     source = pa.table({"vin": [VIN]})
 
     def batches():
@@ -114,6 +119,8 @@ def test_arrow_stream_uses_frozen_clock_for_lazily_produced_batches(tmp_path: Pa
 
 
 def test_parquet_directory_reuses_clock_across_files_and_chunks(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
     parts = tmp_path / "parts"
     parts.mkdir()
     for name in ["a", "b"]:

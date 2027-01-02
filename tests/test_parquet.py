@@ -23,15 +23,19 @@ import threading
 from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 import ultravin as uv
 
-from tests.cli import cli as run_cli
-from tests.vin_samples import VINS
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+from tests.cli import cli as run_cli  # noqa: E402
+from tests.vin_samples import VINS  # noqa: E402
 
 # Projected elements, pinned by `element_id` — the key NHTSA does not rename
 # between releases — with the vPIC `data_type` each one exercises.

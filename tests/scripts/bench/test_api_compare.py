@@ -3,7 +3,6 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow.parquet as pq
 import pytest
 
 from scripts.bench import _api_compare_worker as worker, api_compare
@@ -20,6 +19,7 @@ def test_parse_corpus_splits_label_and_path():
 
 
 def test_prepare_inputs_takes_the_first_rows_as_text_and_parquet(tmp_path):
+    pq = pytest.importorskip("pyarrow.parquet")
     source = tmp_path / "corpus.txt"
     source.write_text("\n".join(["", *VINS, ""]) + "\n")
     text, table, rows = api_compare.prepare_inputs(source, tmp_path, 2, parquet=True)
@@ -142,8 +142,11 @@ def test_worker_measure_warms_up_and_stops_at_budget():
 
 @pytest.mark.parametrize("cell", ["py-dicts-flat", "py-dicts-full", "py-json-flat", "py-stream-arrow"])
 def test_worker_passes_decode_every_row(cell, tmp_path):
-    text, table, _ = api_compare.prepare_inputs(_corpus(tmp_path), tmp_path, 0, parquet=True)
-    source = table if cell == "py-stream-arrow" else text
+    use_parquet = cell == "py-stream-arrow"
+    if use_parquet:
+        pytest.importorskip("pyarrow")
+    text, table, _ = api_compare.prepare_inputs(_corpus(tmp_path), tmp_path, 0, parquet=use_parquet)
+    source = table if use_parquet else text
     chunks = list(worker._chunks_for(cell, source, 2 if cell.startswith("py-dicts") else 0, NOW)())
     rows = sum(r for r, _ in chunks)
     checksum = sum(c for _, c in chunks)
