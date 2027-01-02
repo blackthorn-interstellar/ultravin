@@ -852,7 +852,7 @@ impl Db {
         CStream: Fn(usize, &DecodeResult<'db>, bool) -> T + Sync,
         F: FnMut(Vec<(usize, Option<u64>, T)>),
     {
-        if inputs.len() < FLAT_STREAM_MIN_ROWS {
+        if inputs.len() < STREAM_MIN_ROWS {
             let current_year = current_year_at(now_micros);
             if inputs.len() >= 1_024 {
                 use rayon::prelude::*;
@@ -6291,6 +6291,71 @@ mod tests {
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("");
         assert!(message.contains("decoder-pool thread"), "{message}");
+    }
+
+    #[test]
+    fn flat_rows_uses_result_cache_at_stream_min_rows_on_high_locality() {
+        if !db().is_loaded() {
+            return;
+        }
+        struct NoopBuilder;
+        impl RawFlatBuilder<'static> for NoopBuilder {
+            type Out = Option<bool>; // None = raw uncached path, Some(repeat) = cached path
+            fn begin(&mut self, _header: RawFlatHeader<'_>, _attr_hint: usize) {}
+            fn attr(&mut self, _name: &'static str, _value: RawFlatValue<'_>) {}
+            fn finish(self) -> Self::Out {
+                None
+            }
+        }
+        let d = db();
+        let now = 1_750_000_000_000_000; // 2025, after Honda WMI publication date
+        let inputs: Vec<&str> = vec!["1HGCM82633A004352"; STREAM_MIN_ROWS];
+        let mut cached_rows = 0usize;
+        let mut repeats = 0usize;
+        let mut raw_rows = 0usize;
+        d.decode_batch_flat_rows_slice_at(
+            &inputs,
+            None,
+            now,
+            || NoopBuilder,
+            |_idx, _res, repeat| Some(repeat),
+            |rows| {
+                for (_idx, id, outcome) in rows {
+                    match outcome {
+                        None => raw_rows += 1,
+                        Some(repeat) => {
+                            assert!(id.is_some());
+                            cached_rows += 1;
+                            repeats += usize::from(repeat);
+                        }
+                    }
+                }
+            },
+        )
+        .expect("stream");
+        assert_eq!(raw_rows, 0);
+        assert_eq!(cached_rows, STREAM_MIN_ROWS);
+        assert!(repeats > 0);
+
+        // Below STREAM_MIN_ROWS takes the uncached raw builder path.
+        let small: Vec<&str> = vec!["1HGCM82633A004352"; STREAM_MIN_ROWS - 1];
+        let mut small_raw = 0usize;
+        d.decode_batch_flat_rows_slice_at(
+            &small,
+            None,
+            now,
+            || NoopBuilder,
+            |_idx, _res, repeat| Some(repeat),
+            |rows| {
+                for (_idx, id, outcome) in rows {
+                    assert!(id.is_none());
+                    assert_eq!(outcome, None);
+                    small_raw += 1;
+                }
+            },
+        )
+        .expect("small");
+        assert_eq!(small_raw, STREAM_MIN_ROWS - 1);
     }
 
     #[test]
