@@ -73,6 +73,10 @@ check: afu lint typecheck rust test ## Run all checks (format, lint, typecheck, 
 
 checku: check
 
+.PHONY: todo
+todo:  ## Run all read-only maintenance checks without failing fast.
+	@uv run --frozen --no-sync -- python -m scripts.todo
+
 chart:  ## Regenerate assets/benchmark.svg from scripts/bench/results.json.
 	@uv run -- python -m scripts.bench.make_chart
 
