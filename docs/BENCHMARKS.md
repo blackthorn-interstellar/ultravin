@@ -8,8 +8,8 @@ and 5,164,521, 2,811,336 and 776,639 over twenty million random synthetic VINs
 (5,582,507 on twelve workers, 3.58 s). Unlike the earliest headlines, these time
 a whole job a customer can run, file in to file out; the earlier ones timed the
 Rust batch call and discarded its results.
-[By output](#by-output-december-28-2026) compares every output path the same way
-(from the December 28 session).
+[By output](#by-output-january-1-2027) compares every output path the same way
+(from the January 1, 2027 session at commit `a9c1e7b`).
 
 The previous headline was the [earlier January 1 (round 40) disk-to-disk
 benchmark](#headline-disk-to-disk-january-1-2027-round-40):
@@ -98,6 +98,58 @@ performance + four efficiency cores). The ratio is against NHTSA MSSQL
 Raw records are in
 [`scripts/bench/headline_2027_01_01_r60.json`](../scripts/bench/headline_2027_01_01_r60.json)
 (and summary figures in [`scripts/bench/results.json`](../scripts/bench/results.json)).
+
+## By output (January 1, 2027)
+
+Every public output path over the full 11,926,226 sorted New York VINs
+(`target/bench/ny/ny-corpus-sorted.txt`) at commit `a9c1e7b` (Round 60 plus the
+`decode_batch_flat_rows_slice_at` result-cache threshold fix), each cell in a
+fresh process, one untimed warm-up chunk then a single timed pass stopping
+between chunks once 60 seconds have elapsed or when the corpus runs out. Fast
+paths finish all 11,926,226 VINs well inside 60 seconds; slower paths stop after
+60 seconds. Raw records are in
+[`scripts/bench/api_compare_2027_01_01.json`](../scripts/bench/api_compare_2027_01_01.json),
+which also holds the stream with its results discarded (6,892,762, 14,744,430
+and 25,896,246 VIN/s at 1, 4 and 8 cores), `Rust decode_batch_jsonl_at`
+(5,545,191, 15,585,035 and 21,075,731 VIN/s), and `Rust decode_parquet_to_file`
+(825,880, 2,574,454 and 4,122,388 VIN/s).
+
+| output | 1 core | 4 cores | 8 cores | rows (8c) | timed s (8c) | peak RSS (8c) |
+|---|---:|---:|---:|---:|---:|---:|
+| `ultravin decode-compact` — `vins.parquet` + `vehicles.parquet` on disk | 9,663,695 | 28,788,653 | 32,217,707 | 11,926,226 | 0.37 | 0.6 GB |
+| Rust `decode_batch_json_at`, flat — one JSON string | 5,594,672 | 15,362,809 | 19,603,567 | 11,926,226 | 0.61 | 2.4 GB |
+| Rust `ArrowDecoder::decode_batch` — all columns in memory | 5,232,626 | 13,920,201 | 19,322,279 | 11,926,226 | 0.62 | 1.5 GB |
+| Python `decode_stream` — Arrow batches into pyarrow | 3,842,221 | 9,179,709 | 9,133,718 | 11,926,226 | 1.31 | 0.4 GB |
+| `ultravin decode-parquet` — one wide Parquet file on disk | 773,997 | 2,250,141 | 2,382,987 | 11,926,226 | 5.00 | 0.5 GB |
+| Rust `decode_batch_json_at`, full — one JSON string | 509,180 | 1,199,859 | 1,576,503 | 11,926,226 | 7.56 | 7.3 GB |
+| Python `decode_batch_json` — one JSON string | 1,046,154 | 1,292,805 | 1,407,300 | 11,926,226 | 8.47 | 7.7 GB |
+| Python `decode_batch` — a dict per VIN | 968,272 | 1,045,393 | 1,079,561 | 11,926,226 | 11.05 | 1.4 GB |
+| Rust `decode_batch_flat_at` — flat results, every field read | 548,083 | 912,722 | 1,007,169 | 11,926,226 | 11.84 | 2.0 GB |
+| Rust `decode_batch_stream_at` — full results, every field read on the calling thread | 771,798 | 735,281 | 763,494 | 11,926,226 | 15.62 | 1.3 GB |
+| Rust `decode_batch_at` — full results, every field read | 657,344 | 702,784 | 721,131 | 11,926,226 | 16.54 | 2.1 GB |
+| `ultravin decode-batch --jsonl` — JSON lines on disk | 255,460 | 224,658 | 299,744 | 11,926,226 | 39.79 | 0.4 GB |
+| Python `decode_batch(full=True)` — a dict per VIN with every element | 96,600 | 104,222 | 99,482 | 5,980,000 | 60.11 | 2.1 GB |
+
+Notes on memory and measurement:
+
+- `cli-decode-batch --jsonl` writes 28.2 GB to disk per cell (84.6 GB across 1,
+  4, and 8 cores) and was heavily NVMe write-throttled in this session (~0.7 GB/s
+  sustained vs ~1.9 GB/s on December 28 and ~2.8 GB/s SLC-cached on November
+  29). The in-memory `Rust decode_batch_jsonl_at` encoder improved 2.65× over
+  December 28 (7.95M → 21.08M VIN/s at 8 cores).
+- `cli-decode-compact` (8c: 32.22M, 0.37 s) ran directly after the heavy
+  28.2 GB `--jsonl` write wave; the dedicated Round 60 headline run above
+  measured 38.03M (0.31 s) on 8 cores and 39.78M (0.30 s) on 12 cores.
+- `Python decode_batch_json` spends most of its wall time allocating and
+  widening 200k-VIN UTF-8/UCS-2 strings inside CPython on a single thread.
+- In-memory driver cells preload the full 11.9M-VIN input file before timing
+  (~0.5 GB in Rust `Vec<String>`, ~1.1 GB as a Python `list[str]`), which adds to
+  reported `peak RSS`. Streaming Parquet and CLI paths stay at 0.4–0.6 GB.
+- Running this sweep surfaced a regression in `decode_batch_flat_rows_slice_at`
+  (commit `44474d6` checked `FLAT_STREAM_MIN_ROWS` = 65,536 instead of
+  `STREAM_MIN_ROWS` = 8,192, bypassing result-cache and `FlatTemplate` reuse on
+  10k Python batches); fixed in `a9c1e7b` (257k/433k/473k → 968k/1,045k/1,080k
+  VIN/s).
 
 ## Headline: disk to disk (January 1, 2027, round 40)
 

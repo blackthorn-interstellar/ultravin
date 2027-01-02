@@ -2,7 +2,7 @@
 
 `assets/benchmark.svg` is the headline: ultravin against the other engines, from
 scripts/bench/results.json. `assets/api-benchmark.svg` compares ultravin's own
-output paths, from scripts/bench/api_compare_2026_12_28.json.
+output paths, from scripts/bench/api_compare_2027_01_01.json.
 
 Horizontal bars on a linear x-axis: the engines span ~5 orders of magnitude, so
 every SQL procedure collapses to a sliver next to ultravin — which is the honest
@@ -26,7 +26,7 @@ from pathlib import Path
 
 BENCH = Path(__file__).parent
 RESULTS = BENCH / "results.json"
-API_RESULTS = BENCH / "api_compare_2026_12_28.json"
+API_RESULTS = BENCH / "api_compare_2027_01_01.json"
 ASSETS = Path(__file__).resolve().parents[2] / "assets"
 OUT = ASSETS / "benchmark.svg"
 API_OUT = ASSETS / "api-benchmark.svg"

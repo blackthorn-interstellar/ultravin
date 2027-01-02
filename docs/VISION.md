@@ -25,7 +25,7 @@ An unexplained difference is a decoder bug. A proven upstream defect gets a corr
 
 ## Why we win on numbers
 
-The published September 15 benchmark delivers **164,316 VIN/s on one core**, **521,234 VIN/s on four**, and **1,147,742 VIN/s on all twelve**. Measured against the NHTSA MSSQL `spVinDecode` baseline of 22.5 VIN/s, that is **over 7,300×** on one core and **over 51,000×** on twelve. The complete decoder runs in-process, with the database embedded and no service to host.
+The Round 60 disk-to-disk benchmark (January 1, 2027) delivers **9,273,177 VIN/s on one core**, **29,615,920 on four**, **38,027,976 on eight**, and **39,776,472 on twelve** (0.30 s for 11.9 million sorted New York registrations — **~1,690,000×** NHTSA MSSQL `spVinDecode`'s 22.5 VIN/s on eight cores). Over 20 million unique random synthetic VINs with no repeats, it delivers **776,639 / 2,811,336 / 5,164,521 / 5,582,507 VIN/s** (**~229,500×** NHTSA MSSQL on eight cores, 3.58 s on twelve). The complete decoder runs in-process, with the database embedded and no service to host.
 
 Speed and correctness advance together: preserve the full decoding algorithm, remove unnecessary work, and measure the result. [Benchmarks](BENCHMARKS.md) record the inputs, hardware, comparison sources, and reproduction commands.
 
